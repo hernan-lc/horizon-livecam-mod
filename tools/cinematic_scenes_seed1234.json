@@ -88,8 +88,8 @@
     {
       "id": "cherry_meadow",
       "label": "Cherry grove / meadow",
-      "center": [-400, 69, 736],
-      "vantage": [-380, 88, 710, 37.6, 30.1],
+      "center": [-406, 124, 750],
+      "vantage": [-409.34, 143.38, 726.23, -8.0, 38.9],
       "expected_kinds": ["sheep", "horse", "rabbit", "bee"],
       "summons": [
         {"kind": "sheep", "offset": [-5, 0, 2]},
@@ -105,8 +105,8 @@
         {"kind": "bee", "offset": [-4, 2, 1]}
       ],
       "path": [
-        [-380, 88, 710, 37.6, 30.1],
-        [-372, 88, 718, 37.6, 30.1]
+        [-409.34, 143.38, 726.23, -8.0, 38.9],
+        [-401.34, 143.38, 734.23, -8.0, 38.9]
       ],
       "path_duration_ms": 4000,
       "chunk_area_radius": 2

@@ -805,6 +805,25 @@ describe("scene config", () => {
       expect(scene.vantage).toHaveLength(5);
       expect(scene.path.length).toBeGreaterThanOrEqual(2);
     }
+    // Cherry terrain regression: the stale y=69 center sat below the
+    // actual surface at the old x/z (grass at y=113 there), so the old
+    // camera path was inside terrain/canopy. The scouted surface at
+    // the new center is grass at y=124.
+    const cherry = config.scenes.find((scene) => scene.id === "cherry_meadow");
+    expect(cherry?.center).toEqual([-406, 124, 750]);
+    // Vantage/path are body positions teleported directly
+    // (placeBodyAt / camera path): the scouted orbit-start eye
+    // [-409.34, 145, 726.23] minus the 1.62 player eye height, with
+    // yaw/pitch recomputed from that body position to the raw center
+    // per the fixture convention. Path[0] is the vantage and path[1]
+    // is the usual +8/+8 probe drift keeping vantage yaw/pitch.
+    expect(cherry?.vantage).toEqual([-409.34, 143.38, 726.23, -8.0, 38.9]);
+    expect((cherry?.vantage[1] ?? Number.NaN) + 1.62).toBeCloseTo(145, 6);
+    expect(cp.yawPitchTowards(cherry?.vantage ?? [], cherry?.center ?? [])).toEqual([-8.0, 38.9]);
+    expect(cherry?.path).toEqual([
+      [-409.34, 143.38, 726.23, -8.0, 38.9],
+      [-401.34, 143.38, 734.23, -8.0, 38.9],
+    ]);
   });
 
   test("validateSceneConfig rejects invalid fixtures", () => {

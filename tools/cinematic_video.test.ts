@@ -581,17 +581,18 @@ describe("shot fixture", () => {
     // frame dark), and the 5deg tuning did not fix it. Production
     // trims it editorially instead: village trim_start_ms=1700
     // (just after the observed ~1583ms transition at 12fps), every
-    // other scene defaults to 0. Cherry is constrained to the
-    // -105deg to -75deg band at higher clearance (not the old
-    // -120deg to -60deg ends / lower heights). The six moves are
+    // other scene defaults to 0. Cherry uses the scouted -98deg to
+    // -82deg move around the corrected [-406,124,750] center (the
+    // stale y=69 center sat below the actual surface and occluded
+    // the old path). The six moves are
     // deliberately varied trailer-style with genuinely closer
     // mob-centric ends at 640x360 (3D camera-target distances
     // roughly village 53->23, forest 35->24, ice 29->46,
-    // cherry 60->42, mountain 33->55, desert 42->17 blocks;
+    // cherry 31.2->20.0, mountain 33->55, desert 42->17 blocks;
     // endpoints stay inside plausible safe envelopes): village
     // wide-to-close dolly-in + optical zoom-in, forest reverse
     // wide-to-close pan + optical zoom-in, ice close-to-wide
-    // reverse zoom-out reveal, cherry high wide-to-medium-close
+    // reverse zoom-out reveal, cherry scouted wide-to-close
     // drift with a slight optical zoom-in, mountain close-to-wide
     // reverse zoom-out reveal, and desert wide-to-close low
     // reverse dolly-in + optical zoom-in. Non-village offsets use
@@ -610,8 +611,8 @@ describe("shot fixture", () => {
         angle_start_deg: 262, angle_end_deg: 205, keyframes: 5, fov_start: 44, fov_end: 58, roll: 0,
       },
       cherry_meadow: {
-        radius_start: 46, radius_end: 34, height_start: 38, height_end: 24,
-        angle_start_deg: -104, angle_end_deg: -76, keyframes: 5, fov_start: 54, fov_end: 48, roll: 0,
+        radius_start: 24, radius_end: 16, height_start: 20, height_end: 12,
+        angle_start_deg: -98, angle_end_deg: -82, keyframes: 5, fov_start: 54, fov_end: 48, roll: 0,
       },
       mountain: {
         radius_start: 28, radius_end: 47, height_start: 18, height_end: 29,
@@ -633,6 +634,24 @@ describe("shot fixture", () => {
     expect(villageFirst?.x).toBeCloseTo(-900.53, 2);
     expect(villageFirst?.y).toBeCloseTo(104, 2);
     expect(villageFirst?.z).toBeCloseTo(135.64, 2);
+    // Cherry scouted end poses (center [-406,124,750] + offset
+    // [0,1,0]): start angle -98deg / radius 24 / height 20 gives eye
+    // [-409.34,145,726.23] yaw -8 pitch 39.8 fov 54 at distance
+    // sqrt(24^2+20^2)=31.2; end angle -82deg / radius 16 / height 12
+    // gives [-403.77,137,734.16] yaw 8 pitch 36.9 fov 48 at distance
+    // sqrt(16^2+12^2)=20.0. The scene vantage/path are body positions,
+    // so the vantage eye (body y + PLAYER_EYE_HEIGHT) lands on the
+    // orbit-start eye.
+    const cherryScene = sceneConfig.scenes.find((scene) => scene.id === "cherry_meadow");
+    expect(cherryScene?.center).toEqual([-406, 124, 750]);
+    const cherryShot = byId.get("cherry_meadow") as cp.Shot;
+    const cherryKeys = cp.generateShotKeyframes(cherryShot, cherryScene?.center ?? [], shotConfig.defaults ?? {});
+    expect(cherryKeys[0]).toMatchObject({ x: -409.34, y: 145, z: 726.23, yaw: -8, pitch: 39.8, fov: 54 });
+    expect(cherryKeys[cherryKeys.length - 1]).toMatchObject({ x: -403.77, y: 137, z: 734.16, yaw: 8, pitch: 36.9, fov: 48 });
+    expect(cherryScene?.path[0]).toEqual(cherryScene?.vantage);
+    expect(cherryScene?.vantage[0]).toBeCloseTo(cherryKeys[0]?.x ?? Number.NaN, 6);
+    expect((cherryScene?.vantage[1] ?? Number.NaN) + cp.PLAYER_EYE_HEIGHT).toBeCloseTo(cherryKeys[0]?.y ?? Number.NaN, 6);
+    expect(cherryScene?.vantage[2]).toBeCloseTo(cherryKeys[0]?.z ?? Number.NaN, 6);
     // Every generated keyframe aims at its target within sane pitch bounds.
     for (const scene of sceneConfig.scenes) {
       const shot = byId.get(scene.id) as cp.Shot;

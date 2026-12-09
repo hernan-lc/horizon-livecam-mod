@@ -409,8 +409,10 @@ server-driven camera path (`POST /v1/camera/path`, ~250 ms samples of
 `[x, y, z, yaw, pitch]` from `tools/cinematic_shots_seed1234.json` —
 radii/heights/angles per scene, yaw/pitch always aimed at the scene
 target; village starts at -20deg with radius 42 and height 32, and
-cherry meadow stays in its proven -105deg to -75deg visible
-band, high enough to clear the canopy/dirt wall), started with a 200 ms
+cherry meadow uses the scouted -98deg to -82deg move at the
+corrected [-406, 124, 750] center — radius 24 -> 16, height 20 -> 12,
+camera-target distances 31.2 -> 20.0, canopy framing but not
+occluding), started with a 200 ms
 camera-path pre-roll
 (`CAMERA_PATH_PREROLL_MS`) slept after the path starts and before
 the segment start is captured — so the path-activation/teleport
