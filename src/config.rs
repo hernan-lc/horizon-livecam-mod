@@ -81,6 +81,8 @@ fn unquote(value: &str) -> String {
         value[1..value.len() - 1]
             .replace("\\\"", "\"")
             .replace("\\\\", "\\")
+    } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
+        value[1..value.len() - 1].to_owned()
     } else {
         value.to_owned()
     }
@@ -112,6 +114,32 @@ path_teleport_interval_ticks = 5
         assert_eq!(config.cors_origin.as_deref(), Some("http://127.0.0.1:8080"));
         assert_eq!(config.path_teleport_interval_ticks, 5);
         assert!(config.enabled());
+    }
+
+    #[test]
+    fn parses_single_quoted_token() {
+        let config = parse_config("token = '0123456789abcdef'\n");
+        assert_eq!(config.token, "0123456789abcdef");
+        assert!(config.enabled());
+    }
+
+    #[test]
+    fn single_quoted_strings_are_literal() {
+        let config = parse_config("token = 'a\\nb\\\\c'\n");
+        assert_eq!(config.token, r"a\nb\\c");
+
+        let config = parse_config("token = '0123456789abcdef\n");
+        assert_eq!(config.token, "'0123456789abcdef");
+    }
+
+    #[test]
+    fn double_quoted_strings_keep_existing_escape_behavior() {
+        let config = parse_config(r#"token = "0123456789abcdef""#);
+        assert_eq!(config.token, "0123456789abcdef");
+        assert!(config.enabled());
+
+        let config = parse_config(r#"cors_origin = "a\"b\\c""#);
+        assert_eq!(config.cors_origin.as_deref(), Some(r#"a"b\c"#));
     }
 
     #[test]
