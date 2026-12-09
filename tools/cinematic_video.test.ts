@@ -19,7 +19,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:net";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -721,6 +721,170 @@ describe("frame renumbering", () => {
     expect(plan.map((entry) => entry.scene_id)).toEqual(["village_plains", "village_plains", "forest_river"]);
     expect(plan.map((entry) => entry.global_index)).toEqual([1, 2, 3]);
     expect(plan[2]?.segment_index).toBe(1);
+  });
+});
+
+describe("export artifact naming & stale output cleanup", () => {
+  test("cleanExportOutputDirs removes stale frames/proof/sequence files but keeps unrelated out-dir files", async () => {
+    const outDir = mkdtempSync(path.join(tmpdir(), "cinevid-stale-"));
+    try {
+      // A previous, longer run left high-numbered sequence frames,
+      // per-scene copied frames, and proof artifacts behind.
+      mkdirSync(path.join(outDir, "frames-sequence"), { recursive: true });
+      writeFileSync(path.join(outDir, "frames-sequence", "frame-000001.png"), "stale-1");
+      writeFileSync(path.join(outDir, "frames-sequence", "frame-000099.png"), "stale-99");
+      mkdirSync(path.join(outDir, "frames", "old_scene"), { recursive: true });
+      writeFileSync(path.join(outDir, "frames", "old_scene", "frame-0009.png"), "stale-scene");
+      mkdirSync(path.join(outDir, "proof"), { recursive: true });
+      writeFileSync(path.join(outDir, "proof", "old_scene-first.png"), "stale-proof");
+      // Unrelated files in the reused out-dir must survive.
+      writeFileSync(path.join(outDir, "keep.txt"), "keep-me");
+      writeFileSync(path.join(outDir, "summary.json"), "{}");
+
+      const dirs = await cp.cleanExportOutputDirs(outDir);
+
+      expect(dirs.framesDir).toBe(path.join(outDir, "frames"));
+      expect(dirs.proofDir).toBe(path.join(outDir, "proof"));
+      expect(dirs.sequenceDir).toBe(path.join(outDir, "frames-sequence"));
+      expect(readdirSync(dirs.sequenceDir)).toEqual([]);
+      expect(readdirSync(dirs.framesDir)).toEqual([]);
+      expect(readdirSync(dirs.proofDir)).toEqual([]);
+      expect(existsSync(path.join(outDir, "frames-sequence", "frame-000099.png"))).toBe(false);
+      expect(readFileSync(path.join(outDir, "keep.txt"), "utf-8")).toBe("keep-me");
+      expect(readFileSync(path.join(outDir, "summary.json"), "utf-8")).toBe("{}");
+      // Resetting an out-dir that has no stale outputs yet also works.
+      const again = await cp.cleanExportOutputDirs(outDir);
+      expect(readdirSync(again.sequenceDir)).toEqual([]);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("writeFrameSequence on re-export with fewer frames leaves only the current run's frames (never stale-encoded)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-seq-"));
+    try {
+      const srcDir = path.join(dir, "src");
+      mkdirSync(srcDir, { recursive: true });
+      const src = (name: string, content: string): string => {
+        const file = path.join(srcDir, name);
+        writeFileSync(file, content);
+        return file;
+      };
+      const sequenceDir = path.join(dir, "frames-sequence");
+      // First export: 3 frames.
+      const first = await cp.writeFrameSequence(
+        sequenceDir,
+        [{ scene_id: "s", frames: [src("a1.png", "old-1"), src("a2.png", "old-2"), src("a3.png", "old-3")] }],
+        ".png",
+      );
+      expect(first.map((entry) => entry.to)).toEqual(["frame-000001.png", "frame-000002.png", "frame-000003.png"]);
+      // Re-export into the same out-dir with only 1 frame: the stale
+      // frame-000002/3 must be gone, or ffmpeg's frame-%06d input
+      // would append them after the new run's single frame.
+      const second = await cp.writeFrameSequence(
+        sequenceDir,
+        [{ scene_id: "s", frames: [src("b1.png", "new-1")] }],
+        ".png",
+      );
+      expect(second.map((entry) => entry.to)).toEqual(["frame-000001.png"]);
+      expect(readdirSync(sequenceDir).sort()).toEqual(["frame-000001.png"]);
+      expect(readFileSync(path.join(sequenceDir, "frame-000001.png"), "utf-8")).toBe("new-1");
+      expect(existsSync(path.join(sequenceDir, "frame-000002.png"))).toBe(false);
+      expect(existsSync(path.join(sequenceDir, "frame-000003.png"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("segment-indexed artifact names keep colliding and repeated scene ids distinct", () => {
+    // Root cause: distinct scene ids collapse under sanitization.
+    expect(cp.sanitizeExportName("a/b")).toBe("a_b");
+    expect(cp.sanitizeExportName("a_b")).toBe("a_b");
+    expect(cp.sanitizeExportName("a/b")).toBe(cp.sanitizeExportName("a_b"));
+    // The segment index disambiguates them deterministically.
+    expect(cp.segmentArtifactName("a/b", 0)).toBe("000-a_b");
+    expect(cp.segmentArtifactName("a_b", 1)).toBe("001-a_b");
+    expect(cp.segmentArtifactName("a/b", 0)).not.toBe(cp.segmentArtifactName("a_b", 1));
+    // Repeated ids are likewise distinguished by index alone.
+    expect(cp.segmentArtifactName("a_b", 0)).not.toBe(cp.segmentArtifactName("a_b", 2));
+    expect(cp.segmentExportName).toBe(cp.segmentArtifactName);
+    // Without an index the legacy sanitized name is preserved.
+    expect(cp.resolveSegmentExportName("a/b")).toBe("a_b");
+    expect(cp.resolveSegmentExportName("a/b", 3)).toBe("003-a_b");
+    // Artifact/export names stay valid single tokens (no separators).
+    for (const name of [cp.segmentArtifactName("a/b c", 0), cp.segmentArtifactName("///", 12)]) {
+      expect(name).toMatch(/^[A-Za-z0-9_-]+$/);
+    }
+    expect(() => cp.segmentArtifactName("a_b", -1)).toThrow(/segment index/);
+    expect(() => cp.segmentArtifactName("a_b", 1.5)).toThrow(/segment index/);
+  });
+
+  test("copySegmentFrames does not overwrite copied/proof frames for colliding or repeated scene ids", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-copy-"));
+    try {
+      const { framesDir, proofDir } = await cp.cleanExportOutputDirs(dir);
+      const srcDir = path.join(dir, "src");
+      mkdirSync(srcDir, { recursive: true });
+      const src = (name: string, content: string): string => {
+        const file = path.join(srcDir, name);
+        writeFileSync(file, content);
+        return file;
+      };
+      // Segment 0: "a/b"; segment 1: "a_b" (collides after sanitize);
+      // segment 2: "a/b" again (repeated id).
+      const seg0 = await cp.copySegmentFrames({
+        framesRoot: framesDir,
+        proofRoot: proofDir,
+        sceneId: "a/b",
+        segmentIndex: 0,
+        frameFiles: [src("s0-1.png", "seg0-frame1"), src("s0-2.png", "seg0-frame2")],
+      });
+      const seg1 = await cp.copySegmentFrames({
+        framesRoot: framesDir,
+        proofRoot: proofDir,
+        sceneId: "a_b",
+        segmentIndex: 1,
+        frameFiles: [src("s1-1.png", "seg1-frame1")],
+      });
+      const seg2 = await cp.copySegmentFrames({
+        framesRoot: framesDir,
+        proofRoot: proofDir,
+        sceneId: "a/b",
+        segmentIndex: 2,
+        frameFiles: [src("s2-1.png", "seg2-frame1"), src("s2-2.png", "seg2-frame2"), src("s2-3.png", "seg2-frame3")],
+      });
+
+      expect(seg0.artifactName).toBe("000-a_b");
+      expect(seg1.artifactName).toBe("001-a_b");
+      expect(seg2.artifactName).toBe("002-a_b");
+      expect(readdirSync(framesDir).sort()).toEqual(["000-a_b", "001-a_b", "002-a_b"]);
+      // Each segment's copied frames keep their own bytes: no overwrite.
+      expect(readFileSync(path.join(framesDir, "000-a_b", "frame-0001.png"), "utf-8")).toBe("seg0-frame1");
+      expect(readFileSync(path.join(framesDir, "000-a_b", "frame-0002.png"), "utf-8")).toBe("seg0-frame2");
+      expect(readFileSync(path.join(framesDir, "001-a_b", "frame-0001.png"), "utf-8")).toBe("seg1-frame1");
+      expect(readFileSync(path.join(framesDir, "002-a_b", "frame-0001.png"), "utf-8")).toBe("seg2-frame1");
+      expect(readFileSync(path.join(framesDir, "002-a_b", "frame-0003.png"), "utf-8")).toBe("seg2-frame3");
+      expect(seg1.frames).toEqual([path.join(framesDir, "001-a_b", "frame-0001.png")]);
+      // Proof prefixes are segment-indexed too, so first/middle/last
+      // proof artifacts from colliding/repeated ids coexist.
+      expect(readdirSync(proofDir).sort()).toEqual([
+        "000-a_b-first.png",
+        "000-a_b-last.png",
+        "000-a_b-middle.png",
+        "001-a_b-first.png",
+        "001-a_b-last.png",
+        "001-a_b-middle.png",
+        "002-a_b-first.png",
+        "002-a_b-last.png",
+        "002-a_b-middle.png",
+      ]);
+      expect(readFileSync(path.join(proofDir, "000-a_b-first.png"), "utf-8")).toBe("seg0-frame1");
+      expect(readFileSync(path.join(proofDir, "001-a_b-first.png"), "utf-8")).toBe("seg1-frame1");
+      expect(readFileSync(path.join(proofDir, "002-a_b-last.png"), "utf-8")).toBe("seg2-frame3");
+      expect(seg0.proofFiles).toHaveLength(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1487,6 +1651,54 @@ describe("exportSceneSegment (fake native client)", () => {
     // Proof/static detection still runs in replay mode.
     expect(result.proof_frames).toHaveLength(2);
     expect(result.proof_frame_evaluation?.passed).toBe(true);
+  });
+
+  test("segmentIndex gives colliding scene ids distinct valid native export names", async () => {
+    async function runColliding(sceneId: string, segmentIndex: number) {
+      const clock = fakeClock();
+      const bulk: SteppedExportState = { started: false, stepped: 0, queuedPolls: 0, poseWhileQueued: false };
+      const client = new FakeNativeControl(async (line) => {
+        const bulkReply = bulkExportReply(bulk, 2, line);
+        if (bulkReply !== undefined) return bulkReply;
+        if (line === "studio replay status") return { position_ms: 5000 };
+        if (line === "status") return WORLD_READY;
+        return { ok: true };
+      });
+      const input = segmentInput();
+      delete input.exportCamera; // replay mode (bulk step) like the test above
+      input.sceneId = sceneId;
+      input.segmentIndex = segmentIndex;
+      return cp.exportSceneSegment(client, input, {
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        minWaitMs: 0,
+        pollMs: 50,
+        snapshotFrames: async () => new Set<string>(),
+        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
+      });
+    }
+
+    // "a/b" and "a_b" both sanitize to "a_b"; the segment index must
+    // keep their native export names (and thus export dirs) apart.
+    const first = await runColliding("a/b", 0);
+    const second = await runColliding("a_b", 1);
+    expect(first.passed).toBe(true);
+    expect(second.passed).toBe(true);
+    expect(first.export_name).toBe("000-a_b");
+    expect(second.export_name).toBe("001-a_b");
+    expect(first.export_name).not.toBe(second.export_name);
+    // Native export names remain valid single-token arguments.
+    expect(first.commands).toContain("export start 000-a_b --size 640x360 --fps 8 --frames 2 --hold --no-settle");
+    expect(second.commands).toContain("export start 001-a_b --size 640x360 --fps 8 --frames 2 --hold --no-settle");
+    for (const result of [first, second]) {
+      expect(result.export_name).toMatch(/^[A-Za-z0-9_-]+$/);
+      const startLine = result.commands.find((line) => line.startsWith("export start")) as string;
+      expect(startLine.split(" ")[2]).toBe(result.export_name);
+    }
+    // A repeated id with a later index is likewise distinct.
+    const repeated = await runColliding("a/b", 2);
+    expect(repeated.export_name).toBe("002-a_b");
+    expect(repeated.export_name).not.toBe(first.export_name);
   });
 
   test("pose mode warmup freezes pose0, exports kept+warmup total with --no-settle, and discards the warmup head before proof", async () => {
@@ -3433,6 +3645,43 @@ describe("CLI parsing", () => {
     expect(custom.width).toBe(640);
     expect(() => cp.parseCinematicVideoArgs([...FULL, "--browser-width", "0"])).toThrow(/browser-width/);
     expect(() => cp.parseCinematicVideoArgs([...FULL, "--browser-height", "-1"])).toThrow(/browser-height/);
+  });
+
+  test("odd or non-positive --width/--height are usage errors before any recording/export work", () => {
+    // parseCinematicVideoArgs is the first thing main() runs: a
+    // UsageError here exits 2 before run() (mkdir/recording/export/
+    // ffmpeg) is ever reached. Odd sizes such as 853x480 would
+    // otherwise only fail at the final libx264/yuv420p encode.
+    for (const bad of ["853", "641", "1", "0", "-2"]) {
+      expect(() => cp.parseCinematicVideoArgs([...FULL, "--width", bad])).toThrow(
+        /--width must be a positive even integer.*libx264\/yuv420p/,
+      );
+      expect(() => cp.parseCinematicVideoArgs([...FULL, "--height", bad])).toThrow(
+        /--height must be a positive even integer.*libx264\/yuv420p/,
+      );
+    }
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--width", "853", "--height", "480"])).toThrow(/--width/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--width", "854", "--height", "481"])).toThrow(/--height/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--width", "640.5"])).toThrow(/invalid int/);
+    // Even positive sizes (including the documented 853-adjacent
+    // 854x480) are accepted unchanged.
+    const even = cp.parseCinematicVideoArgs([...FULL, "--width", "854", "--height", "480"]);
+    expect(even.width).toBe(854);
+    expect(even.height).toBe(480);
+    // The pure helper agrees and is what run() applies to the
+    // resolved size (CLI args or shot-config defaults alike).
+    expect(cp.validateExportDimension("--width", 640)).toBe(640);
+    expect(cp.validateExportDimensions(854, 480)).toEqual({ width: 854, height: 480 });
+    expect(() => cp.validateExportDimension("--width", 853)).toThrow(/--width must be a positive even integer/);
+    expect(() => cp.validateExportDimension("--height", 0)).toThrow(/--height must be a positive even integer/);
+    expect(() => cp.validateExportDimensions(640, 361)).toThrow(/--height/);
+    // Minimal adjacent fps/crf validation on the CLI surface.
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--fps", "0"])).toThrow(/--fps must be a positive integer/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--fps", "-8"])).toThrow(/--fps must be a positive integer/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--crf", "-1"])).toThrow(/--crf must be an integer in 0\.\.51/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--crf", "52"])).toThrow(/--crf must be an integer in 0\.\.51/);
+    expect(cp.parseCinematicVideoArgs([...FULL, "--fps", "12", "--crf", "51"]).crf).toBe(51);
+    expect(cp.parseCinematicVideoArgs([...FULL, "--crf", "0"]).crf).toBe(0);
   });
 
   test("missing required flags and unknown options are usage errors", () => {

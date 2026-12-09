@@ -178,7 +178,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -718,6 +718,31 @@ export function validateRenderDistance(value: number): number {
     throw new UsageError(`--render-distance must be an integer in 2..32, got ${value}`);
   }
   return value;
+}
+
+/**
+ * Export dimension (`--width`/`--height`): must be a positive even
+ * integer. Odd sizes (e.g. 853x480) encode fine through recording
+ * and native export but fail only at the final libx264/yuv420p
+ * encode (4:2:0 chroma subsampling needs even dimensions), so they
+ * are rejected up front as a usage error instead.
+ */
+export function validateExportDimension(label: string, value: number): number {
+  if (!Number.isInteger(value) || value <= 0 || value % 2 !== 0) {
+    throw new UsageError(
+      `${label} must be a positive even integer (libx264/yuv420p requires even dimensions), got ${reprValue(value)}`,
+    );
+  }
+  return value;
+}
+
+export const validateEvenExportDimension = validateExportDimension;
+
+/** Validate a resolved export width/height pair (see {@link validateExportDimension}). */
+export function validateExportDimensions(width: number, height: number): { width: number; height: number } {
+  validateExportDimension("--width", width);
+  validateExportDimension("--height", height);
+  return { width, height };
 }
 
 export interface OrbitShotParams {
@@ -1358,6 +1383,144 @@ export function sanitizeExportName(sceneId: string): string {
   return cleaned || "scene";
 }
 
+/**
+ * Deterministic per-segment artifact name: the manifest segment
+ * index prefixed to the sanitized scene id (`000-a_b`). Distinct
+ * scene ids can collapse to the same {@link sanitizeExportName}
+ * (`a/b` and `a_b` both become `a_b`), and the same scene id can
+ * repeat, so the segment index is what makes copied-frame
+ * directories, proof prefixes, and native export names unique per
+ * segment rather than overwriting each other. The result only
+ * contains `[A-Za-z0-9_-]`, so it stays a valid single-token native
+ * `export start <name>` argument as well as a safe path component.
+ */
+export function segmentArtifactName(sceneId: string, segmentIndex: number): string {
+  if (!Number.isInteger(segmentIndex) || segmentIndex < 0) {
+    throw new UsageError(`segment index must be a nonnegative integer, got ${reprValue(segmentIndex)}`);
+  }
+  return `${String(segmentIndex).padStart(3, "0")}-${sanitizeExportName(sceneId)}`;
+}
+
+/** Alias for {@link segmentArtifactName} (same name is used for the native export). */
+export const segmentExportName = segmentArtifactName;
+
+/**
+ * Native export name for a segment: without a segment index this is
+ * the legacy sanitized scene id; with one it is the unique
+ * segment-indexed {@link segmentArtifactName}.
+ */
+export function resolveSegmentExportName(sceneId: string, segmentIndex?: number): string {
+  return segmentIndex === undefined ? sanitizeExportName(sceneId) : segmentArtifactName(sceneId, segmentIndex);
+}
+
+export const exportNameForSegment = resolveSegmentExportName;
+
+/** Harness-owned per-run output directories inside `--out-dir`. */
+export const EXPORT_FRAMES_DIRNAME = "frames";
+export const EXPORT_PROOF_DIRNAME = "proof";
+export const EXPORT_SEQUENCE_DIRNAME = "frames-sequence";
+
+/** Recreate a harness-owned output directory from scratch. */
+async function resetDirectory(dir: string): Promise<void> {
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(dir, { recursive: true });
+}
+
+/**
+ * Clean the harness-owned `frames`/`proof`/`frames-sequence`
+ * directories under `outDir` before a new export writes into them.
+ * Reusing an `--out-dir` after a run with more frames would
+ * otherwise leave stale high-numbered sequence files that
+ * ffmpeg's `frame-%06d` input pattern appends after the current
+ * run's frames (and stale per-scene/proof artifacts). Only these
+ * harness-owned subdirectories are removed; unrelated files in
+ * `outDir` (recording, manifest, summary, ...) are untouched.
+ */
+export async function cleanExportOutputDirs(outDir: string): Promise<{
+  framesDir: string;
+  proofDir: string;
+  sequenceDir: string;
+}> {
+  const framesDir = path.join(outDir, EXPORT_FRAMES_DIRNAME);
+  const proofDir = path.join(outDir, EXPORT_PROOF_DIRNAME);
+  const sequenceDir = path.join(outDir, EXPORT_SEQUENCE_DIRNAME);
+  await resetDirectory(framesDir);
+  await resetDirectory(proofDir);
+  await resetDirectory(sequenceDir);
+  return { framesDir, proofDir, sequenceDir };
+}
+
+export const resetExportOutputDirs = cleanExportOutputDirs;
+export const prepareExportOutputDirs = cleanExportOutputDirs;
+
+export interface CopiedSegmentFrames {
+  sceneId: string;
+  segmentIndex: number;
+  /** Segment-indexed artifact/export name (see {@link segmentArtifactName}). */
+  artifactName: string;
+  /** Per-segment copied-frames directory (`<framesRoot>/<artifactName>`). */
+  dir: string;
+  /** Copied kept-frame destination paths, in order. */
+  frames: string[];
+  /** Copied proof-frame destination paths (first/middle/last kept frames). */
+  proofFiles: string[];
+}
+
+/**
+ * Copy one segment's kept frames into
+ * `<framesRoot>/<segment-artifact>/frame-NNNN<ext>` and its
+ * first/middle/last kept frames into `<proofRoot>` under the same
+ * segment-indexed prefix. Because the artifact name carries the
+ * manifest segment index, colliding sanitized scene ids (`a/b`
+ * vs `a_b`) and repeated scene ids can never overwrite each
+ * other's copied or proof frames.
+ */
+export async function copySegmentFrames(input: {
+  framesRoot: string;
+  proofRoot: string;
+  sceneId: string;
+  segmentIndex: number;
+  frameFiles: readonly string[];
+}): Promise<CopiedSegmentFrames> {
+  const artifactName = segmentArtifactName(input.sceneId, input.segmentIndex);
+  const dir = path.join(input.framesRoot, artifactName);
+  const copied: string[] = [];
+  const proofFiles: string[] = [];
+  if (input.frameFiles.length > 0) {
+    await mkdir(dir, { recursive: true });
+    const ext = path.extname(input.frameFiles[0] as string).toLowerCase() || ".png";
+    let index = 0;
+    for (const file of input.frameFiles) {
+      index += 1;
+      const dest = path.join(dir, `frame-${String(index).padStart(4, "0")}${ext}`);
+      await copyFile(file, dest);
+      copied.push(dest);
+    }
+    const first = input.frameFiles[0] as string;
+    const middle = input.frameFiles[Math.floor((input.frameFiles.length - 1) / 2)] as string;
+    const last = input.frameFiles[input.frameFiles.length - 1] as string;
+    for (const [label, file] of [
+      ["first", first],
+      ["middle", middle],
+      ["last", last],
+    ] as Array<[string, string]>) {
+      const dest = path.join(input.proofRoot, `${artifactName}-${label}${path.extname(file).toLowerCase()}`);
+      await copyFile(file, dest);
+      proofFiles.push(dest);
+    }
+  }
+  return {
+    sceneId: input.sceneId,
+    segmentIndex: input.segmentIndex,
+    artifactName,
+    dir,
+    frames: copied,
+    proofFiles,
+  };
+}
+
+export const copyExportSegmentFrames = copySegmentFrames;
+
 export function validateShotConfig(data: unknown, sceneConfig?: SceneConfig): ShotConfig {
   if (!isPlainObject(data) || !Array.isArray(data["shots"]) || (data["shots"] as unknown[]).length === 0) {
     throw new Error("shot config must be an object with a non-empty 'shots' list");
@@ -1674,6 +1837,29 @@ export function planFrameSequence(
   });
   return entries;
 }
+
+/**
+ * (Re)write the single ffmpeg input sequence in `sequenceDir` from
+ * `segments`. The directory is reset first, so a re-export into a
+ * reused `--out-dir` with fewer frames can never leave stale
+ * high-numbered files behind for ffmpeg's `frame-%06d` pattern to
+ * append after the current run's frames: the directory afterwards
+ * contains exactly the planned `frame-%06d` files (and nothing else).
+ */
+export async function writeFrameSequence(
+  sequenceDir: string,
+  segments: Array<{ scene_id: string; frames: string[] }>,
+  extension: string,
+): Promise<FrameSequenceEntry[]> {
+  await resetDirectory(sequenceDir);
+  const plan = planFrameSequence(segments, extension);
+  for (const entry of plan) {
+    await copyFile(entry.from, path.join(sequenceDir, entry.to));
+  }
+  return plan;
+}
+
+export const writeFramesSequence = writeFrameSequence;
 
 export function buildFfmpegEncodeArgs(input: {
   ffmpegPath: string;
@@ -4566,6 +4752,19 @@ export async function runNativeRecordingPhase(
 export interface ExportSegmentInput {
   sceneId: string;
   /**
+   * Manifest segment index (0-based). When set, the native export
+   * name — and, in the export phase, the copied-frame directory
+   * and proof prefix — are the unique segment-indexed
+   * {@link segmentArtifactName} instead of the bare sanitized scene
+   * id, so scene ids that sanitize to the same name (`a/b` vs
+   * `a_b`) or repeat cannot overwrite each other's artifacts.
+   * Production passes this for every segment; direct callers that
+   * omit it keep the legacy sanitized-scene-id export name.
+   */
+  segmentIndex?: number;
+  /** Alias for {@link ExportSegmentInput.segmentIndex}. */
+  segment_index?: number;
+  /**
    * Production segment start in the recording (manifest
    * `start_ms`). This is reported back as the result `seek_ms`;
    * the position actually sent to `studio replay seek` is the
@@ -4877,7 +5076,7 @@ export async function exportSceneSegment(
   const warmupShiftMs = warmupSeek.warmupShiftMs;
   const warmupShifted = warmupSeek.warmupShifted;
   const commands: string[] = [];
-  const exportName = sanitizeExportName(input.sceneId);
+  const exportName = resolveSegmentExportName(input.sceneId, input.segmentIndex ?? input.segment_index);
   const result: ExportSegmentResult = {
     export_camera: exportCameraMode,
     scene_id: input.sceneId,
@@ -5356,10 +5555,11 @@ async function runExportPhase(
 
     const segmentResults: ExportSegmentResult[] = [];
     const copiedSegments: Array<{ scene_id: string; frames: string[] }> = [];
-    const framesRoot = path.join(outDir, "frames");
-    const proofRoot = path.join(outDir, "proof");
-    await mkdir(framesRoot, { recursive: true });
-    await mkdir(proofRoot, { recursive: true });
+    // Clean the harness-owned frames/proof/sequence directories
+    // before writing this export: reusing an `--out-dir` after a
+    // longer run must not leave stale per-scene/proof artifacts or
+    // stale high-numbered sequence files for ffmpeg to append.
+    const { framesDir: framesRoot, proofDir: proofRoot, sequenceDir } = await cleanExportOutputDirs(outDir);
 
     const exportCamera = exportCameraModeOf(args);
     // Discarded warmup head per segment (default 2000ms): each
@@ -5373,7 +5573,8 @@ async function runExportPhase(
     logExport(
       `[export] warmup head warmup_ms=${warmupMs} warmup_frames=${warmupFrames} fps=${resolved.fps} segments=${manifest.segments.length}`,
     );
-    for (const segment of manifest.segments) {
+    for (let segmentIndex = 0; segmentIndex < manifest.segments.length; segmentIndex += 1) {
+      const segment = manifest.segments[segmentIndex] as RecordingSegment;
       const scene = scenesById.get(segment.scene_id) as Scene;
       const shot = shots.get(segment.scene_id) as Shot;
       // Actual manifest segment duration (full shot minus any discarded
@@ -5391,6 +5592,7 @@ async function runExportPhase(
         client,
         {
           sceneId: segment.scene_id,
+          segmentIndex,
           seekMs: Number(segment.start_ms),
           durationMs: Number(segment.duration_ms),
           frames,
@@ -5435,27 +5637,18 @@ async function runExportPhase(
 
       // Copy this segment's KEPT frames (warmup already discarded
       // and the editorial trim already applied by
-      // exportSceneSegment) into outDir/frames/<scene>/ and keep
-      // first/middle/last kept frames as proof artifacts.
-      const copied: string[] = [];
-      if (segResult.frame_files.length > 0) {
-        const segDir = path.join(framesRoot, sanitizeExportName(segment.scene_id));
-        await mkdir(segDir, { recursive: true });
-        const ext = path.extname(segResult.frame_files[0] as string).toLowerCase() || ".png";
-        let index = 0;
-        for (const file of segResult.frame_files) {
-          index += 1;
-          const dest = path.join(segDir, `frame-${String(index).padStart(4, "0")}${ext}`);
-          await copyFile(file, dest);
-          copied.push(dest);
-        }
-        const first = segResult.frame_files[0] as string;
-        const middle = segResult.frame_files[Math.floor((segResult.frame_files.length - 1) / 2)] as string;
-        const last = segResult.frame_files[segResult.frame_files.length - 1] as string;
-        await copyFile(first, path.join(proofRoot, `${sanitizeExportName(segment.scene_id)}-first${path.extname(first).toLowerCase()}`));
-        await copyFile(middle, path.join(proofRoot, `${sanitizeExportName(segment.scene_id)}-middle${path.extname(middle).toLowerCase()}`));
-        await copyFile(last, path.join(proofRoot, `${sanitizeExportName(segment.scene_id)}-last${path.extname(last).toLowerCase()}`));
-      }
+      // exportSceneSegment) into outDir/frames/<segment-artifact>/
+      // and keep first/middle/last kept frames as proof artifacts.
+      // The artifact name carries the manifest segment index, so
+      // colliding/repeated scene ids never overwrite each other.
+      const copiedSegment = await copySegmentFrames({
+        framesRoot,
+        proofRoot,
+        sceneId: segment.scene_id,
+        segmentIndex,
+        frameFiles: segResult.frame_files,
+      });
+      const copied = copiedSegment.frames;
       copiedSegments.push({ scene_id: segment.scene_id, frames: copied });
       logExport(
         `[export] scene ${segment.scene_id} copied seek_ms=${segResult.seek_ms} capture_seek_ms=${segResult.capture_seek_ms} warmup_shift_ms=${segResult.warmup_shift_ms} frames_found=${segResult.frames_found} frames_requested=${frames} warmup_ms=${segResult.warmup_ms} warmup_frames=${segResult.warmup_frames} frames_discarded=${segResult.frames_discarded} trim_start_ms=${segResult.trim_start_ms} trim_start_frames=${segResult.trim_start_frames} frames_trimmed=${segResult.frames_trimmed} frames_collected_total=${segResult.frames_collected_total} frames_exported_total=${segResult.frames_exported_total} copied=${copied.length} passed=${segResult.passed}`,
@@ -5469,13 +5662,10 @@ async function runExportPhase(
     }
 
     // Renumber into ONE sequence and encode a single MP4 with ffmpeg.
-    const sequenceDir = path.join(outDir, "frames-sequence");
-    await mkdir(sequenceDir, { recursive: true });
+    // writeFrameSequence resets the sequence directory first, so
+    // only this run's frames are present for the frame-%06d pattern.
     const ext = path.extname(allFrames[0] as string).toLowerCase() || ".png";
-    const plan = planFrameSequence(copiedSegments, ext);
-    for (const entry of plan) {
-      await copyFile(entry.from, path.join(sequenceDir, entry.to));
-    }
+    const plan = await writeFrameSequence(sequenceDir, copiedSegments, ext);
     const videoPath = path.join(outDir, VIDEO_FILENAME);
     const pattern = path.join(sequenceDir, `frame-%06d${ext}`);
     logExport(`[export] encode start total_frames=${plan.length} path=${videoPath}`);
@@ -5580,6 +5770,19 @@ export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
   const browserHeight = optInt(parsed, "browser-height") ?? DEFAULT_BROWSER_HEIGHT;
   if (browserWidth <= 0) throw new UsageError(`--browser-width must be a positive integer, got ${browserWidth}`);
   if (browserHeight <= 0) throw new UsageError(`--browser-height must be a positive integer, got ${browserHeight}`);
+  const fps = optInt(parsed, "fps");
+  const width = optInt(parsed, "width");
+  const height = optInt(parsed, "height");
+  const crf = optInt(parsed, "crf");
+  if (fps !== undefined && fps <= 0) throw new UsageError(`--fps must be a positive integer, got ${fps}`);
+  // Export dimensions must be positive and even: odd sizes would
+  // only fail at the final libx264/yuv420p encode, after all the
+  // recording/export work. Reject them here, before any of it runs.
+  // (The browser viewport above is decoupled from the encode size
+  // and is intentionally not subject to the even-dimension rule.)
+  if (width !== undefined) validateExportDimension("--width", width);
+  if (height !== undefined) validateExportDimension("--height", height);
+  if (crf !== undefined && (crf < 0 || crf > 51)) throw new UsageError(`--crf must be an integer in 0..51, got ${crf}`);
   const recording = !skipRecord;
   const needsBrowser = recording && recorder === "browser";
   // Native client/resources are needed to record natively (even with
@@ -5606,10 +5809,10 @@ export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
     name: optString(parsed, "name") ?? "CameraBot",
     joinTimeout: optFloat(parsed, "join-timeout", { defaultValue: 240 }) as number,
     chromePath: resolveChromePath(optString(parsed, "chrome-path")),
-    fps: optInt(parsed, "fps"),
-    width: optInt(parsed, "width"),
-    height: optInt(parsed, "height"),
-    crf: optInt(parsed, "crf"),
+    fps,
+    width,
+    height,
+    crf,
     ffmpegPath: optString(parsed, "ffmpeg-path") ?? "ffmpeg",
     mcpr: mcprPath,
     manifest: canonicalPath(optString(parsed, "manifest") ?? path.join(outDir, MANIFEST_FILENAME)),
@@ -5684,6 +5887,11 @@ export async function run(
       height: args.height ?? (typeof defaults.height === "number" ? defaults.height : 360),
       crf: args.crf ?? (typeof defaults.crf === "number" ? defaults.crf : 18),
     };
+    // Validate the resolved export size before any recording/export
+    // work: CLI values are already checked in parseCinematicVideoArgs,
+    // this also covers odd sizes coming from the shot-config defaults
+    // (which parseCinematicVideoArgs cannot see).
+    validateExportDimensions(resolved.width, resolved.height);
     summary["fps"] = resolved.fps;
     summary["width"] = resolved.width;
     summary["height"] = resolved.height;
