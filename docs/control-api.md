@@ -5,8 +5,8 @@ Base URL (default): `http://127.0.0.1:8765`
 - Every `/v1/*` request needs `Authorization: Bearer <token>` where the
   token is `token` from `livecam-server.toml` (>= 16 chars; the listener
   does not start otherwise).
-- `GET /` serves the same-origin HTML control panel without auth and never
-  embeds the token.
+- `GET /` serves the same-origin HTML scouting cockpit without auth and never
+  embeds or stores the token (see [GET / — scouting cockpit panel](#get--scouting-cockpit-panel)).
 - `OPTIONS` is answered for preflight. `Access-Control-Allow-Origin` is
   sent only when the request `Origin` exactly equals the configured
   `cors_origin`; otherwise no CORS headers are sent (same-origin use).
@@ -34,6 +34,20 @@ Base URL (default): `http://127.0.0.1:8765`
   config. `x`/`z` for view-center/chunk-area are **block** coordinates and
   are converted to chunk coordinates with floor division (`-1 -> -1`).
 
+## Related documentation
+
+- [`../README.md`](../README.md) — what the mod is/is not, architecture,
+  install, streaming vs. recording paths, security boundary, limitations.
+- [`cinematic-production.md`](cinematic-production.md) — operator workflow
+  for shooting multi-biome cinematics (scouting, camera-body placement,
+  paths/tick rates, recording choices, safe reset, troubleshooting).
+- [`validation-matrix.md`](validation-matrix.md) — planned validation
+  scenes (biomes, mobs, light/weather, moves, shaders, streaming vs.
+  timelapse); a plan until executed.
+
+This file is the endpoint contract; the other two assume it rather than
+repeat it.
+
 ## Configuration file location
 
 The token (and the other settings) come from `livecam-server.toml`. On a
@@ -42,6 +56,86 @@ dedicated server the fallback file is `SERVER/config/livecam-server.toml`
 placed at `SERVER/world/serverconfig/livecam-server.toml` and wins when
 present. When neither exists, the game writes the registered default into
 `config/` (i.e. `SERVER/config/livecam-server.toml`) on first start.
+
+## GET / — scouting cockpit panel
+
+Serves the same-origin Vue cockpit shell without auth, plus its built
+assets at the stable routes `GET /assets/app.js` and
+`GET /assets/app.css` (the editable source is the Vite + Vue 3 +
+TypeScript + Tailwind app in `web/`). The compiled assets are embedded
+in the generated `src/control_panel_inlined.rs` (regenerate with
+`bun run build:web && bun run tools/generate_control_panel_inlined.ts`
+after changing `web/`) because native-build staging copies only `.rs`
+sources, not adjacent build outputs. The page
+never contains the configured token: paste it into the token field per
+session, where it lives only in page memory/input (sent as the
+`Authorization` header) — it is **never** written to `localStorage`, cookies,
+or any export. The panel is a control/scouting cockpit only: **the mod
+server does not render video**; rendering is done by the external Horizon
+Web/native viewer (below).
+
+The HTML response carries panel-only clickjacking/security headers —
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and a
+Content-Security-Policy (`frame-ancestors 'none'`; `default-src 'none'`
+on its own — `'none'` beside another source is invalid and ignored;
+`script-src 'self'` and `style-src 'self'` for the external
+`/assets/app.js|css` with no `'unsafe-inline'`; `connect-src 'self'`
+for `/v1/*`; `frame-src http: https:` so the panel can still frame the
+operator-entered external viewer) — while `/v1/*` API/auth responses
+do not carry them and keep exact bearer auth and exact-origin CORS
+unchanged. The scout-export download needs no `blob:` allowance: it
+clicks a top-level `<a download>` at a `blob:` object URL, which is not
+a CSP-gated fetch/navigation (and the panel cannot be framed, so
+Firefox's in-frame `frame-src` blob-download quirk does not apply);
+`blob:` remains only in `img-src`. The JS/CSS asset
+responses carry `nosniff` and `Cache-Control: no-cache` (unhashed
+names must revalidate after an upgrade) with `text/javascript` /
+`text/css` content types.
+
+Results and errors appear both in the full output `<pre id="out">` at the
+bottom of the page and as a one-line summary in the sticky “Last result”
+bar at the top (with a link to the full output), so feedback is visible
+from any control without scrolling to the end. Auto-refresh silently
+updates live status without replacing that feedback or jumping scroll.
+
+Panel surfaces and the endpoints they call:
+
+- **Connection & external viewer:** token + optional `player` fields (blank
+  player = the configured `camera_player`). An optional, non-secret viewer
+  URL (http/https only; blank allowed) is kept in `localStorage`
+  (`livecam.viewerUrl.v1`) and can be opened in a new tab or shown in an
+  iframe. New-tab opens use `noopener,noreferrer` (the opened page gets
+  no `window.opener` handle — no reverse tabnabbing); because that severs
+  the handle, `window.open` may return null even on success, so the panel
+  reports “requested” rather than falsely claiming the browser blocked
+  the tab (if no tab appears, allow popups and retry, or use the iframe).
+  That viewer is the external Horizon Web/native renderer — if
+  framing/mixed-content rules block the iframe, use the new-tab button.
+- **Live status & players:** manual refresh of `GET /v1/status` /
+  `GET /v1/players`, or auto-refresh every 1–60 s. The players table shows
+  name, position, rotation, and mode; *Use pose* fills the pose/player
+  fields from a row.
+- **Pose & direct controls:** `POST /v1/camera/teleport` (blank yaw/pitch
+  omitted), `/v1/camera/view-center` (set/clear), `/v1/camera/chunk-area`
+  (set/clear, radius 0–32 from its field), and `/v1/camera/stop`. Numeric
+  inputs are validated in the page before sending (finite; pitch −90..90;
+  the server's coordinate limits).
+- **Bookmarks:** name + save the current pose, a player pose, or edit
+  (load into the fields; saving under the same name overwrites). Stored only
+  in this browser's `localStorage` (`livecam.bookmarks.v1`) — non-secret
+  poses only, never the token.
+- **Camera path builder:** keyframes from the current pose/bookmarks/player
+  poses, reorder (Up/Down)/delete, `duration_ms`, then
+  `POST /v1/camera/path` (at least 2 keyframes) or camera stop. Keyframes
+  persist under `livecam.keyframes.v1`.
+- **Shot export/import:** generates/copies/downloads JSON labelled
+  `kind: "livecam-scouting-data"` with `bookmarks`, `keyframes`, `points`
+  (`[x,y,z,yaw,pitch]`), `duration_ms`, optional `player`/`viewer_url`, and
+  an explanatory `note`, and imports such a payload back (replacing the
+  current bookmarks/keyframes). It is planning/scouting data, not a full
+  shot-config schema, and contains/imports no token.
+- **Tick rate / timelapse:** `POST /v1/tick-rate`,
+  `POST /v1/timelapse/start`, `POST /v1/timelapse/stop` as below.
 
 ## GET /v1/status
 
@@ -104,7 +198,8 @@ mod's areas for the player.
 - Piecewise-linear between points, equal time per segment, shortest-angle
   yaw. Duration is converted at nominal 20 tps (`duration_ms / 50` ticks);
   the path advances one tick per server tick, so a higher tick rate
-  finishes it sooner in wall-clock time.
+  finishes it sooner in wall-clock time. To last `W` ms of wall clock at
+  tick rate `R`, send `duration_ms = W * R / 20` (e.g. 7000 ms at 80 → 28000).
 - The body teleports to the first point immediately, then every
   `path_teleport_interval_ticks`, and finally to the exact last point.
 - One active path at a time; starting a new path replaces the old one.
@@ -181,21 +276,21 @@ Typical sequence: `POST /v1/timelapse/start` (mod) → `studio record start
 (browser/client, yielding the `.mcpr`) → `POST /v1/timelapse/stop` (mod).
 The `recording_note` in timelapse responses states this split explicitly
 because the server mod does not render video and cannot record by itself.
-`tools/validate_browser_recording.py` exercises exactly this sequence
+`tools/validate_browser_recording.ts` exercises exactly this sequence
 end-to-end (see the README's validation section).
 
-## Python CLI
+## Bun/TypeScript CLI
 
-`tools/livecam_ctl.py` (stdlib only; token from `--token` or
+`tools/livecam_ctl.ts` (run with Bun; token from `--token` or
 `$LIVECAM_TOKEN`, base URL from `--base-url` or `$LIVECAM_BASE_URL`;
 `timelapse-start` needs `--x/--y/--z` without `--points`, and inherits the
 path-starts-at-first-point behaviour above when `--points` is given):
 
 ```bash
-python3 tools/livecam_ctl.py status
-python3 tools/livecam_ctl.py teleport --x 100 --y 80 --z -40 --yaw 90
-python3 tools/livecam_ctl.py tick-rate --rate 200
-python3 tools/livecam_ctl.py timelapse-start --tick-rate 200 \
+bun run tools/livecam_ctl.ts status
+bun run tools/livecam_ctl.ts teleport --x 100 --y 80 --z -40 --yaw 90
+bun run tools/livecam_ctl.ts tick-rate --rate 200
+bun run tools/livecam_ctl.ts timelapse-start --tick-rate 200 \
   --duration-ms 60000 --points "0,80,0,0,0;50,80,50,90,0"
-python3 tools/livecam_ctl.py timelapse-stop
+bun run tools/livecam_ctl.ts timelapse-stop
 ```
