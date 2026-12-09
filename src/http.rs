@@ -1082,7 +1082,7 @@ pre { background: #1a1a1a; border: 1px solid #444; padding: 1rem; white-space: p
 <h1>Livecam Control</h1>
 <p>Server-side camera control. This panel never stores a token for you; paste it below per session.</p>
 <label>Token <input id="token" type="password" autocomplete="off" placeholder="bearer token"></label>
-<label>Player <input id="player" value="CameraBot"></label>
+<label>Player <input id="player" placeholder="server default" title="Leave blank to use the server-configured camera_player"> (blank = server-configured default)</label>
 <fieldset>
 <legend>Camera</legend>
 <label>X <input id="x" type="number" value="0"></label>
@@ -1110,7 +1110,17 @@ pre { background: #1a1a1a; border: 1px solid #444; padding: 1rem; white-space: p
 <script>
 const out = document.getElementById("out");
 const val = id => document.getElementById(id).value;
-const num = id => Number(val(id));
+const num = id => {
+  const raw = val(id).trim();
+  if (raw === "") {
+    throw new Error(id + " is required: enter a number (blank is not zero)");
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw new Error(id + " must be a finite number");
+  }
+  return n;
+};
 async function api(path, body) {
   const opts = { headers: { "Authorization": "Bearer " + val("token") } };
   if (body !== undefined) {
@@ -1124,18 +1134,29 @@ async function api(path, body) {
   } catch (e) { out.textContent = "error: " + e; }
 }
 function player() { const p = val("player").trim(); return p ? { player: p } : {}; }
+function send(path, build) {
+  let body;
+  try {
+    body = build();
+  } catch (e) {
+    out.textContent = "error: " + e.message;
+    return;
+  }
+  api(path, body);
+}
 document.getElementById("status").onclick = () => api("/v1/status");
 document.getElementById("players").onclick = () => api("/v1/players");
 document.getElementById("teleport").onclick = () =>
-  api("/v1/camera/teleport", { ...player(), x: num("x"), y: num("y"), z: num("z"), yaw: num("yaw"), pitch: num("pitch") });
+  send("/v1/camera/teleport", () => ({ ...player(), x: num("x"), y: num("y"), z: num("z"), yaw: num("yaw"), pitch: num("pitch") }));
 document.getElementById("viewcenter").onclick = () =>
-  api("/v1/camera/view-center", { ...player(), x: num("x"), z: num("z") });
+  send("/v1/camera/view-center", () => ({ ...player(), x: num("x"), z: num("z") }));
 document.getElementById("viewoff").onclick = () =>
   api("/v1/camera/view-center", { ...player(), off: true });
 document.getElementById("camerastop").onclick = () => api("/v1/camera/stop", player());
-document.getElementById("tickrate").onclick = () => api("/v1/tick-rate", { rate: num("rate") });
+document.getElementById("tickrate").onclick = () =>
+  send("/v1/tick-rate", () => ({ rate: num("rate") }));
 document.getElementById("tlstart").onclick = () =>
-  api("/v1/timelapse/start", { ...player(), x: num("x"), y: num("y"), z: num("z"), yaw: num("yaw"), pitch: num("pitch"), tick_rate: num("rate") });
+  send("/v1/timelapse/start", () => ({ ...player(), x: num("x"), y: num("y"), z: num("z"), yaw: num("yaw"), pitch: num("pitch"), tick_rate: num("rate") }));
 document.getElementById("tlstop").onclick = () => api("/v1/timelapse/stop", player());
 </script>
 </body>
