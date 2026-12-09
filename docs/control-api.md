@@ -195,21 +195,21 @@ Typical sequence: `POST /v1/timelapse/start` (mod) → `studio record start
 (browser/client, yielding the `.mcpr`) → `POST /v1/timelapse/stop` (mod).
 The `recording_note` in timelapse responses states this split explicitly
 because the server mod does not render video and cannot record by itself.
-`tools/validate_browser_recording.py` exercises exactly this sequence
+`tools/validate_browser_recording.ts` exercises exactly this sequence
 end-to-end (see the README's validation section).
 
-## Python CLI
+## Bun/TypeScript CLI
 
-`tools/livecam_ctl.py` (stdlib only; token from `--token` or
+`tools/livecam_ctl.ts` (run with Bun; token from `--token` or
 `$LIVECAM_TOKEN`, base URL from `--base-url` or `$LIVECAM_BASE_URL`;
 `timelapse-start` needs `--x/--y/--z` without `--points`, and inherits the
 path-starts-at-first-point behaviour above when `--points` is given):
 
 ```bash
-python3 tools/livecam_ctl.py status
-python3 tools/livecam_ctl.py teleport --x 100 --y 80 --z -40 --yaw 90
-python3 tools/livecam_ctl.py tick-rate --rate 200
-python3 tools/livecam_ctl.py timelapse-start --tick-rate 200 \
+bun run tools/livecam_ctl.ts status
+bun run tools/livecam_ctl.ts teleport --x 100 --y 80 --z -40 --yaw 90
+bun run tools/livecam_ctl.ts tick-rate --rate 200
+bun run tools/livecam_ctl.ts timelapse-start --tick-rate 200 \
   --duration-ms 60000 --points "0,80,0,0,0;50,80,50,90,0"
-python3 tools/livecam_ctl.py timelapse-stop
+bun run tools/livecam_ctl.ts timelapse-stop
 ```

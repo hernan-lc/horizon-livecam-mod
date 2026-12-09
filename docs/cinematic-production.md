@@ -11,7 +11,7 @@ body, shaders/GPU belong to the client) are summarized in the README's
 fighting them.
 
 Status: a village timelapse has been validated end-to-end in prior project
-work, and `tools/validate_browser_recording.py` can smoke-test a short
+work, and `tools/validate_browser_recording.ts` can smoke-test a short
 `.mcpr` recording against your own setup. The multi-biome scene set below,
 and the matrix in [`validation-matrix.md`](validation-matrix.md), are the
 **plan to execute** — do not report a scene as validated until you have run
@@ -53,7 +53,7 @@ Do this once per machine/world, before scouting:
    ```bash
    TOKEN=... # your livecam-server.toml token
    curl -s http://127.0.0.1:8765/v1/status -H "Authorization: Bearer $TOKEN"
-   python3 tools/livecam_ctl.py status   # needs $LIVECAM_TOKEN or --token
+   bun run tools/livecam_ctl.ts status   # needs $LIVECAM_TOKEN or --token
    ```
 
    Expect `"ok": true`, `"server_active": true`, a tick that advances
@@ -175,7 +175,7 @@ Control surfaces (all shapes in [`control-api.md`](control-api.md)):
   paste the token per session) for quick teleports/stops.
 - **curl** against `/v1/*` — the only surface besides the panel that covers
   view-center, chunk-area, path, and camera-stop.
-- **`tools/livecam_ctl.py`** — `status`, `teleport`, `tick-rate`,
+- **`tools/livecam_ctl.ts`** — `status`, `teleport`, `tick-rate`,
   `timelapse-start` (fixed or `--points`), `timelapse-stop`. It has no
   view-center/chunk-area/path/camera-stop subcommands; use curl for those.
 
@@ -216,7 +216,7 @@ Example path timelapse via the CLI (existing supported form; coordinates
 are illustrative — use your scouted values):
 
 ```bash
-LIVECAM_TOKEN="$TOKEN" python3 tools/livecam_ctl.py timelapse-start \
+LIVECAM_TOKEN="$TOKEN" bun run tools/livecam_ctl.ts timelapse-start \
   --tick-rate 200 --duration-ms 60000 \
   --points "0,80,0,0,0;50,80,50,90,0"
 # wall-clock at 200 tps is ~6 s, not 60 s — see above
@@ -263,7 +263,7 @@ after timelapse-stop, and slate the scene id in the file name or log (§8).
 To turn a `.mcpr` into video: replay it in the client and capture the
 replay with OBS/MediaRecorder — that export step is external/client-side;
 this repo provides no exporter. The dev harness
-(`tools/validate_browser_recording.py`) automates the `.mcpr` sequence
+(`tools/validate_browser_recording.ts`) automates the `.mcpr` sequence
 above against an external web checkout and structurally validates the
 recovered file (zip with `metaData.json` + non-empty `recording.tmcpr`).
 

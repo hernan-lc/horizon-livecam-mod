@@ -8,7 +8,7 @@ Every other row remains `NOT RUN`. Do not report a row as passed until it
 has been executed exactly as written with the prerequisites and evidence
 described here. Prior project evidence is narrower than this matrix: a
 single village timelapse was validated end-to-end in earlier work, and
-`tools/validate_browser_recording.py` can smoke-test a short `.mcpr`
+`tools/validate_browser_recording.ts` can smoke-test a short `.mcpr`
 recording. Neither counts as a pass for any row below; they only show the
 harness pattern works.
 
@@ -35,7 +35,7 @@ setup, and shader/GPU behavior belongs to that client, not this mod.
 
 ## Harness execution
 
-`tools/cinematic_probe.py` covers an initial seed-1234 subset
+`tools/cinematic_probe.ts` covers an initial seed-1234 subset
 (`tools/cinematic_scenes_seed1234.json`: village/plains timelapse probe
 plus short-path scenes for forest/river, ice spikes, cherry meadow,
 mountain, and desert), staging entities through the server admin API and
@@ -47,7 +47,7 @@ rows below; do not mark rows PASS before running.
 
 ```bash
 export LIVECAM_TOKEN=...  # mod token; never print or commit it
-xvfb-run -a python3 tools/cinematic_probe.py \
+xvfb-run -a bun run tools/cinematic_probe.ts \
     --server HOST:PORT \
     --server-api SERVER_DIR/.horizon/api.json \
     --web-root /path/to/horizon-web \
@@ -56,8 +56,12 @@ xvfb-run -a python3 tools/cinematic_probe.py \
 ```
 
 `xvfb-run -a` provides `DISPLAY`, and the harness launches headed
-Chromium when `DISPLAY` is set (`headless=not os.environ.get("DISPLAY")`
-in `tools/cinematic_probe.py`). **Headless Playwright is not valid for
+Chromium when `DISPLAY` is set (`headless` is `!process.env.DISPLAY` in
+`tools/cinematic_probe.ts`). Run `bun install` once first; for the browser
+executable use `bunx playwright install chromium`, or pass `--chrome-path` /
+set `CHROME_PATH` to a system Chrome/Chromium. The harness serves
+`web/dist` and its resources with its own TypeScript static server — it
+never invokes Horizon Web's `web/serve.py`. **Headless Playwright is not valid for
 Horizon Web WebGPU validation:** runs without a display (for example
 plain headless Chromium) prove at most plumbing, never rendering,
 shader, or visual-quality behavior, and must not be used as evidence for
@@ -116,7 +120,7 @@ to this repo; summarize the factual results in the execution log below.
 ## First probe findings
 
 First real probe: 2026-12-09 03:18–03:23 UTC, seed 1234, harness
-`tools/cinematic_probe.py` run under `xvfb-run -a` with headed Chromium.
+`tools/cinematic_probe.ts` run under `xvfb-run -a` with headed Chromium.
 The harness reported overall `PASS` (exit code 0, about 270.3 s total)
 and all six harness scenes — `village_plains`, `forest_river`,
 `ice_spikes`, `cherry_meadow`, `mountain`, `desert_longjump` — passed
@@ -197,7 +201,7 @@ the log.
 
 | ID | Date | Operator/build (server + client) | Result (PASS/PARTIAL/FAIL/BLOCKED/NOT RUN) | Artifact folder | Notes / failure signature |
 |---|---|---|---|---|---|
-| VM-00 | 2026-12-09 | Seed 1234, `tools/cinematic_probe.py`, headed Chromium under `xvfb-run -a` (SwiftShader) | PASS | — (not retained in repo; see Notes) | Health probe read `/v1/status` twice with advancing tick, `ok` and `server_active`; end-of-run metrics TPS ≈20.014, players 1, loaded chunks 721, entities 104; harness overall PASS exit 0; final tick rate 20 |
+| VM-00 | 2026-12-09 | Seed 1234, `tools/cinematic_probe.ts`, headed Chromium under `xvfb-run -a` (SwiftShader) | PASS | — (not retained in repo; see Notes) | Health probe read `/v1/status` twice with advancing tick, `ok` and `server_active`; end-of-run metrics TPS ≈20.014, players 1, loaded chunks 721, entities 104; harness overall PASS exit 0; final tick rate 20 |
 | VM-01 | 2026-12-09 | Seed 1234 harness, headed Chromium under `xvfb-run -a` (SwiftShader) | PARTIAL | — (not retained in repo; see Notes) | Real browser body joined (readiness 17.311 s), was teleported/pathed through all six scenes and a timelapse was exercised; end-of-run players 1. PARTIAL: a standalone fixed-form timelapse-start spectator check at a single scouted vantage was not isolated exactly as this row requires |
 | VM-10 | 2026-12-09 | Seed 1234 harness | NOT RUN | — | Harness `village_plains` scene ran a two-point timelapse probe, not the sampled-orbit production action; exact row not executed |
 | VM-11 | 2026-12-09 | Seed 1234 harness | NOT RUN | — | `forest_river` ran a short two-point camera path only; lateral herd tracking for a whole production move not executed |

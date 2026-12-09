@@ -1,0 +1,19 @@
+{
+  "name": "horizon-livecam-mod",
+  "private": true,
+  "type": "module",
+  "description": "Rust livecam server mod plus Bun/TypeScript operator tooling (no Python).",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "jszip": "3.10.1",
+    "playwright": "1.65.2"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

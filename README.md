@@ -26,14 +26,14 @@ endpoint shapes read [`docs/control-api.md`](docs/control-api.md).
 | Video encoding on the server | **Nobody — the server mod cannot do this** |
 
 Nothing in this repository starts a browser, a relay, or a shader pack.
-`tools/validate_browser_recording.py` is an optional development harness
+`tools/validate_browser_recording.ts` is an optional development harness
 that drives an external web checkout for end-to-end checks (see
 [Browser recording validation](#browser-recording-validation-dev-harness)).
 
 ## Architecture
 
 ```
-operator: browser panel / curl / tools/livecam_ctl.py
+operator: browser panel / curl / tools/livecam_ctl.ts
                     |  HTTP (std-only TcpListener, 1 thread/connection, max 32 concurrent)
                     v
               src/http.rs  ---- enqueue CommandAction + mpsc reply (10 s wait)
@@ -65,11 +65,12 @@ separately (external):  Horizon Web browser client <-- relay --> game server
   orchestration, path advancement, and per-tick snapshots. Runs only on the
   server thread.
 - `src/config.rs` — `livecam-server.toml` parsing.
-- `tools/livecam_ctl.py` — small Python-stdlib operator CLI wrapping a
+- `tools/livecam_ctl.ts` — small Bun/TypeScript operator CLI wrapping a
   subset of the API (`status`, `teleport`, `tick-rate`, `timelapse-start`,
   `timelapse-stop`); use curl/the HTTP API directly for view-center,
   chunk-area, path, and camera-stop (see
-  [`docs/control-api.md`](docs/control-api.md)).
+  [`docs/control-api.md`](docs/control-api.md)). The web/tooling path is
+  Rust + TypeScript only — no Python anywhere in this repository.
 
 **Threading rule:** `ServerHost` cannot cross threads. HTTP threads only
 enqueue `CommandAction`s and wait on an `mpsc` reply; `server_tick` executes
@@ -212,6 +213,9 @@ Local checks without the game (pure-logic + loopback HTTP tests):
 cargo fmt --check
 cargo test
 cargo check
+bun install
+bun test
+bun run typecheck
 ```
 
 ## Quick start
@@ -229,8 +233,8 @@ curl -s http://127.0.0.1:8765/v1/camera/teleport \
 curl -s http://127.0.0.1:8765/v1/tick-rate \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"rate":200}'
-python3 tools/livecam_ctl.py status
-LIVECAM_TOKEN="$TOKEN" python3 tools/livecam_ctl.py timelapse-start \
+bun run tools/livecam_ctl.ts status
+LIVECAM_TOKEN="$TOKEN" bun run tools/livecam_ctl.ts timelapse-start \
   --x 0 --y 80 --z 0 --tick-rate 200
 ```
 
@@ -252,14 +256,17 @@ All `/v1/*` endpoints require `Authorization: Bearer <token>`.
 
 ## Browser recording validation (dev harness)
 
-`tools/validate_browser_recording.py` is a **development-only validation
+`tools/validate_browser_recording.ts` is a **development-only validation
 harness**; it is not part of the runtime mod and is never loaded by the
 server. Given a running Horizon server (with this mod installed and a token
-available), a Horizon web checkout (`web/serve.py` plus a built
-`target/debug/horizon-web-relay`), and a resources directory, it:
+available), a Horizon web checkout (a built `web/dist` plus
+`target/debug/horizon-web-relay`), and a resources file/directory, it:
 
-1. starts the web server and the web relay on free localhost ports,
-2. launches headless Chromium (WebGPU/SwiftShader flags) autoplaying as the
+1. starts the web server and the web relay on free localhost ports (the
+   static web server is implemented in TypeScript in the harness itself —
+   Horizon Web's `web/serve.py` is never invoked),
+2. launches Chromium (headed when `$DISPLAY` is set, e.g. under
+   `xvfb-run -a`; WebGPU/SwiftShader flags either way) autoplaying as the
    camera player and waits until it has joined and finished terrain loading,
 3. drives a short timelapse through this mod's HTTP API
    (`POST /v1/timelapse/start`, then `.../stop` in a `finally`), interleaved
@@ -277,17 +284,24 @@ structurally valid. No results are claimed here; run the harness against
 your own server/web checkout to validate your setup:
 
 ```bash
-LIVECAM_TOKEN=... python3 tools/validate_browser_recording.py \
+bun install   # once: installs Playwright 1.65.2 (see package.json) and JSZip
+LIVECAM_TOKEN=... bun run tools/validate_browser_recording.ts \
   --server HOST:PORT \
   --web-root /path/to/horizon-web-checkout \
   --resources /path/to/resources \
   --out /tmp/livecamweb.mcpr
 ```
 
-It needs the Python packages `playwright` (with Chromium installed) and
-`websockets` in addition to the standard library. The harness uses a
-headless SwiftShader software renderer, so it validates plumbing and
-recording — not GPU performance or shader appearance. For cinematic
+It needs the npm package `playwright` from `bun install` (then either
+`bunx playwright install chromium` for Playwright's downloaded Chromium, or
+`--chrome-path` / `$CHROME_PATH` pointing at a system Chrome/Chromium). The
+operator websocket uses the global WebSocket API built into Bun — no extra
+package. (Playwright `1.65.3` was not yet published when this harness was
+migrated, so `package.json` pins `1.65.2`, the latest published 1.65.x;
+bump the pin when 1.65.3 lands.) Headless runs use the SwiftShader software
+renderer — and headed-under-Xvfb runs still used SwiftShader in the VM
+probe — so it validates plumbing and recording, not GPU performance or
+shader appearance. For cinematic
 *looking* shots, connect a real GPU browser through the external Horizon
 Web/relay setup and follow
 [`docs/cinematic-production.md`](docs/cinematic-production.md).
