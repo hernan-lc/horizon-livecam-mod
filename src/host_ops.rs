@@ -1,0 +1,431 @@
+//! Execution of queued commands against `ServerHost`. This module only runs
+//! on the server thread (from `server_tick`); HTTP worker threads never see
+//! a host.
+
+use crate::state::{self, ActivePath, CommandAction, PlayerSnapshot, duration_ms_to_ticks};
+use mod_api::serde_json::{Value, json};
+use mod_api::{ChunkArea, ChunkAreaMode, ChunkPos, GameMode, PlayerRef, ServerHost};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+type ExecResult = (u16, Value);
+
+fn err(status: u16, message: impl Into<String>) -> ExecResult {
+    let message = message.into();
+    state::set_last_error(message.clone());
+    (status, json!({ "error": message }))
+}
+
+fn ok(value: Value) -> ExecResult {
+    (200, value)
+}
+
+fn resolve_name(requested: &Option<String>) -> String {
+    match requested {
+        Some(name) => name.clone(),
+        None => state::read_config().camera_player.clone(),
+    }
+}
+
+fn display_name(player: PlayerRef, host: &dyn ServerHost, fallback: &str) -> String {
+    player.name(host).unwrap_or_else(|| fallback.to_owned())
+}
+
+fn resolve_player(
+    host: &mut dyn ServerHost,
+    requested: &Option<String>,
+) -> Result<(PlayerRef, String), ExecResult> {
+    let name = resolve_name(requested);
+    match host.players().player_by_name(&name) {
+        Some(player) => {
+            let shown = display_name(player, host, &name);
+            Ok((player, shown))
+        }
+        None => Err(err(404, format!("player not found: {name}"))),
+    }
+}
+
+fn rotation_for(
+    player: PlayerRef,
+    host: &dyn ServerHost,
+    yaw: Option<f32>,
+    pitch: Option<f32>,
+) -> Option<[f32; 2]> {
+    if yaw.is_none() && pitch.is_none() {
+        return None;
+    }
+    let current = player.entity().rotation(host).unwrap_or([0.0, 0.0]);
+    Some([yaw.unwrap_or(current[0]), pitch.unwrap_or(current[1])])
+}
+
+fn run_tick_rate(host: &mut dyn ServerHost, rate: u32) -> bool {
+    let ran = host.commands().run_command(&format!("tick rate {rate}"));
+    if ran {
+        state::SHARED
+            .current_tick_rate
+            .store(rate, std::sync::atomic::Ordering::SeqCst);
+    }
+    ran
+}
+
+fn stop_path_for(name: &str) -> bool {
+    let mut guard = state::lock_active_path();
+    let matches = guard.as_ref().is_some_and(|path| path.player == name);
+    if matches {
+        *guard = None;
+    }
+    matches
+}
+
+fn start_path(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    name: &str,
+    points: Vec<state::PathPoint>,
+    duration_ms: u64,
+) -> Result<Value, ExecResult> {
+    if points.len() < 2 {
+        return Err(err(400, "points must contain at least 2 points"));
+    }
+    if points.iter().any(|point| !point.finite()) {
+        return Err(err(400, "path points must be finite"));
+    }
+    let duration_ticks = duration_ms_to_ticks(duration_ms);
+    let point_count = points.len();
+    let first = points[0];
+    *state::lock_active_path() = Some(ActivePath {
+        player: name.to_owned(),
+        points,
+        duration_ticks,
+        elapsed_ticks: 0,
+    });
+    if !player
+        .entity()
+        .teleport_to(host, first.position(), Some(first.rotation()))
+    {
+        *state::lock_active_path() = None;
+        return Err(err(500, format!("path teleport refused for {name}")));
+    }
+    Ok(json!({
+        "ok": true,
+        "player": name,
+        "points": point_count,
+        "duration_ms": duration_ms,
+        "duration_ticks": duration_ticks,
+    }))
+}
+
+fn execute(host: &mut dyn ServerHost, action: CommandAction) -> ExecResult {
+    match action {
+        CommandAction::Teleport {
+            player,
+            position,
+            yaw,
+            pitch,
+        } => {
+            let (player_ref, name) = match resolve_player(host, &player) {
+                Ok(pair) => pair,
+                Err(result) => return result,
+            };
+            let rotation = rotation_for(player_ref, host, yaw, pitch);
+            if !player_ref.entity().teleport_to(host, position, rotation) {
+                return err(500, format!("teleport refused for {name}"));
+            }
+            ok(json!({
+                "ok": true,
+                "player": name,
+                "position": position,
+                "rotation": rotation,
+            }))
+        }
+        CommandAction::ViewCenter { player, center } => {
+            let (player_ref, name) = match resolve_player(host, &player) {
+                Ok(pair) => pair,
+                Err(result) => return result,
+            };
+            let target = center.map(|(cx, cz)| ChunkPos::new(cx, cz));
+            if !player_ref.set_view_center(host, target) {
+                return err(500, format!("failed to set view center for {name}"));
+            }
+            let view_center = center.map(|(cx, cz)| json!({ "chunk_x": cx, "chunk_z": cz }));
+            ok(json!({
+                "ok": true,
+                "player": name,
+                "view_center": view_center,
+                "off": center.is_none(),
+            }))
+        }
+        CommandAction::ChunkArea {
+            player,
+            center,
+            radius,
+            ticking,
+        } => {
+            let (player_ref, name) = match resolve_player(host, &player) {
+                Ok(pair) => pair,
+                Err(result) => return result,
+            };
+            if let Some((cx, cz)) = center {
+                let Some(level) = player_ref.level(host) else {
+                    return err(500, format!("player {name} has no level"));
+                };
+                let mode = if ticking {
+                    ChunkAreaMode::Ticking
+                } else {
+                    ChunkAreaMode::Loaded
+                };
+                let area = ChunkArea::new(level, ChunkPos::new(cx, cz), radius, mode);
+                if let Err(refusal) = player_ref.set_chunk_areas(host, &[area]) {
+                    return err(500, format!("chunk areas refused for {name}: {refusal:?}"));
+                }
+                ok(json!({
+                    "ok": true,
+                    "player": name,
+                    "chunk_area": { "chunk_x": cx, "chunk_z": cz, "radius": radius, "mode": if ticking { "ticking" } else { "loaded" } },
+                    "off": false,
+                }))
+            } else if let Err(refusal) = player_ref.set_chunk_areas(host, &[]) {
+                err(
+                    500,
+                    format!("failed to clear chunk areas for {name}: {refusal:?}"),
+                )
+            } else {
+                ok(json!({
+                    "ok": true,
+                    "player": name,
+                    "chunk_area": Value::Null,
+                    "off": true,
+                }))
+            }
+        }
+        CommandAction::TickRate { rate } => {
+            if run_tick_rate(host, rate) {
+                ok(json!({ "ok": true, "rate": rate, "tick_rate": rate }))
+            } else {
+                err(500, "tick rate command failed")
+            }
+        }
+        CommandAction::PathStart {
+            player,
+            points,
+            duration_ms,
+        } => {
+            let point_count = points.len();
+            let (player_ref, name) = match resolve_player(host, &player) {
+                Ok(pair) => pair,
+                Err(result) => return result,
+            };
+            match start_path(host, player_ref, &name, points, duration_ms) {
+                Ok(mut value) => {
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("points".to_owned(), json!(point_count));
+                    }
+                    ok(value)
+                }
+                Err(result) => result,
+            }
+        }
+        CommandAction::CameraStop { player } => {
+            let (player_ref, name) = match resolve_player(host, &player) {
+                Ok(pair) => pair,
+                Err(result) => return result,
+            };
+            let path_stopped = stop_path_for(&name);
+            if !player_ref.set_view_center(host, None) {
+                return err(500, format!("failed to clear view center for {name}"));
+            }
+            ok(json!({
+                "ok": true,
+                "player": name,
+                "path_stopped": path_stopped,
+                "view_center": Value::Null,
+            }))
+        }
+        CommandAction::TimelapseStart {
+            player,
+            position,
+            yaw,
+            pitch,
+            points,
+            duration_ms,
+            tick_rate,
+        } => {
+            let point_count = points.len();
+            let (player_ref, name) = match resolve_player(host, &player) {
+                Ok(pair) => pair,
+                Err(result) => return result,
+            };
+            let spectator = player_ref.set_game_mode(host, GameMode::Spectator);
+            let is_spectator = spectator || player_ref.is_spectator(host) == Some(true);
+            if !is_spectator {
+                return err(500, format!("failed to set spectator mode for {name}"));
+            }
+            if !run_tick_rate(host, tick_rate) {
+                return err(500, "tick rate command failed");
+            }
+            let mut value = if points.is_empty() {
+                let rotation = rotation_for(player_ref, host, yaw, pitch);
+                if !player_ref.entity().teleport_to(host, position, rotation) {
+                    let _ = run_tick_rate(host, 20);
+                    return err(500, format!("timelapse teleport refused for {name}"));
+                }
+                json!({
+                    "ok": true,
+                    "player": name,
+                    "position": position,
+                    "rotation": rotation,
+                    "points": 0,
+                })
+            } else {
+                match start_path(host, player_ref, &name, points, duration_ms) {
+                    Ok(mut path_value) => {
+                        if let Some(obj) = path_value.as_object_mut() {
+                            obj.insert("points".to_owned(), json!(point_count));
+                        }
+                        path_value
+                    }
+                    Err(result) => {
+                        let _ = run_tick_rate(host, 20);
+                        return result;
+                    }
+                }
+            };
+            let note = "Camera body and tick rate are set on the server only; \
+browser/client recording is still required (the server does not render video). \
+Record in the browser/client or with OBS/MediaRecorder.";
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("tick_rate".to_owned(), json!(tick_rate));
+                if point_count > 0 {
+                    obj.insert("duration_ms".to_owned(), json!(duration_ms));
+                }
+                obj.insert("recording_note".to_owned(), json!(note));
+                obj.insert("note".to_owned(), json!(note));
+            }
+            value["spectator"] = json!(true);
+            ok(value)
+        }
+        CommandAction::TimelapseStop { player } => {
+            let (player_ref, name) = match resolve_player(host, &player) {
+                Ok(pair) => pair,
+                Err(result) => return result,
+            };
+            let path_stopped = stop_path_for(&name);
+            let view_cleared = player_ref.set_view_center(host, None);
+            let rate_reset = run_tick_rate(host, 20);
+            if !view_cleared {
+                return err(500, format!("failed to clear view center for {name}"));
+            }
+            if !rate_reset {
+                return err(500, "failed to reset tick rate to 20");
+            }
+            ok(json!({
+                "ok": true,
+                "player": name,
+                "path_stopped": path_stopped,
+                "view_center": Value::Null,
+                "tick_rate": 20,
+            }))
+        }
+    }
+}
+
+/// Drain every queued command (server thread only), replying to each waiter.
+pub fn drain_queue(host: &mut dyn ServerHost) {
+    loop {
+        let command = state::lock_queue().pop_front();
+        let Some(command) = command else {
+            return;
+        };
+        let reply = match catch_unwind(AssertUnwindSafe(|| execute(host, command.action))) {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!("livecam: command execution panicked; recovered");
+                err(500, "internal error while executing command")
+            }
+        };
+        let _ = command.reply.send(reply);
+    }
+}
+
+pub fn fail_pending_commands(message: &str) {
+    let pending: Vec<_> = {
+        let mut queue = state::lock_queue();
+        queue.drain(..).collect()
+    };
+    for command in pending {
+        let _ = command.reply.send((503, json!({ "error": message })));
+    }
+}
+
+/// Advance the active body path by one server tick (server thread only).
+pub fn advance_active_path(host: &mut dyn ServerHost) {
+    let interval = state::read_config().path_teleport_interval_ticks.max(1);
+    let mut path = {
+        let guard = state::lock_active_path();
+        match guard.as_ref() {
+            Some(path) => path.clone(),
+            None => return,
+        }
+    };
+    path.elapsed_ticks = path.elapsed_ticks.saturating_add(1);
+    let finished = path.is_finished();
+    let should_teleport = finished || path.elapsed_ticks % interval == 0;
+
+    let Some(player) = host.players().player_by_name(&path.player) else {
+        *state::lock_active_path() = None;
+        state::set_last_error(format!(
+            "active path player {} not found; path cleared",
+            path.player
+        ));
+        return;
+    };
+
+    let mut teleport_refused = false;
+    if should_teleport {
+        let sample = path.sample();
+        teleport_refused =
+            !player
+                .entity()
+                .teleport_to(host, sample.position(), Some(sample.rotation()));
+        if teleport_refused {
+            state::set_last_error(format!("path teleport refused for {}", path.player));
+        }
+    }
+
+    let mut guard = state::lock_active_path();
+    if finished {
+        *guard = None;
+    } else if let Some(current) = guard.as_mut() {
+        // Only one writer (the server thread) advances paths, but stay
+        // conservative if a stop/start raced in between.
+        if current.player == path.player {
+            current.elapsed_ticks = path.elapsed_ticks;
+        }
+    }
+    let _ = teleport_refused;
+}
+
+/// Snapshot online players + path progress (server thread, each tick end).
+pub fn refresh_snapshot(host: &mut dyn ServerHost, tick: u64) {
+    let mut players = Vec::new();
+    for player in host.players().server_players() {
+        let entity = player.entity();
+        players.push(PlayerSnapshot {
+            name: player.name(host).unwrap_or_else(|| "?".to_owned()),
+            uuid: state::format_uuid(player.uuid()),
+            position: entity.position(host),
+            rotation: entity.rotation(host),
+            spectator: player.is_spectator(host),
+            game_mode: player.game_mode(host).map(|mode| mode.name().to_owned()),
+        });
+    }
+    let active_path = {
+        let guard = state::lock_active_path();
+        guard
+            .as_ref()
+            .map(|path| (path.player.clone(), path.elapsed_ticks, path.duration_ticks))
+    };
+    let mut snapshot = state::lock_snapshot();
+    snapshot.tick = tick;
+    snapshot.players = players;
+    snapshot.active_path = active_path;
+}

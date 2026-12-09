@@ -1,0 +1,12 @@
+[package]
+name = "mod-livecam"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Fetched by cargo horizon-mod into .horizon/sdk; do not commit that directory.
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+
+[profile.release]
+lto = true
+codegen-units = 1
