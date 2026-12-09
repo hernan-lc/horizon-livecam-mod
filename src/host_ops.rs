@@ -76,6 +76,17 @@ fn stop_path_for(name: &str) -> bool {
     matches
 }
 
+/// Clear any active path regardless of owner. A fixed timelapse start
+/// transfers server-wide camera ownership to its player, so the previous
+/// owner's path must be cancelled even though timelapse stop can then no
+/// longer target that previous owner.
+fn clear_active_path() -> bool {
+    let mut guard = state::lock_active_path();
+    let had_active_path = guard.is_some();
+    *guard = None;
+    had_active_path
+}
+
 fn start_path(
     host: &mut dyn ServerHost,
     player: PlayerRef,
@@ -268,7 +279,10 @@ fn execute(host: &mut dyn ServerHost, action: CommandAction) -> ExecResult {
             }
             let mut value = if points.is_empty() {
                 let rotation = rotation_for(player_ref, host, yaw, pitch);
-                let _ = stop_path_for(&name);
+                // Fixed timelapse is a server-wide ownership transition:
+                // cancel any currently active path, whoever owns it, before
+                // teleporting the new fixed camera.
+                let _ = clear_active_path();
                 if !player_ref.entity().teleport_to(host, position, rotation) {
                     if run_tick_rate(host, 20) {
                         state::clear_timelapse_owner();
@@ -484,4 +498,46 @@ pub fn refresh_snapshot(host: &mut dyn ServerHost, tick: u64) {
     snapshot.tick = tick;
     snapshot.players = players;
     snapshot.active_path = active_path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_active_path_clears_another_players_path() {
+        // Regression: CameraA has an active path, then CameraB starts a
+        // fixed timelapse and becomes the timelapse owner. Clearing only
+        // CameraB's path left CameraA's path running, with no valid stop
+        // target. The unconditional clear must remove CameraA's path.
+        *state::lock_active_path() = Some(ActivePath {
+            player: "CameraA".to_owned(),
+            points: vec![
+                state::PathPoint {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+                state::PathPoint {
+                    x: 10.0,
+                    y: 0.0,
+                    z: 0.0,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                },
+            ],
+            duration_ticks: 20,
+            elapsed_ticks: 0,
+            started_tick: 0,
+        });
+
+        assert!(!stop_path_for("CameraB"));
+        assert!(state::lock_active_path().is_some());
+
+        assert!(clear_active_path());
+        assert!(state::lock_active_path().is_none());
+        assert!(!clear_active_path());
+    }
 }
