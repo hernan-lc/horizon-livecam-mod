@@ -1,50 +1,76 @@
 <script setup lang="ts">
 import { useCockpitContext } from "../composables/useCockpit";
+import IconButton from "./IconButton.vue";
 import PanelSection from "./PanelSection.vue";
+
 const cockpit = useCockpitContext();
 const { exportText, importText } = cockpit;
-const btnClass =
-  "m-1 cursor-pointer rounded border border-zinc-600 bg-zinc-700 px-3 py-1.5 text-sm hover:bg-zinc-600 disabled:cursor-not-allowed disabled:opacity-50";
 const areaClass =
-  "my-2 w-full box-border rounded border border-zinc-600 bg-zinc-800 px-2 py-1.5 font-mono text-sm text-zinc-100 placeholder:text-zinc-500";
+  "mt-1.5 w-full rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400";
 </script>
 
 <template>
-  <PanelSection title="Shot export helper (scouting data)">
-    <p class="text-sm text-zinc-400">
-      Generates JSON with the current bookmarks, keyframes, path points and duration for planning
-      cinematic shots. This is labelled scouting data — it is not a full shot-config file — and it
-      never includes the token. Paste it into your shot notes or planning files. Import replaces the
-      current bookmarks/keyframes with the imported non-secret ones (a token field is never
-      imported).
-    </p>
-    <div class="flex flex-wrap">
-      <button id="export-generate" type="button" :class="btnClass" @click="cockpit.generateExport">
-        Generate export
-      </button>
-      <button id="export-copy" type="button" :class="btnClass" @click="cockpit.copyExport">Copy export</button>
-      <button id="export-download" type="button" :class="btnClass" @click="cockpit.downloadExport">
-        Download JSON
-      </button>
+  <PanelSection
+    title="Share · Export / import"
+    icon="download"
+    hint="Scouting JSON with bookmarks, keys, and path points for your shot notes. Never includes the token. Import replaces the current bookmarks/keys (a token field is never imported)."
+  >
+    <div class="flex flex-wrap gap-1.5">
+      <IconButton
+        id="export-generate"
+        icon="layers"
+        label="Generate"
+        size="sm"
+        title="Generate the scout export JSON from the current bookmarks and timeline keys"
+        @click="cockpit.generateExport"
+      />
+      <IconButton
+        id="export-copy"
+        icon="copy"
+        label="Copy"
+        size="sm"
+        title="Copy the scout export JSON to the clipboard"
+        @click="cockpit.copyExport"
+      />
+      <IconButton
+        id="export-download"
+        icon="download"
+        label="Download JSON"
+        size="sm"
+        title="Download the scout export as livecam-scouting.json"
+        @click="cockpit.downloadExport"
+      />
     </div>
     <textarea
       id="export-out"
       v-model="exportText"
       :class="areaClass"
-      rows="10"
+      rows="5"
       readonly
       placeholder="Scout export JSON will appear here."
+      aria-label="Scout export JSON output"
+      title="Generated scout export (read-only). No token is ever included."
     ></textarea>
-    <label class="text-sm text-zinc-300" for="import-in">Import scout JSON</label>
+    <label class="mt-2.5 block text-[10px] font-semibold tracking-widest text-zinc-500 uppercase" for="import-in">
+      Import scout JSON
+    </label>
     <textarea
       id="import-in"
       v-model="importText"
       :class="areaClass"
-      rows="6"
-      placeholder="Paste a livecam-scouting-data JSON payload here to restore its bookmarks/keyframes."
+      rows="4"
+      placeholder="Paste a livecam-scouting-data JSON payload here to restore its bookmarks/keys."
+      title="Paste a previously exported scout JSON here, then choose Import scout JSON below"
     ></textarea>
-    <button id="import-apply" type="button" :class="btnClass" @click="cockpit.importExport">
-      Import scout JSON
-    </button>
+    <div class="mt-1.5">
+      <IconButton
+        id="import-apply"
+        icon="upload"
+        label="Import scout JSON"
+        size="sm"
+        title="Replace bookmarks and timeline keys with the non-secret scouting data pasted above"
+        @click="cockpit.importExport"
+      />
+    </div>
   </PanelSection>
 </template>

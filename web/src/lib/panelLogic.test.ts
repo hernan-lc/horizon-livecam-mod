@@ -113,6 +113,19 @@ describe("players, bookmarks, and keyframes", () => {
     );
   });
 
+  test("tickRateInputFromStatus extracts a valid server rate and rejects invalid payloads", () => {
+    expect(L.tickRateInputFromStatus({ current_tick_rate: 20 })).toBe("20");
+    expect(L.tickRateInputFromStatus({ current_tick_rate: 40 })).toBe("40");
+    expect(L.tickRateInputFromStatus({})).toBeNull();
+    expect(L.tickRateInputFromStatus(null)).toBeNull();
+    expect(L.tickRateInputFromStatus(undefined)).toBeNull();
+    expect(L.tickRateInputFromStatus("nope")).toBeNull();
+    expect(L.tickRateInputFromStatus({ current_tick_rate: 0 })).toBeNull();
+    expect(L.tickRateInputFromStatus({ current_tick_rate: 10001 })).toBeNull();
+    expect(L.tickRateInputFromStatus({ current_tick_rate: 20.5 })).toBeNull();
+    expect(L.tickRateInputFromStatus({ current_tick_rate: "nope" })).toBeNull();
+  });
+
   test("bookmarks normalize, overwrite by name, and delete", () => {
     const first = L.normalizeBookmark({ name: "  village dawn ", x: 1, y: 80, z: 2 });
     expect(first).toEqual({ name: "village dawn", x: 1, y: 80, z: 2, yaw: 0, pitch: 0 });

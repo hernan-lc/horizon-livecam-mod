@@ -391,6 +391,143 @@ export function formatStatusSummary(data: unknown): string {
   );
 }
 
+/**
+ * Tick-rate input value (string form) from a `/v1/status` payload, or
+ * null when `current_tick_rate` is missing/invalid/out of range. Used
+ * only for a targeted post-action sync (after an explicit set-rate or a
+ * timelapse stop restores the server rate), never on periodic
+ * auto-refresh, so an unsent tick-rate edit is not clobbered — the
+ * `/v1/status` payload is the source of truth for the server's rate.
+ */
+export function tickRateInputFromStatus(status: unknown): string | null {
+  if (!status || typeof status !== "object") return null;
+  try {
+    return String(parseTickRate((status as Record<string, unknown>).current_tick_rate));
+  } catch {
+    return null;
+  }
+}
+
+/* ---------------- editor timeline helpers ---------------- */
+
+/** Compact one-line pose for timeline/library cards (not the full form). */
+export function formatCompactPose(pose: {
+  x?: unknown;
+  y?: unknown;
+  z?: unknown;
+} | null | undefined): string {
+  if (!pose) return "-";
+  return (
+    "X " + formatNumber(pose.x) + " · Y " + formatNumber(pose.y) + " · Z " + formatNumber(pose.z)
+  );
+}
+
+/** Display title for a timeline keyframe card: its name, else "Key N". */
+export function keyframeLabel(keyframe: Keyframe | null | undefined, index: number): string {
+  const name = typeof keyframe?.name === "string" ? keyframe.name.trim() : "";
+  if (name) return name;
+  const n = Number.isFinite(index) ? Math.floor(index) + 1 : 1;
+  return "Key " + n;
+}
+
+/**
+ * Clamp a selected-keyframe index to the current list. An empty list
+ * has no selection (-1); any stale/out-of-range index falls back to
+ * the nearest valid card instead of pointing past the end.
+ */
+export function clampKeyframeSelection(length: unknown, selected: unknown): number {
+  const len = typeof length === "number" && Number.isFinite(length) ? Math.floor(length) : 0;
+  if (len <= 0) return -1;
+  const sel =
+    typeof selected === "number" && Number.isFinite(selected) ? Math.floor(selected) : 0;
+  return Math.min(Math.max(sel, 0), len - 1);
+}
+
+/** A camera path can be sent once it has at least two keyframes. */
+export function canPlayPath(keyframes: unknown): boolean {
+  return Array.isArray(keyframes) && keyframes.length >= 2 && keyframes.length <= MAX_PATH_POINTS;
+}
+
+function keyCountOf(input: unknown): number {
+  if (Array.isArray(input)) return input.length;
+  const n = typeof input === "number" ? input : Number(input);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/**
+ * How many more keys are needed before a path can play (0 when the
+ * 2-key minimum is already met). Accepts a key count or the keyframe
+ * list itself. This is the single source for the transport summary
+ * and the play-button tooltips, so they can never disagree (e.g.
+ * claiming "add 1 more key" when the timeline is empty).
+ */
+export function keysNeededToPlay(input: unknown): number {
+  const count = keyCountOf(input);
+  return count >= 2 ? 0 : 2 - count;
+}
+
+/**
+ * Pluralized visible key count: "0 keys", "1 key", "2 keys". Accepts a
+ * key count or the keyframe list itself (like `keysNeededToPlay`). This
+ * is the single source for every visible key-count chip/label so the
+ * UI never renders "1 keys".
+ */
+export function keyCountLabel(input: unknown): string {
+  const count = keyCountOf(input);
+  return count === 1 ? "1 key" : `${count} keys`;
+}
+
+/**
+ * Why a path cannot play yet, as a short accurately pluralized clause,
+ * or null when it can play (2..MAX_PATH_POINTS keys):
+ * - under the minimum: "add 1 more key" / "add 2 more keys"
+ * - over the maximum: "remove 1 excess key (max 1024)" /
+ *   "remove 2 excess keys (max 1024)"
+ *
+ * Play-button tooltips must use this instead of deriving text from
+ * `keysNeededToPlay` alone: that helper returns 0 both for a playable
+ * count and for an over-max count, which previously produced the
+ * nonsensical "add 0 more keys" tooltip above MAX_PATH_POINTS.
+ */
+export function pathPlayBlockerLabel(input: unknown): string | null {
+  const count = keyCountOf(input);
+  if (count > MAX_PATH_POINTS) {
+    const excess = count - MAX_PATH_POINTS;
+    return excess === 1
+      ? `remove 1 excess key (max ${MAX_PATH_POINTS})`
+      : `remove ${excess} excess keys (max ${MAX_PATH_POINTS})`;
+  }
+  const needed = keysNeededToPlay(count);
+  if (needed === 0) return null;
+  return needed === 1 ? "add 1 more key" : `add ${needed} more keys`;
+}
+
+/**
+ * Short status label for the transport bar: "ready to play" once the
+ * 2-key minimum is met, otherwise the accurately pluralized number
+ * of keys still needed ("add 1 more key to play" /
+ * "add 2 more keys to play"), or "too many keys to play" over the max.
+ */
+export function pathPlayStatusLabel(input: unknown): string {
+  const count = keyCountOf(input);
+  if (count > MAX_PATH_POINTS) return "too many keys to play";
+  const blocker = pathPlayBlockerLabel(count);
+  if (blocker === null) return "ready to play";
+  return `${blocker} to play`;
+}
+
+/** Human duration for the timeline rail: "800ms", "8s", "1.5m". */
+export function formatDurationLabel(raw: unknown): string {
+  try {
+    const ms = parseDurationMs(raw);
+    if (ms < 1000) return ms + "ms";
+    if (ms < 60000) return formatNumber(ms / 1000) + "s";
+    return formatNumber(ms / 60000) + "m";
+  } catch {
+    return isBlank(raw) ? "-" : String(raw).trim();
+  }
+}
+
 /* ---------------- storage (non-secret data only) ---------------- */
 
 export function memoryStorage(): StorageLike {

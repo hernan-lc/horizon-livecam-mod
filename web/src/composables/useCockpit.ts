@@ -37,7 +37,10 @@ export function useCockpit() {
 
   const viewerUrlInput = ref("");
   const viewerUrl = ref(L.loadViewerUrl(storage));
-  const viewerVisible = ref(false);
+  // Preview-first: a saved viewer URL is shown immediately on load;
+  // the hide/show control still works from there.
+  const viewerVisible = ref(Boolean(viewerUrl.value));
+  const selectedKeyframeIndex = ref(-1);
   const viewerStatus = ref(
     "No viewer URL saved yet. Entering one is optional — without it, use your usual Horizon Web/native viewer beside this tab.",
   );
@@ -56,6 +59,13 @@ export function useCockpit() {
 
   const stickySummary = computed(() => L.feedbackSummary(outText.value));
   const statusSummary = computed(() => L.formatStatusSummary(statusData.value));
+  const canPlayPath = computed(() => L.canPlayPath(keyframes.value));
+  const effectiveSelectedKeyframeIndex = computed(() =>
+    L.clampKeyframeSelection(keyframes.value.length, selectedKeyframeIndex.value),
+  );
+  const selectedKeyframe = computed(
+    () => keyframes.value[effectiveSelectedKeyframeIndex.value] ?? null,
+  );
   const playerRows = computed(() =>
     players.value.map((playerInfo) => ({
       player: playerInfo,
@@ -160,15 +170,52 @@ export function useCockpit() {
       return false;
     }
     keyframes.value = [...keyframes.value, validated];
+    selectedKeyframeIndex.value = keyframes.value.length - 1;
     persistKeyframes();
     return true;
   }
+
+  // Keep the raw selection in range after import/clear/delete paths
+  // that replace the keyframe list wholesale.
+  watch(
+    () => keyframes.value.length,
+    (length) => {
+      selectedKeyframeIndex.value = L.clampKeyframeSelection(length, selectedKeyframeIndex.value);
+    },
+  );
 
   async function refreshLive(showOut: boolean): Promise<void> {
     const result = await call(() => api.getStatus(), showOut);
     if (result?.json) {
       statusData.value = result.json;
       if (Array.isArray(result.json.players)) players.value = result.json.players;
+    }
+  }
+
+  function isOkResult(result: ApiResult | null): boolean {
+    return result !== null && result.status >= 200 && result.status < 300;
+  }
+
+  /**
+   * Targeted tick-rate sync (NOT part of periodic auto-refresh, so an
+   * unsent tick-rate edit is never clobbered): quietly re-read
+   * `/v1/status` and set the tick-rate input from the server's actual
+   * `current_tick_rate`. Used after a successful explicit set-rate and
+   * after a successful timelapse stop (the server restores its own rate
+   * on stop, e.g. 40 -> 20, which previously left the input stale at
+   * the timelapse rate until reload). Failures are swallowed quietly:
+   * the input and the output log are left untouched.
+   */
+  async function syncTickRateFromStatus(): Promise<void> {
+    try {
+      const result = await api.getStatus();
+      if (!result.json || !isOkResult(result)) return;
+      statusData.value = result.json;
+      if (Array.isArray(result.json.players)) players.value = result.json.players;
+      const serverTickRate = L.tickRateInputFromStatus(result.json);
+      if (serverTickRate !== null) tickRate.value = serverTickRate;
+    } catch {
+      /* quiet sync: leave input/output untouched on failure */
     }
   }
 
@@ -271,11 +318,16 @@ export function useCockpit() {
     void call(() => api.chunkArea({ ...playerField(), off: true }));
   }
 
-  function setTickRate(): void {
-    send(
-      () => L.parseTickRate(tickRate.value),
-      (rate) => api.setTickRate(rate),
-    );
+  async function setTickRate(): Promise<void> {
+    let rate: number;
+    try {
+      rate = L.parseTickRate(tickRate.value);
+    } catch (e) {
+      reportError(e);
+      return;
+    }
+    const result = await call(() => api.setTickRate(rate));
+    if (isOkResult(result)) await syncTickRateFromStatus();
   }
 
   function timelapseStart(): void {
@@ -285,8 +337,12 @@ export function useCockpit() {
     );
   }
 
-  function timelapseStop(): void {
-    void call(() => api.timelapseStop(playerField()));
+  async function timelapseStop(): Promise<void> {
+    const result = await call(() => api.timelapseStop(playerField()));
+    // The server restores its own tick rate on stop; sync the input from
+    // /v1/status so it reflects actual server state, not the stale
+    // timelapse rate the user had typed before starting.
+    if (isOkResult(result)) await syncTickRateFromStatus();
   }
 
   /* ----- bookmarks ----- */
@@ -352,16 +408,43 @@ export function useCockpit() {
   /* ----- path builder ----- */
 
   function useKeyframe(keyframe: Keyframe): void {
+    const at = keyframes.value.indexOf(keyframe);
+    if (at >= 0) selectedKeyframeIndex.value = at;
     setPoseInputs(keyframe);
   }
 
+  /** Timeline click: select a card and load it into the inspector pose. */
+  function selectKeyframe(index: number): void {
+    const clamped = L.clampKeyframeSelection(keyframes.value.length, index);
+    if (clamped < 0) return;
+    selectedKeyframeIndex.value = clamped;
+    const keyframe = keyframes.value[clamped];
+    if (keyframe) {
+      setPoseInputs(keyframe);
+      setOut(
+        `Loaded keyframe #${clamped + 1} “${L.keyframeLabel(keyframe, clamped)}” into the inspector. ` +
+          "Edit the pose, teleport, or keep it on the timeline.",
+      );
+    }
+  }
+
   function moveKeyframe(index: number, delta: number): void {
+    const target = index + delta;
     keyframes.value = L.moveItem<Keyframe>(keyframes.value, index, delta);
+    if (target >= 0 && target < keyframes.value.length) {
+      if (selectedKeyframeIndex.value === index) selectedKeyframeIndex.value = target;
+      else if (selectedKeyframeIndex.value === target) selectedKeyframeIndex.value = index;
+    }
     persistKeyframes();
   }
 
   function deleteKeyframe(index: number): void {
     keyframes.value = L.removeItemAt<Keyframe>(keyframes.value, index);
+    if (selectedKeyframeIndex.value > index) selectedKeyframeIndex.value -= 1;
+    selectedKeyframeIndex.value = L.clampKeyframeSelection(
+      keyframes.value.length,
+      selectedKeyframeIndex.value,
+    );
     persistKeyframes();
   }
 
@@ -396,6 +479,7 @@ export function useCockpit() {
 
   function clearKeyframes(): void {
     keyframes.value = [];
+    selectedKeyframeIndex.value = -1;
     persistKeyframes();
     setOut("Cleared all path keyframes (this does not stop a running camera path; use Stop camera for that).");
   }
@@ -465,7 +549,9 @@ export function useCockpit() {
       if (parsed.viewerUrl !== undefined) {
         viewerUrl.value = L.saveViewerUrl(storage, L.VIEWER_URL_KEY, parsed.viewerUrl);
         viewerUrlInput.value = viewerUrl.value;
+        viewerVisible.value = Boolean(viewerUrl.value);
       }
+      selectedKeyframeIndex.value = keyframes.value.length > 0 ? 0 : -1;
       persistBookmarks();
       persistKeyframes();
       setOut(
@@ -487,6 +573,7 @@ export function useCockpit() {
   function saveViewer(): void {
     try {
       persistViewerUrl();
+      if (viewerUrl.value) viewerVisible.value = true;
       viewerStatus.value = viewerUrl.value
         ? "Saved viewer URL locally (non-secret). The viewer is external Horizon Web/native rendering — this mod page does not render video."
         : "Viewer URL cleared. This mod page is the control/scouting cockpit and does not render video.";
@@ -498,6 +585,7 @@ export function useCockpit() {
   function persistViewerUrlFromInput(): void {
     try {
       persistViewerUrl();
+      if (viewerUrl.value) viewerVisible.value = true;
     } catch (e) {
       viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
     }
@@ -568,6 +656,10 @@ export function useCockpit() {
     importText,
     stickySummary,
     statusSummary,
+    canPlayPath,
+    selectedKeyframeIndex,
+    effectiveSelectedKeyframeIndex,
+    selectedKeyframe,
     playerRows,
     setOut,
     refreshLive: () => void refreshLive(true),
@@ -590,6 +682,7 @@ export function useCockpit() {
     addBookmarkToPath,
     deleteBookmark: deleteBookmarkByName,
     useKeyframe,
+    selectKeyframe,
     moveKeyframe,
     deleteKeyframe,
     addCurrentPoseAsKeyframe,

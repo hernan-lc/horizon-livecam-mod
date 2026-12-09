@@ -1,52 +1,50 @@
 <script setup lang="ts">
 import { provide } from "vue";
 import { CockpitKey, useCockpit } from "./composables/useCockpit";
-import BookmarkPanel from "./components/BookmarkPanel.vue";
-import CameraControlsPanel from "./components/CameraControlsPanel.vue";
-import ConnectionPanel from "./components/ConnectionPanel.vue";
+import EditorTimeline from "./components/EditorTimeline.vue";
 import ExportPanel from "./components/ExportPanel.vue";
-import ExternalViewerPanel from "./components/ExternalViewerPanel.vue";
+import HeaderBar from "./components/HeaderBar.vue";
+import InspectorPanel from "./components/InspectorPanel.vue";
 import OutputPanel from "./components/OutputPanel.vue";
-import PathBuilderPanel from "./components/PathBuilderPanel.vue";
-import StatusPanel from "./components/StatusPanel.vue";
-import StickyStatus from "./components/StickyStatus.vue";
-import TimelapsePanel from "./components/TimelapsePanel.vue";
+import PreviewStage from "./components/PreviewStage.vue";
+import SceneLibraryPanel from "./components/SceneLibraryPanel.vue";
+import TransportBar from "./components/TransportBar.vue";
 
 provide(CockpitKey, useCockpit());
 </script>
 
 <template>
-  <div class="min-h-screen bg-zinc-950 px-4 py-6 text-zinc-100">
-    <div class="mx-auto max-w-6xl">
-      <header>
-        <h1 class="mb-1 text-2xl font-bold">Livecam Scouting Cockpit</h1>
-        <p class="text-sm text-zinc-400">
-          Server-side camera control for scouting trailer/cinematic locations. The token is never
-          stored by this page — paste it per session; it lives only in the field below (and in
-          request headers) until you close or reload the tab.
-        </p>
-        <p class="my-3 rounded-md border border-amber-800 bg-amber-950 px-3 py-2 text-sm">
-          <strong>This mod page does not render video.</strong> Pixels come from the external
-          Horizon Web/native viewer you connect as the camera player. This page is the
-          control/scouting cockpit; the panel below can open or embed that external viewer, but
-          the viewer — not this server — does the rendering.
-        </p>
-      </header>
+  <div class="flex min-h-screen flex-col bg-zinc-950 text-zinc-100 lg:h-screen lg:overflow-hidden">
+    <HeaderBar />
 
-      <StickyStatus />
-
-      <main class="grid gap-4 xl:grid-cols-2">
-        <ConnectionPanel />
-        <ExternalViewerPanel />
-        <StatusPanel />
-        <CameraControlsPanel />
-        <BookmarkPanel />
-        <PathBuilderPanel />
+    <div
+      class="grid flex-1 lg:min-h-0 lg:grid-cols-[290px_minmax(0,1fr)_330px] xl:grid-cols-[310px_minmax(0,1fr)_350px]"
+    >
+      <!-- Scene library: players + bookmarks + share/export (left rail) -->
+      <aside
+        class="order-3 border-t border-zinc-800 bg-zinc-950 lg:order-1 lg:min-h-0 lg:overflow-y-auto lg:border-t-0 lg:border-r"
+        aria-label="Scene library"
+      >
+        <SceneLibraryPanel />
         <ExportPanel />
-        <TimelapsePanel />
-      </main>
+      </aside>
 
-      <OutputPanel />
+      <!-- Preview first, always: stage + transport (center) -->
+      <section class="order-1 flex min-w-0 flex-col lg:order-2 lg:min-h-0" aria-label="Preview and transport">
+        <PreviewStage class="min-h-0 flex-1" />
+        <TransportBar />
+      </section>
+
+      <!-- Inspector: manual pose + automatic path/timelapse, both always visible (right rail) -->
+      <aside
+        class="order-2 border-t border-zinc-800 bg-zinc-950 lg:order-3 lg:min-h-0 lg:overflow-y-auto lg:border-t-0 lg:border-l"
+        aria-label="Camera inspector"
+      >
+        <InspectorPanel />
+      </aside>
     </div>
+
+    <EditorTimeline />
+    <OutputPanel />
   </div>
 </template>
