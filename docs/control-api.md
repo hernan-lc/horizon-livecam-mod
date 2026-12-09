@@ -118,7 +118,8 @@ mod's areas for the player.
 - Piecewise-linear between points, equal time per segment, shortest-angle
   yaw. Duration is converted at nominal 20 tps (`duration_ms / 50` ticks);
   the path advances one tick per server tick, so a higher tick rate
-  finishes it sooner in wall-clock time.
+  finishes it sooner in wall-clock time. To last `W` ms of wall clock at
+  tick rate `R`, send `duration_ms = W * R / 20` (e.g. 7000 ms at 80 → 28000).
 - The body teleports to the first point immediately, then every
   `path_teleport_interval_ticks`, and finally to the exact last point.
 - One active path at a time; starting a new path replaces the old one.

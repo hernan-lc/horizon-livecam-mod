@@ -777,49 +777,104 @@ export function normalizeOpfsRecordingPath(pathIn: string): string {
   return `home/horizon/${pathIn}`;
 }
 
-export const OPFS_READ_JS = `
-async (path) => {
-  try { globalThis.horizonFlush?.(); } catch (e) { /* best effort flush */ }
-  await new Promise((resolve) => setTimeout(resolve, 1000));
-  const parts = String(path).split('/').filter((p) => p.length > 0);
-  if (parts.length === 0) throw new Error('empty OPFS path');
-  let dir = await navigator.storage.getDirectory();
-  for (const part of parts.slice(0, -1)) {
-    dir = await dir.getDirectoryHandle(part);
+/**
+ * Browser-side OPFS reader, serialized by Playwright `page.evaluate`.
+ *
+ * This MUST be passed to `page.evaluate` as a real function (see
+ * {@link readOpfsFileOnce}). Passing its source as a string such as
+ * `"async (path) => {...}"` makes Playwright evaluate the arrow function
+ * as an expression and return `undefined` without ever invoking it, so
+ * the file is never read. The function is self-contained (no module
+ * closures/imports) because Playwright serializes it via `toString()`;
+ * every browser global is reached through `globalThis`.
+ */
+export async function opfsReadInPage(inPath: string): Promise<string> {
+  const g = globalThis as unknown as {
+    horizonFlush?: () => Promise<void> | void;
+    navigator: {
+      storage: {
+        getDirectory(): Promise<{
+          getDirectoryHandle(part: string): Promise<unknown>;
+          getFileHandle(part: string): Promise<{
+            getFile(): Promise<{ arrayBuffer(): Promise<ArrayBuffer> }>;
+          }>;
+        }>;
+      };
+    };
+    btoa(data: string): string;
+  };
+  try {
+    await g.horizonFlush?.();
+  } catch {
+    /* best effort flush */
   }
-  const handle = await dir.getFileHandle(parts[parts.length - 1]);
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  const parts = String(inPath).split("/").filter((p) => p.length > 0);
+  if (parts.length === 0) throw new Error("empty OPFS path");
+  let dir = await g.navigator.storage.getDirectory();
+  for (const part of parts.slice(0, -1)) {
+    dir = (await (dir as { getDirectoryHandle(p: string): Promise<unknown> }).getDirectoryHandle(part)) as typeof dir;
+  }
+  const handle = await dir.getFileHandle(parts[parts.length - 1] as string);
   const file = await handle.getFile();
   const buf = new Uint8Array(await file.arrayBuffer());
-  let binary = '';
+  let binary = "";
   const chunkSize = 0x8000;
   for (let i = 0; i < buf.length; i += chunkSize) {
     binary += String.fromCharCode(...buf.subarray(i, i + chunkSize));
   }
-  return btoa(binary);
+  return g.btoa(binary);
 }
-`;
 
-export async function readOpfsFile(page: Page, opfsPath: string): Promise<Buffer> {
+/**
+ * Serialized, already-invoked OPFS read script for callers that must pass
+ * a string to `page.evaluate`: `(${fn})(${JSON path})` evaluates to the
+ * read itself, never to the bare function. Prefer passing
+ * {@link opfsReadInPage} directly (see {@link readOpfsFileOnce}).
+ */
+export function opfsReadScript(pathIn: string): string {
+  return `(${opfsReadInPage.toString()})(${JSON.stringify(pathIn)})`;
+}
+
+/**
+ * Back-compat name for the serialized reader function source. Evaluate it
+ * only via {@link opfsReadScript} (invoked form) or pass
+ * {@link opfsReadInPage} itself; handing this bare string to
+ * `page.evaluate` would evaluate the function value and never call it.
+ */
+export const OPFS_READ_JS = opfsReadInPage.toString();
+
+/** Single OPFS read attempt (no retry); see {@link readOpfsFile} for the polling wrapper. */
+export async function readOpfsFileOnce(page: Page, opfsPath: string): Promise<Buffer> {
   let encoded: unknown;
   try {
-    encoded = await (page.evaluate as (script: string, arg: string) => Promise<unknown>)(
-      OPFS_READ_JS,
+    // Pass the actual function so Playwright invokes it with `opfsPath`.
+    // (Passing the source string would not invoke the arrow function.)
+    encoded = await (page.evaluate as unknown as (fn: unknown, arg: string) => Promise<unknown>)(
+      opfsReadInPage,
       opfsPath,
     );
   } catch (error) {
     throw new HarnessError(`failed to read ${reprValue(opfsPath)} from browser OPFS: ${scrub(error)}`);
   }
+  // An empty string is ambiguous: it is both "no data" and the base64 of a
+  // zero-byte file. Either way it is not a successful read.
   if (!encoded || typeof encoded !== "string") {
     throw new HarnessError(`browser OPFS read of ${reprValue(opfsPath)} returned no data`);
   }
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
     throw new HarnessError(`OPFS payload for ${reprValue(opfsPath)} is not valid base64: invalid characters`);
   }
+  let decoded: Buffer;
   try {
-    return Buffer.from(encoded, "base64");
+    decoded = Buffer.from(encoded, "base64");
   } catch (error) {
     throw new HarnessError(`OPFS payload for ${reprValue(opfsPath)} is not valid base64: ${scrub(error)}`);
   }
+  if (decoded.length === 0) {
+    throw new HarnessError(`browser OPFS read of ${reprValue(opfsPath)} returned no data`);
+  }
+  return decoded;
 }
 
 export async function validateMcpr(data: Uint8Array): Promise<void> {
@@ -845,6 +900,95 @@ export async function validateMcpr(data: Uint8Array): Promise<void> {
   if (bytes.length <= 0) {
     throw new HarnessError(".mcpr recording.tmcpr is empty");
   }
+}
+
+/** Default bounded poll for a just-stopped recording still flushing to OPFS. */
+export const OPFS_RECORDING_READ_TIMEOUT_MS = 30_000;
+export const OPFS_RECORDING_READ_INTERVAL_MS = 500;
+
+export interface ReadOpfsFileOptions {
+  /** Total poll budget; `0` means a single attempt. Defaults to 30s. */
+  timeoutMs?: number;
+  /** Delay between attempts. Defaults to 500ms. */
+  intervalMs?: number;
+  /** Injectable sleep (tests use a fake clock; must advance `nowFn` if faked). */
+  sleepFn?: (ms: number) => Promise<void>;
+  /** Injectable clock, in milliseconds. Defaults to `Date.now`. */
+  nowFn?: () => number;
+  /** Injectable single-attempt read (tests); defaults to {@link readOpfsFileOnce}. */
+  readOnceFn?: (page: Page, opfsPath: string) => Promise<Buffer>;
+  /**
+   * Structural validator applied to each non-empty read. `null` disables it.
+   * When omitted, `readOpfsFile` validates `.mcpr` paths with
+   * {@link validateMcpr} and skips validation for other paths.
+   */
+  validateFn?: ((data: Uint8Array) => Promise<void>) | null;
+}
+
+/**
+ * Poll `readOnce` until it yields non-empty bytes passing `validateFn`
+ * (structurally valid `.mcpr` by default), or the timeout budget expires.
+ *
+ * A just-stopped browser recording may still be flushing to OPFS, so the
+ * first reads can observe a missing/zero-byte/truncated file. Those are
+ * transient: retry instead of failing immediately. A zero-length read is
+ * never success (empty base64 is ambiguous with no data). On timeout the
+ * last error is rethrown unchanged, preserving its exact message.
+ */
+export async function retryOpfsRead(
+  readOnce: () => Promise<Buffer>,
+  opfsPath: string,
+  options: Omit<ReadOpfsFileOptions, "readOnceFn"> = {},
+): Promise<Buffer> {
+  const timeoutMs = options.timeoutMs ?? OPFS_RECORDING_READ_TIMEOUT_MS;
+  const intervalMs = options.intervalMs ?? OPFS_RECORDING_READ_INTERVAL_MS;
+  const sleepFn = options.sleepFn ?? ((ms: number) => sleep(ms));
+  const nowFn = options.nowFn ?? Date.now;
+  const validateFn: ((data: Uint8Array) => Promise<void>) | null =
+    options.validateFn !== undefined ? options.validateFn : (data) => validateMcpr(data);
+  const deadline = nowFn() + Math.max(0, timeoutMs);
+  let lastError: unknown = null;
+  for (;;) {
+    try {
+      const data = await readOnce();
+      if (!data || data.length === 0) {
+        throw new HarnessError(`browser OPFS read of ${reprValue(opfsPath)} returned no data`);
+      }
+      if (validateFn) await validateFn(data);
+      return data;
+    } catch (error) {
+      if (error instanceof InterruptError) throw error;
+      lastError = error;
+      const remaining = deadline - nowFn();
+      if (remaining <= 0) break;
+      await sleepFn(Math.min(intervalMs, remaining));
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Read an OPFS file, polling briefly for a still-flushing recording.
+ *
+ * For `.mcpr` paths (the `studio record stop` case) each non-empty read is
+ * structurally validated, so a truncated/invalid archive is retried too;
+ * the last error is preserved verbatim if the budget expires. Pass
+ * `timeoutMs: 0` for a single attempt, or `validateFn: null` to read a
+ * non-recording file without `.mcpr` validation.
+ */
+export async function readOpfsFile(
+  page: Page,
+  opfsPath: string,
+  options: ReadOpfsFileOptions = {},
+): Promise<Buffer> {
+  const readOnceFn = options.readOnceFn ?? readOpfsFileOnce;
+  const validateFn =
+    options.validateFn !== undefined
+      ? options.validateFn
+      : /\.mcpr$/i.test(opfsPath)
+        ? (data: Uint8Array) => validateMcpr(data)
+        : null;
+  return retryOpfsRead(() => readOnceFn(page, opfsPath), opfsPath, { ...options, validateFn });
 }
 
 // ---------------------------------------------------------------------------

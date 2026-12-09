@@ -306,6 +306,168 @@ shader appearance. For cinematic
 Web/relay setup and follow
 [`docs/cinematic-production.md`](docs/cinematic-production.md).
 
+## Multi-biome cinematic video (production harness)
+
+`tools/cinematic_video.ts` chains the two halves into one real video:
+it records **one** `.mcpr` across the six seed-1234 scenes
+(`tools/cinematic_scenes_seed1234.json`, summoning each scene's tagged
+entities and capturing exact per-scene elapsed-ms timing into a
+manifest; village records 7 s at tick rate 80, the other scenes 5 s at
+20). Per scene it also bakes the shot orbit into the recording as a
+server-driven camera path (`POST /v1/camera/path`, ~250 ms samples of
+`[x, y, z, yaw, pitch]` from `tools/cinematic_shots_seed1234.json` —
+radii/heights/angles per scene, yaw/pitch always aimed at the scene
+target; village starts at 5deg with radius 36 and height 26, and
+cherry meadow stays in its proven -105deg to -75deg visible
+band, high enough to clear the canopy/dirt wall), started with a 200 ms
+camera-path pre-roll
+(`CAMERA_PATH_PREROLL_MS`) slept after the path starts and before
+the segment start is captured — so the path-activation/teleport
+packets are already in the `.mcpr` at `start_ms`, instead of racing
+the first teleport — and stopped (best effort) after the segment
+end. The total sent path duration is unchanged: the pre-roll head
+is deliberately discarded (the initial teleport is not visible as a
+jump), the post-start hold is `shot_ms - preroll_ms`, and the
+exported segment is the shot duration minus the pre-roll. Manifest
+`frames_expected` and the export frame count are computed from the
+actual segment duration (`segment.duration_ms`, via
+`segmentFrameCountForDurationMs`), not the full shot duration — e.g.
+at 12 fps a 7000 ms shot exports 82 frames (6800 ms segment), not 84,
+and a 5000 ms shot exports 58, not 60; old full-duration manifests
+are unaffected because their `duration_ms` is the full shot duration.
+The sent
+`duration_ms` is tick-rate-compensated (`wall_ms * tick_rate / 20`,
+e.g. village 7000 ms at 80 → 28000 ms) because the mod converts at
+nominal 20 TPS; the manifest segment records it as `camera_path`
+(wall/server durations, tick rate, sample interval, point count,
+`preroll_ms`, and a `start_pose` sampled at the pre-roll time, not
+the path's first t=0 point).
+Roll/fov are not supported by the server API, so they are not baked.
+Export scene-aware readiness expects the baked `start_pose` (falling
+back to the scene vantage for old recordings) and verifies only the
+horizontal x/z position by default: while the replay is paused for
+readiness the local body still simulates and can fall (real exports:
+expected y=95 but status y=68 with exactly correct x/z), even though
+the chunk columns have streamed in — vertical body Y is not a
+reliable readiness signal and is irrelevant to chunk-column
+streaming, so export waits treat the vertical tolerance as
+effectively unbounded (`EXPORT_REPLAY_VERTICAL_TOLERANCE`; pass an
+explicit vertical tolerance to a wait to keep the strict check) —
+and that whole position gate is skipped for warmup-shifted seeks,
+which capture from before the shot (see below).
+Exports deliberately pass `--no-settle` to `export start` and
+capture a warmup head that is discarded before proof/copy/encode —
+a harness workaround, not a claim that upstream behaviour is
+correct. Horizon's native settle is not compatible with segmented
+replay export here: while export terrain is not ready,
+`export_draw` calls `settle_export_replay()`, which advances the
+replay without consuming a capture, and `export start` also
+pre-rolls standalone replays (seeking 1000ms before the position
+and replaying ticks to force remeshing), so native settle can
+consume/advance the replay clock while waiting for terrain and
+destroy the segment (a real run sought to 36485ms, queued one
+frame step, and ended at the 249060ms recording end with zero
+frames written). Instead each scene exports `frames +
+warmupFrames` in total (`--export-warmup-ms`, default 2000ms =
+24 warmup frames at 12fps; cap 10000ms, `0` disables): warmup
+handles settle/pre-roll only — terrain finishing meshing after the
+export starts under `--no-settle`. It cannot fix the village dark
+opening: a control experiment with a radically higher village
+camera produced the exact same first kept-frame brightness (mean
+7.695), and frames before the bright transition are pixel-identical
+across different camera poses until the transition (≈1.58s into
+the production segment), so the opening is not caused by the
+deterministic pose being inside terrain and the 5deg camera tuning
+did not fix it. The transition is tied to replay-time/body
+movement/lighting reaching the target area; warmup shifted before
+the production segment cannot fix it (even 4000ms leaves the first
+production frame dark) because that movement has not happened yet.
+Production instead trims the unusable opening editorially: each
+shot may set `trim_start_ms` (default 0, must be below the shot
+duration), and after the warmup head is discarded the first
+`ceil(trim_start_ms * fps / 1000)` production frames are discarded
+too (village: 1700ms, just after the observed ≈1583ms transition
+at 12fps; no extra tail recording is needed). Proof-frame
+validation still fails a segment whose first kept (post-trim)
+frame is near-black/flat (opening frame), even if the middle/last
+proof frames are healthy, as a regression guard. The replay seek is shifted
+to `max(0, segment.start_ms - warmup_ms)` so the warmup head
+consumes recording time *before* the shot instead of the shot
+tail (which otherwise overruns the end of a finite `.mcpr` on the
+final segment), pose mode freezes the first real shot pose during
+the warmup head so terrain meshes without visible camera motion
+(so the real first pose lands at the original segment start when
+the head finishes), replay mode sends no camera commands but
+captures the same extra frames, the collected count is validated
+against the total (production + warmup, before trimming), exactly
+the warmup frames are discarded, the `trim_start_ms` production
+frames are trimmed, and only the post-trim kept production frames
+are proof-analyzed, copied, sequenced, and encoded
+(`frames_found`/proof/video describe post-trim frames;
+`frames_requested` stays the pre-trim count and `summary.json`
+segment/export metadata carry `warmup_ms`, `warmup_frames`, total
+exported/collected, discarded counts, plus `trim_start_ms`,
+`trim_start_frames`, and `frames_trimmed`, with
+`seek_ms`/`segment_start_ms` staying the production segment start
+and the shifted seek reported separately as
+`capture_seek_ms`/`warmup_seek_ms` plus `warmup_shift_ms`).
+Because the shifted capture position is before the baked
+body/path start, warmup-shifted seeks skip the shot-start
+expected-position readiness gate (player/chunk readiness still
+applies); warmup `0` or an unshifted seek keeps that gate strict.
+The production export mode is the explicit `--export-camera pose`:
+rendering uses deterministic per-frame client camera poses, not the
+simulated replay body, so a fallen paused body does not corrupt the
+frames and no keepalive is needed (the baked server path exists
+mainly to move the body for chunk/entity tracking). The CLI default
+remains `--export-camera replay` for compatibility with existing
+invocations: no camera commands are sent and one bulk `export
+step N` follows `export start`. Baked replay mode is fragile
+precisely because paused replay physics can let the body fall —
+ignoring the vertical mismatch in readiness does not fix frames
+rendered from a fallen baked camera. Pose mode also covers
+recordings without baked motion. Segments are exported as clean
+cuts, frames are renumbered into one sequence, and a single MP4 is
+encoded with ffmpeg (`libx264`/`yuv420p`, `--crf` configurable).
+Prerequisites: a running server with this mod (`$LIVECAM_TOKEN` or
+`--mod-token`), the native `horizon-client` binary + its prepared
+resources, and `ffmpeg` on `PATH` (or `--ffmpeg-path`; the harness
+fails clearly if it is absent).
+
+Recording defaults to `--recorder native`: the `horizon-client` joins
+the server directly (no web root/resources, relay, browser, or OPFS)
+and `studio record` runs over its control socket — this is the
+reliable production recorder. `--recorder browser` keeps the original
+Horizon Web path as an explicit web-validation mode; it additionally
+needs `--web-root`/`--resources`, and browser recording can time out
+on CPU/SwiftShader during biome jumps (terrain meshing stalls), so
+treat browser mode as validation, not production. The browser
+viewport size (`--browser-width`/`--browser-height`, default 320×180)
+is decoupled from the export size (`--width`/`--height`, default
+640×360); `--render-distance` (native recording, default 6, valid
+2..32) sets the recording client's render distance:
+
+```bash
+LIVECAM_TOKEN=... bun run tools/cinematic_video.ts \
+  --recorder native \
+  --server HOST:PORT --server-api SERVER_DIR/.horizon/api.json \
+  --horizon-client /path/to/horizon-client --horizon-resources /path/to/horizon-client/26.3 \
+  --scene-config tools/cinematic_scenes_seed1234.json --shot-config tools/cinematic_shots_seed1234.json \
+  --out-dir /tmp/cinematic-video --name CameraBot --fps 8 --width 640 --height 360 --render-distance 6 --export-camera pose
+```
+
+Artifacts in `--out-dir`: `cinematic.mp4` (the deliverable),
+`multibiome.mcpr` + `recording-manifest.json` (reusable recording and
+its per-scene timing), `summary.json` (full run evidence), `frames/`
+(per-scene exported frames), `frames-sequence/` (the renumbered
+sequence fed to ffmpeg), `proof/` (first/last frame of every segment),
+`.native-scratch-*/` / `.native-record-scratch-*/` (isolated
+native-client game/home/XDG dirs; the caller's `HOME` is preserved for
+X/EGL and isolation uses the `--home` flag plus `HORIZON_HOME`/XDG).
+`--skip-record` reuses an existing `.mcpr` + manifest (`--mcpr` /
+`--manifest`, defaulting to the files above) and runs only the export
+phase; `--record-only` stops after the manifest.
+
 ## Documentation map
 
 - [`docs/control-api.md`](docs/control-api.md) — endpoint contracts, error

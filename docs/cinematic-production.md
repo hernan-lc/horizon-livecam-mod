@@ -261,8 +261,125 @@ POST /v1/timelapse/stop           (mod: stop path, clear view center, rate -> 20
 For OBS/MediaRecorder, start the capture before timelapse-start, stop it
 after timelapse-stop, and slate the scene id in the file name or log (§8).
 To turn a `.mcpr` into video: replay it in the client and capture the
-replay with OBS/MediaRecorder — that export step is external/client-side;
-this repo provides no exporter. The dev harness
+replay with OBS/MediaRecorder, or use the production harness
+`tools/cinematic_video.ts`, which records one multi-scene `.mcpr` with
+per-scene timing (`recording-manifest.json`): each shot's orbit is
+baked into the recording as a dense server camera path
+(`POST /v1/camera/path`, ~250ms `[x,y,z,yaw,pitch]` samples with a
+tick-rate-compensated duration, stopped after the segment end). The
+harness sleeps a 200ms camera-path pre-roll
+(`CAMERA_PATH_PREROLL_MS`) after starting the path and *before*
+capturing the segment start, so the path-activation/teleport packets
+are already in the `.mcpr` at `start_ms`; capturing the start at the
+POST instant raced the first teleport (replay still reported the
+pre-path vantage and readiness waited for a pose that was not there
+yet). The total sent path duration is unchanged — the first
+pre-roll milliseconds are deliberately discarded so the initial
+teleport is not visible as a jump, the hold after the start capture
+is `shot_ms - preroll_ms` so the end capture aligns with the
+original path end, and the exported segment is the shot duration
+minus the pre-roll. Manifest `frames_expected` and the export frame
+count are computed from the actual segment duration
+(`segment.duration_ms`, via `segmentFrameCountForDurationMs`), not
+the full shot duration — e.g. at 12 fps a 7000 ms shot exports 82
+frames (6800 ms segment), not 84, and a 5000 ms shot exports 58, not
+60; old full-duration manifests are unaffected because their
+`duration_ms` is the full shot duration. The manifest `camera_path` metadata therefore
+records `preroll_ms` and a `start_pose` sampled from the orbit at
+the pre-roll time (not the path's first t=0 point); a shot too short
+to exceed the pre-roll fails validation. Export readiness expects
+the manifest `camera_path` start pose, falling back to the scene
+vantage, but verifies only the horizontal x/z position by default:
+while the replay is paused for readiness the local body still
+simulates and can fall (expected y=95 but status y=68 with exactly
+ correct x/z in real exports) even though the chunk columns have
+ streamed in, so vertical mismatch must not fail readiness (the
+ export wait's vertical tolerance is effectively unbounded;
+ `EXPORT_REPLAY_VERTICAL_TOLERANCE`) — and that whole position
+ gate is skipped for warmup-shifted seeks, which capture from
+ before the shot (see below). Exports deliberately pass
+`--no-settle` to `export start` and capture a warmup head that is
+discarded before proof/copy/encode — a harness workaround, not a
+claim that upstream behaviour is correct. Horizon's native settle
+is not compatible with segmented replay export here: while export
+terrain is not ready, `export_draw` calls
+`settle_export_replay()`, which advances the replay without
+consuming a capture, and `export start` also pre-rolls standalone
+replays (seeking 1000ms before the position and replaying ticks
+to force remeshing), so native settle can consume/advance the
+replay clock while waiting for terrain and destroy the segment
+(a real run sought to 36485ms, queued one frame step, and ended
+at the 249060ms recording end with zero frames written). Instead
+each scene exports `frames + warmupFrames` in total
+(`--export-warmup-ms`, default 2000ms = 24 warmup frames at
+12fps; cap 10000ms, `0` disables): warmup handles settle/pre-roll
+only — terrain finishing meshing after the export starts under
+`--no-settle`. It cannot fix the village dark opening: a control
+experiment with a radically higher village camera produced the
+exact same first kept-frame brightness (mean 7.695), and frames
+before the bright transition are pixel-identical across different
+camera poses until the transition (≈1.58s into the production
+segment), so the opening is not caused by the deterministic pose
+being inside terrain and the 5deg camera tuning did not fix it.
+The transition is tied to replay-time/body movement/lighting
+reaching the target area; warmup shifted before the production
+segment cannot fix it (even 4000ms leaves the first production
+frame dark) because that movement has not happened yet. Production
+instead trims the unusable opening editorially: each shot may set
+`trim_start_ms` (default 0, must be below the shot duration), and
+after the warmup head is discarded the first
+`ceil(trim_start_ms * fps / 1000)` production frames are discarded
+too (village: 1700ms in `tools/cinematic_shots_seed1234.json`, just
+after the observed ≈1583ms transition at 12fps; no extra tail
+recording is needed). Proof-frame validation still fails a
+segment whose first kept (post-trim) frame is near-black/flat
+(opening frame), even if the middle/last proof frames are healthy,
+as a regression guard. The
+replay seek is shifted to
+`max(0, segment.start_ms - warmup_ms)` so the warmup head
+consumes recording time *before* the shot instead of the shot
+tail (which otherwise overruns the end of a finite `.mcpr` on the
+final segment), pose mode freezes the first real shot pose during
+the warmup head so terrain meshes without visible camera motion
+(so the real first pose lands at the original segment start when
+the head finishes), replay mode sends no camera commands but
+captures the same extra frames, the collected count is validated
+against the total (production + warmup, before trimming), exactly
+the warmup frames are discarded, the `trim_start_ms` production
+frames are trimmed, and only the post-trim kept production frames
+are proof-analyzed, copied, sequenced, and encoded
+(`frames_found`/proof/video describe post-trim frames;
+`frames_requested` stays the pre-trim count and `summary.json`
+carries `warmup_ms`, `warmup_frames`, total exported/collected,
+discarded counts, plus `trim_start_ms`, `trim_start_frames`, and
+`frames_trimmed`, with `seek_ms`/`segment_start_ms` staying the
+production segment start and the shifted seek reported separately
+as `capture_seek_ms`/`warmup_seek_ms` plus `warmup_shift_ms`).
+Because the shifted capture position is before the baked
+body/path start, warmup-shifted seeks skip the shot-start
+expected-position readiness gate (player/chunk readiness still
+applies); warmup `0` or an unshifted seek keeps that gate strict. The production export mode is
+the explicit `--export-camera pose`, whose rendering uses
+deterministic per-frame client camera poses rather than the
+simulated replay body — a fallen paused body therefore does not
+corrupt pose-mode frames and no keepalive is needed for it (the
+baked server path exists mainly to move the body for
+chunk/entity tracking). The CLI default stays
+`--export-camera replay` (no camera commands, one bulk
+`export step N`) for compatibility with existing invocations, but
+baked replay mode remains fragile precisely because paused replay
+physics can let the body fall — relaxing the readiness gate does
+not fix frames rendered from a fallen baked camera. Pose mode also
+covers old recordings without baked motion; roll/fov are
+export-only (not in the server path API).
+It then exports each segment in the native client and encodes a
+single MP4 with ffmpeg — see the README's "Multi-biome cinematic video"
+section for the exact command and artifacts. The harness records with
+`--recorder native` by default (the `horizon-client` joins directly;
+no browser/relay/OPFS) and is the reliable production recorder;
+`--recorder browser` remains a web-validation mode and can time out
+on CPU/SwiftShader during biome jumps (terrain meshing stalls).
+The dev harness
 (`tools/validate_browser_recording.ts`) automates the `.mcpr` sequence
 above against an external web checkout and structurally validates the
 recovered file (zip with `metaData.json` + non-empty `recording.tmcpr`).
@@ -354,6 +471,7 @@ Keep one folder per scene, named by scene id. Minimum per take:
 | Path finishes far too fast/slow vs recording | Recompute: wall-clock = `duration_ms/50` ticks ÷ actual tick rate | Operator math (§5) | Recompute duration at the chosen tick rate; re-roll. Also confirm no leftover elevated tick rate from a missed stop (§8). |
 | Path steps/jumps instead of gliding | `path_teleport_interval_ticks` value; tick rate (higher rate = teleports more often) | Config/operator | Lower the interval (min 1) for tighter tracking, accepting more teleport traffic; verify with status positions. |
 | `.mcpr` empty/invalid or too few packets | `studio record status` while rolling; capture stopped cleanly? | Client recording | Re-roll with status checks; use the dev harness to isolate client recording vs. mod timelapse. |
+| Browser terrain timeout at a biome jump (`browser terrain did not become ready`) | SwiftShader/CPU meshing stalls while recording in the browser | Browser recorder environment | Re-record with `--recorder native` (default); keep browser mode (`--browser-width`/`--browser-height` 320×180 default) for web validation only. |
 | Elevated tick rate left behind | Last take ended with camera-stop instead of timelapse-stop, or browser died | Operator reset | `POST /v1/timelapse/stop` (owner or omitted), verify `current_tick_rate: 20` in status. |
 
 ## See also

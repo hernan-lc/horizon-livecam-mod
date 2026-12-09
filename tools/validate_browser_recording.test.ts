@@ -14,6 +14,7 @@ import { brotliCompressSync } from "node:zlib";
 import JSZip from "jszip";
 import {
   HarnessError,
+  OPFS_READ_JS,
   answerIsError,
   chromiumLaunchOptions,
   deepGet,
@@ -21,10 +22,15 @@ import {
   extractRecordingPath,
   modRequest,
   normalizeOpfsRecordingPath,
+  opfsReadScript,
+  type Page,
   positionFrom,
+  readOpfsFile,
+  readOpfsFileOnce,
   recordingIsActive,
   rememberSecret,
   resolveChromePath,
+  retryOpfsRead,
   rotationFrom,
   scrub,
   startServe,
@@ -171,6 +177,269 @@ describe("validateMcpr", () => {
     await expect(validateMcpr(missing)).rejects.toThrow(/missing recording\.tmcpr/);
     const empty = await makeMcpr({ "metaData.json": "{}", "recording.tmcpr": "" });
     await expect(validateMcpr(empty)).rejects.toThrow(/empty/);
+  });
+});
+
+describe("readOpfsFile polling (OPFS flush race)", () => {
+  const OPFS_PATH = "home/horizon/recordings/livecamweb_x.mcpr";
+  const noPage = {} as unknown as Page;
+
+  async function makeMcprBytes(entries: Record<string, string>): Promise<Buffer> {
+    const zip = new JSZip();
+    for (const [name, content] of Object.entries(entries)) zip.file(name, content);
+    return Buffer.from(await zip.generateAsync({ type: "uint8array" }));
+  }
+
+  function fakeClock() {
+    let now = 0;
+    const sleeps: number[] = [];
+    return {
+      sleeps,
+      nowFn: () => now,
+      sleepFn: async (ms: number): Promise<void> => {
+        sleeps.push(ms);
+        now += ms;
+      },
+    };
+  }
+
+  // Regression: passing the bare source string "async (path) => {...}" to
+  // Playwright's page.evaluate evaluates the arrow function as an
+  // expression and returns undefined WITHOUT invoking it, so the OPFS file
+  // was never read. These tests emulate Playwright's evaluate semantics
+  // (function -> invoked with arg; string -> evaluated as an expression,
+  // function-valued results serialize to undefined) against stubbed
+  // navigator.storage/btoa globals, proving the harness invokes the reader.
+  describe("OPFS evaluate invocation semantics", () => {
+    const PAYLOAD = new Uint8Array([0, 1, 2, 250, 251, 252, 65, 66, 67]);
+    let flushed = false;
+
+    function stubOpfsGlobals(): () => void {
+      const g = globalThis as unknown as Record<string, unknown>;
+      const savedNavigator = g["navigator"];
+      const savedFlush = g["horizonFlush"];
+      const savedBtoa = g["btoa"];
+      const fileHandle = {
+        getFile: async () => ({ arrayBuffer: async () => PAYLOAD.buffer.slice(0) }),
+      };
+      const makeDir = (leaf: boolean): unknown => ({
+        getDirectoryHandle: async () => makeDir(leaf),
+        getFileHandle: async () => fileHandle,
+      });
+      g["navigator"] = {
+        storage: { getDirectory: async () => makeDir(false) },
+      };
+      g["horizonFlush"] = async () => {
+        flushed = true;
+      };
+      g["btoa"] = (data: string) => Buffer.from(data, "binary").toString("base64");
+      return () => {
+        g["navigator"] = savedNavigator;
+        g["horizonFlush"] = savedFlush;
+        g["btoa"] = savedBtoa;
+      };
+    }
+
+    /** Fake Playwright page: functions are invoked with the arg; strings are
+     * evaluated as expressions (a bare function value yields undefined). */
+    function fakePlaywrightPage(): Page {
+      return {
+        evaluate: async (scriptOrFn: unknown, arg?: unknown) => {
+          if (typeof scriptOrFn === "function") {
+            return await (scriptOrFn as (a: unknown) => Promise<unknown>)(arg);
+          }
+          const value = (0, eval)(String(scriptOrFn)) as unknown;
+          if (typeof value === "function") return undefined;
+          return await value;
+        },
+      } as unknown as Page;
+    }
+
+    test("readOpfsFileOnce invokes the reader function and decodes the file", async () => {
+      const restore = stubOpfsGlobals();
+      flushed = false;
+      try {
+        const page = fakePlaywrightPage();
+        const data = await readOpfsFileOnce(page, OPFS_PATH);
+        expect(Buffer.from(data).equals(Buffer.from(PAYLOAD))).toBe(true);
+        expect(flushed).toBe(true);
+      } finally {
+        restore();
+      }
+    });
+
+    test("the bare reader source string does NOT invoke (documents the bug)", async () => {
+      const restore = stubOpfsGlobals();
+      try {
+        const page = fakePlaywrightPage();
+        const result = await (page.evaluate as unknown as (s: string, a: string) => Promise<unknown>)(
+          OPFS_READ_JS,
+          OPFS_PATH,
+        );
+        expect(result).toBeUndefined();
+      } finally {
+        restore();
+      }
+    });
+
+    test("opfsReadScript is an invoked expression yielding the file contents", async () => {
+      const restore = stubOpfsGlobals();
+      flushed = false;
+      try {
+        const script = opfsReadScript(OPFS_PATH);
+        const value = await (0, eval)(script);
+        expect(Buffer.from(String(value), "base64").equals(Buffer.from(PAYLOAD))).toBe(true);
+        expect(flushed).toBe(true);
+      } finally {
+        restore();
+      }
+    });
+  });
+
+  test("retries transient empty reads until nonempty valid data", async () => {
+    const valid = await makeMcprBytes({ "metaData.json": "{}", "recording.tmcpr": "packets" });
+    const clock = fakeClock();
+    let calls = 0;
+    const data = await readOpfsFile(noPage, OPFS_PATH, {
+      timeoutMs: 1000,
+      intervalMs: 10,
+      sleepFn: clock.sleepFn,
+      nowFn: clock.nowFn,
+      readOnceFn: async () => {
+        calls += 1;
+        return calls < 3 ? Buffer.alloc(0) : valid;
+      },
+    });
+    expect(data.equals(valid)).toBe(true);
+    expect(calls).toBe(3);
+    expect(clock.sleeps).toEqual([10, 10]);
+  });
+
+  test("retries transient errors and structurally invalid archives until valid", async () => {
+    const valid = await makeMcprBytes({ "metaData.json": "{}", "recording.tmcpr": "packets" });
+    const emptyRecording = await makeMcprBytes({ "metaData.json": "{}", "recording.tmcpr": "" });
+    const truncated = Buffer.from("not a zip yet");
+    const clock = fakeClock();
+    let calls = 0;
+    const data = await readOpfsFile(noPage, OPFS_PATH, {
+      timeoutMs: 1000,
+      intervalMs: 10,
+      sleepFn: clock.sleepFn,
+      nowFn: clock.nowFn,
+      readOnceFn: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new HarnessError(`browser OPFS read of '${OPFS_PATH}' returned no data`);
+        }
+        if (calls === 2) return truncated;
+        if (calls === 3) return emptyRecording;
+        return valid;
+      },
+    });
+    expect(data.equals(valid)).toBe(true);
+    expect(calls).toBe(4);
+  });
+
+  test("timeout preserves the exact last error and never succeeds on empty reads", async () => {
+    const clock = fakeClock();
+    const sentinel = new HarnessError(`browser OPFS read of '${OPFS_PATH}' returned no data`);
+    let calls = 0;
+    let caught: unknown = null;
+    try {
+      await readOpfsFile(noPage, OPFS_PATH, {
+        timeoutMs: 25,
+        intervalMs: 10,
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        readOnceFn: async () => {
+          calls += 1;
+          throw sentinel;
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(sentinel);
+    expect(calls).toBeGreaterThan(1);
+
+    const clock2 = fakeClock();
+    caught = null;
+    await expect(
+      readOpfsFile(noPage, OPFS_PATH, {
+        timeoutMs: 25,
+        intervalMs: 10,
+        sleepFn: clock2.sleepFn,
+        nowFn: clock2.nowFn,
+        readOnceFn: async () => Buffer.alloc(0),
+      }),
+    ).rejects.toThrow(`browser OPFS read of '${OPFS_PATH}' returned no data`);
+  });
+
+  test("timeoutMs 0 is a single attempt preserving the exact error", async () => {
+    const clock = fakeClock();
+    const sentinel = new HarnessError("boom");
+    let calls = 0;
+    let caught: unknown = null;
+    try {
+      await readOpfsFile(noPage, OPFS_PATH, {
+        timeoutMs: 0,
+        intervalMs: 10,
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        readOnceFn: async () => {
+          calls += 1;
+          throw sentinel;
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBe(sentinel);
+    expect(calls).toBe(1);
+    expect(clock.sleeps).toEqual([]);
+  });
+
+  test("fake page: empty payloads are retried until a valid payload succeeds", async () => {
+    const valid = await makeMcprBytes({ "metaData.json": "{}", "recording.tmcpr": "packets" });
+    const validB64 = valid.toString("base64");
+    let evals = 0;
+    const page = {
+      evaluate: async () => {
+        evals += 1;
+        return evals < 3 ? "" : validB64;
+      },
+    } as unknown as Page;
+    const clock = fakeClock();
+    const data = await readOpfsFile(page, OPFS_PATH, {
+      timeoutMs: 1000,
+      intervalMs: 10,
+      sleepFn: clock.sleepFn,
+      nowFn: clock.nowFn,
+    });
+    expect(data.equals(valid)).toBe(true);
+    expect(evals).toBe(3);
+  });
+
+  test("single-attempt read rejects an empty payload as no data", async () => {
+    const page = { evaluate: async () => "" } as unknown as Page;
+    await expect(readOpfsFileOnce(page, OPFS_PATH)).rejects.toThrow(
+      `browser OPFS read of '${OPFS_PATH}' returned no data`,
+    );
+  });
+
+  test("validateFn null disables structural validation for non-recording reads", async () => {
+    const clock = fakeClock();
+    let calls = 0;
+    const data = await retryOpfsRead(
+      async () => {
+        calls += 1;
+        return calls < 2 ? Buffer.alloc(0) : Buffer.from("hello");
+      },
+      "some/file.txt",
+      { timeoutMs: 1000, intervalMs: 10, sleepFn: clock.sleepFn, nowFn: clock.nowFn, validateFn: null },
+    );
+    expect(data.toString("utf-8")).toBe("hello");
+    expect(calls).toBe(2);
   });
 });
 
