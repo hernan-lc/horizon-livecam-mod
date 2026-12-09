@@ -264,6 +264,7 @@ fn execute(host: &mut dyn ServerHost, action: CommandAction) -> ExecResult {
             }
             let mut value = if points.is_empty() {
                 let rotation = rotation_for(player_ref, host, yaw, pitch);
+                let _ = stop_path_for(&name);
                 if !player_ref.entity().teleport_to(host, position, rotation) {
                     let _ = run_tick_rate(host, 20);
                     return err(500, format!("timelapse teleport refused for {name}"));
