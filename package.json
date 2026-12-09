@@ -4,16 +4,26 @@
   "type": "module",
   "description": "Rust livecam server mod plus Bun/TypeScript operator tooling (no Python).",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "typecheck": "tsc --noEmit && vue-tsc --noEmit -p web/tsconfig.json",
+    "test": "bun test",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build:web": "NODE_ENV=production vite build --config web/vite.config.ts",
+    "generate:panel": "bun run tools/generate_control_panel_inlined.ts",
+    "check:panel": "bun run tools/generate_control_panel_inlined.ts --check"
   },
   "dependencies": {
     "jszip": "3.10.1",
-    "playwright": "1.65.2"
+    "playwright": "1.65.2",
+    "vue": "3.5.47"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
     "@types/bun": "^1.4.5",
     "@types/node": "^26.6.11",
-    "typescript": "^7.0.2"
+    "@vitejs/plugin-vue": "6.1.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vue-tsc": "3.4.1"
   }
 }

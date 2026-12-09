@@ -1,24 +1,27 @@
 #!/usr/bin/env bun
 /**
- * Generates `src/control_panel_inlined.rs` from the editable control-panel
- * sources `src/control_panel.html` and `src/control_panel_logic.js`.
+ * Generates `src/control_panel_inlined.rs` from the Vite production build
+ * in `web/dist/` (`index.html`, `assets/app.js`, `assets/app.css`).
  *
  * Horizon's native-build staging copies Rust (`.rs`) sources but not
  * arbitrary adjacent assets, so `src/http.rs` must not load the panel via
  * an adjacent-file inclusion macro: in a staged server-export build those
- * `.html`/`.js` files are absent and compilation fails. Embedding the
- * sources as raw-string constants in a committed `.rs` file keeps the mod
- * self-contained while leaving the `.html`/`.js` files as the editable
- * source of truth.
+ * build outputs are absent and compilation fails. Embedding the built
+ * HTML/JS/CSS as raw-string constants in a committed `.rs` file keeps the
+ * mod self-contained while leaving `web/` (Vue 3 + TypeScript + Tailwind)
+ * as the editable source of truth.
  *
  * Usage:
+ *     bun run build:web                                          # vite build -> web/dist
  *     bun run tools/generate_control_panel_inlined.ts           # rewrite the generated .rs
  *     bun run tools/generate_control_panel_inlined.ts --check   # fail if the .rs is stale
  *
- * Normalization contract: sources are UTF-8 text with newlines normalized
- * to LF (`\r\n` and `\r` become `\n`) before embedding, so the generated
- * constants match the sources byte-for-byte after that normalization.
- * Generation fails if a source contains the raw-string closing delimiter.
+ * Normalization contract: build outputs are UTF-8 text with newlines
+ * normalized to LF (`\r\n` and `\r` become `\n`) before embedding, so the
+ * generated constants match the build outputs byte-for-byte after that
+ * normalization. Generation fails if an output contains the raw-string
+ * closing delimiter, or if the built HTML does not reference the stable
+ * `/assets/app.js` and `/assets/app.css` routes.
  */
 
 import { readFile, writeFile } from "node:fs/promises";
@@ -27,17 +30,23 @@ import { fileURLToPath } from "node:url";
 import { hasOpt, isMainModule, parseArgv, UsageError } from "./args.ts";
 
 export const USAGE = `usage: bun run tools/generate_control_panel_inlined.ts [--check]
-Regenerates src/control_panel_inlined.rs from src/control_panel.html and
-src/control_panel_logic.js. With --check, exits nonzero instead of writing
-when the generated file does not match the sources.`;
+Regenerates src/control_panel_inlined.rs from the Vite build output in
+web/dist (index.html + assets/app.js + assets/app.css). Run
+` + "`bun run build:web`" + ` first. With --check, exits nonzero instead of
+writing when the generated file does not match the build output.`;
 
 /** Number of `#` characters in the raw-string delimiter (see below). */
 export const RAW_STRING_HASH_COUNT = 16;
 
-/** Repo-relative paths of the editable sources and the generated output. */
-export const CONTROL_PANEL_HTML_SOURCE = "src/control_panel.html";
-export const CONTROL_PANEL_LOGIC_SOURCE = "src/control_panel_logic.js";
+/** Repo-relative paths of the Vite build outputs and the generated file. */
+export const CONTROL_PANEL_HTML_SOURCE = "web/dist/index.html";
+export const CONTROL_PANEL_JS_SOURCE = "web/dist/assets/app.js";
+export const CONTROL_PANEL_CSS_SOURCE = "web/dist/assets/app.css";
 export const CONTROL_PANEL_INLINED_RS = "src/control_panel_inlined.rs";
+
+/** Stable routes the Rust server serves the built assets at. */
+export const CONTROL_PANEL_JS_ROUTE = "/assets/app.js";
+export const CONTROL_PANEL_CSS_ROUTE = "/assets/app.css";
 
 /** Normalize CRLF and lone CR line endings to LF. */
 export function normalizeNewlines(text: string): string {
@@ -66,16 +75,36 @@ export function assertRawStringSafe(content: string, label: string): void {
 }
 
 /**
- * Render the complete `src/control_panel_inlined.rs` contents from the two
- * editable sources. Pure and deterministic (no timestamps), so the Bun
- * test can compare it byte-for-byte against the committed generated file.
- * Sources are newline-normalized to LF before embedding.
+ * Fail generation unless the built HTML references both stable asset
+ * routes. This catches a Vite config regression (hashed names, split
+ * chunks) at generation time instead of at serve time.
  */
-export function renderControlPanelInlinedRs(htmlSource: string, logicSource: string): string {
+export function assertHtmlReferencesStableAssets(html: string): void {
+  for (const route of [CONTROL_PANEL_JS_ROUTE, CONTROL_PANEL_CSS_ROUTE]) {
+    if (!html.includes(route)) {
+      throw new Error(
+        `${CONTROL_PANEL_HTML_SOURCE} does not reference ${route}; ` +
+          `check web/vite.config.ts deterministic output names and rerun ` +
+          `\`bun run build:web\``,
+      );
+    }
+  }
+}
+
+/**
+ * Render the complete `src/control_panel_inlined.rs` contents from the
+ * three Vite build outputs. Pure and deterministic (no timestamps), so the
+ * Bun test can compare it byte-for-byte against the committed generated
+ * file. Outputs are newline-normalized to LF before embedding.
+ */
+export function renderControlPanelInlinedRs(htmlSource: string, jsSource: string, cssSource: string): string {
   const html = normalizeNewlines(htmlSource);
-  const logic = normalizeNewlines(logicSource);
+  const js = normalizeNewlines(jsSource);
+  const css = normalizeNewlines(cssSource);
   assertRawStringSafe(html, CONTROL_PANEL_HTML_SOURCE);
-  assertRawStringSafe(logic, CONTROL_PANEL_LOGIC_SOURCE);
+  assertRawStringSafe(js, CONTROL_PANEL_JS_SOURCE);
+  assertRawStringSafe(css, CONTROL_PANEL_CSS_SOURCE);
+  assertHtmlReferencesStableAssets(html);
 
   const hashes = "#".repeat(RAW_STRING_HASH_COUNT);
   const open = `r${hashes}"`;
@@ -84,71 +113,87 @@ export function renderControlPanelInlinedRs(htmlSource: string, logicSource: str
   const header = [
     "//! GENERATED FILE — DO NOT EDIT BY HAND.",
     "//!",
-    "//! Generated by `tools/generate_control_panel_inlined.ts` from the editable",
-    "//! sources `src/control_panel.html` and `src/control_panel_logic.js`.",
-    "//! To regenerate after editing either source, run:",
+    "//! Generated by `tools/generate_control_panel_inlined.ts` from the Vite",
+    "//! production build in `web/dist/` (`index.html`, `assets/app.js`,",
+    "//! `assets/app.css`). To regenerate after changing `web/`, run:",
     "//!",
     "//! ```text",
+    "//! bun run build:web",
     "//! bun run tools/generate_control_panel_inlined.ts",
     "//! ```",
     "//!",
     "//! Horizon's native-build staging copies Rust (`.rs`) sources but not",
-    "//! arbitrary adjacent assets, so the control panel is compiled from the",
-    "//! raw-string constants below rather than from adjacent `.html`/`.js`",
-    "//! files. The generated output is committed alongside the sources so a",
-    "//! native build works without running Bun first.",
+    "//! arbitrary adjacent assets, so the control panel app is compiled from",
+    "//! the raw-string constants below rather than from `web/dist/` files.",
+    "//! The generated output is committed alongside the sources so a native",
+    "//! build works without running Bun/Vite first.",
     "//!",
-    "//! Encoding/normalization contract: sources are UTF-8 text with newlines",
-    "//! normalized to LF (`\\r\\n` and `\\r` become `\\n`) before embedding, so",
-    "//! the constants match the source files byte-for-byte after that",
-    "//! normalization. `tools/control_panel_inlined.test.ts` (and a Rust test",
-    "//! in `src/http.rs` when the sources are present) fail if this file is",
-    "//! stale. Generation fails if a source contains the raw-string closing",
-    "//! delimiter (a double quote followed by 16 `#` characters).",
+    "//! Encoding/normalization contract: build outputs are UTF-8 text with",
+    "//! newlines normalized to LF (`\\r\\n` and `\\r` become `\\n`) before",
+    "//! embedding, so the constants match the build outputs byte-for-byte",
+    "//! after that normalization. `tools/control_panel_inlined.test.ts`",
+    "//! (and a Rust test in `src/http.rs` when `web/dist/` is present) fail",
+    "//! if this file is stale. Generation fails if an output contains the",
+    "//! raw-string closing delimiter (a double quote followed by 16 `#`).",
     "",
-    "/// HTML template for the unauthenticated control panel served at `/`.",
-    "/// The `/*__LIVECAM_PANEL_LOGIC__*/` marker inside the template script tag",
-    "/// is replaced with `CONTROL_PANEL_LOGIC` by `control_panel_html()`; serve",
-    "/// that rendered page, not the raw template. The template never contains",
-    "/// the bearer token (it is pasted into the page per session).",
+    "/// HTML shell for the unauthenticated control panel served at `/`.",
+    "/// It loads the stable same-origin assets `/assets/app.js` and",
+    "/// `/assets/app.css` and mounts the Vue app at `#app`. The shell never",
+    "/// contains the bearer token (it is pasted into the page per session).",
   ].join("\n");
 
-  const htmlConst = [
+  const constants = [
     `pub const CONTROL_PANEL: &str = ${open}${html}${close};`,
     "",
-    "/// Vanilla-JS logic for the control panel: pure helpers (also exercised by",
-    "/// tools/control_panel_logic.test.ts under Bun) plus guarded DOM wiring.",
-    "/// It must never contain the sequence `</script>` (it is inlined verbatim).",
-    `pub const CONTROL_PANEL_LOGIC: &str = ${open}${logic}${close};`,
+    "/// Built Vue application JavaScript served at `/assets/app.js`.",
+    "/// Pure panel helpers live in `web/src/lib/panelLogic.ts` (exercised",
+    "/// by `web/src/lib/panelLogic.test.ts` under Bun).",
+    `pub const CONTROL_PANEL_JS: &str = ${open}${js}${close};`,
+    "",
+    "/// Built Tailwind stylesheet served at `/assets/app.css`.",
+    `pub const CONTROL_PANEL_CSS: &str = ${open}${css}${close};`,
     "",
   ].join("\n");
 
-  return `${header}\n${htmlConst}`;
+  return `${header}\n${constants}`;
 }
 
-/** Absolute paths of the sources and generated output, rooted at the repo. */
+/** Absolute paths of the build outputs and generated output, rooted at the repo. */
 export function controlPanelInlinedPaths(repoRoot?: string): {
   htmlPath: string;
-  logicPath: string;
+  jsPath: string;
+  cssPath: string;
   generatedPath: string;
 } {
   const root =
     repoRoot ?? path.dirname(path.dirname(fileURLToPath(import.meta.url)));
   return {
     htmlPath: path.join(root, CONTROL_PANEL_HTML_SOURCE),
-    logicPath: path.join(root, CONTROL_PANEL_LOGIC_SOURCE),
+    jsPath: path.join(root, CONTROL_PANEL_JS_SOURCE),
+    cssPath: path.join(root, CONTROL_PANEL_CSS_SOURCE),
     generatedPath: path.join(root, CONTROL_PANEL_INLINED_RS),
   };
 }
 
-/** Render the generated `.rs` contents by reading the editable sources. */
+async function readBuildOutput(filePath: string, label: string): Promise<string> {
+  try {
+    return await readFile(filePath, "utf8");
+  } catch {
+    throw new Error(
+      `${label} is missing; build the web app first with:\n  bun run build:web`,
+    );
+  }
+}
+
+/** Render the generated `.rs` contents by reading the Vite build output. */
 export async function buildGeneratedContent(repoRoot?: string): Promise<string> {
-  const { htmlPath, logicPath } = controlPanelInlinedPaths(repoRoot);
-  const [htmlSource, logicSource] = await Promise.all([
-    readFile(htmlPath, "utf8"),
-    readFile(logicPath, "utf8"),
+  const { htmlPath, jsPath, cssPath } = controlPanelInlinedPaths(repoRoot);
+  const [htmlSource, jsSource, cssSource] = await Promise.all([
+    readBuildOutput(htmlPath, CONTROL_PANEL_HTML_SOURCE),
+    readBuildOutput(jsPath, CONTROL_PANEL_JS_SOURCE),
+    readBuildOutput(cssPath, CONTROL_PANEL_CSS_SOURCE),
   ]);
-  return renderControlPanelInlinedRs(htmlSource, logicSource);
+  return renderControlPanelInlinedRs(htmlSource, jsSource, cssSource);
 }
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
@@ -172,18 +217,18 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       } catch {
         console.error(
           `${CONTROL_PANEL_INLINED_RS} is missing; regenerate it with:\n` +
-            `  bun run tools/generate_control_panel_inlined.ts`,
+            `  bun run build:web && bun run tools/generate_control_panel_inlined.ts`,
         );
         return 1;
       }
       if (actual !== expected) {
         console.error(
-          `${CONTROL_PANEL_INLINED_RS} is stale (does not match ${CONTROL_PANEL_HTML_SOURCE} + ${CONTROL_PANEL_LOGIC_SOURCE}); regenerate it with:\n` +
-            `  bun run tools/generate_control_panel_inlined.ts`,
+          `${CONTROL_PANEL_INLINED_RS} is stale (does not match the Vite build output in web/dist); regenerate it with:\n` +
+            `  bun run build:web && bun run tools/generate_control_panel_inlined.ts`,
         );
         return 1;
       }
-      console.log(`${CONTROL_PANEL_INLINED_RS} is in sync with the control-panel sources.`);
+      console.log(`${CONTROL_PANEL_INLINED_RS} is in sync with the Vite build output.`);
       return 0;
     }
 

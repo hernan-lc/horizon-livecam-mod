@@ -1,0 +1,616 @@
+/**
+ * Central cockpit state + actions (composition API). One instance is
+ * created in App.vue and provided to panels via inject, so pose,
+ * bookmarks, keyframes, token, and feedback are shared across
+ * components without prop drilling. All server traffic goes through
+ * the typed LivecamApi client; the token lives only in `token`
+ * (a plain ref) and in Authorization headers.
+ */
+import { computed, onUnmounted, reactive, ref, watch, type InjectionKey, inject } from "vue";
+import { LivecamApi, type ApiResult, type PlayerJson, type StatusJson } from "../lib/api";
+import * as L from "../lib/panelLogic";
+import type { Bookmark, Keyframe, ValidatedPose } from "../lib/panelLogic";
+
+export interface PoseForm {
+  x: string;
+  y: string;
+  z: string;
+  yaw: string;
+  pitch: string;
+}
+
+export function useCockpit() {
+  const storage = L.safeStorage();
+
+  // Token: in-memory only. Never persisted, never exported.
+  const token = ref("");
+  const player = ref("");
+
+  const pose = reactive<PoseForm>({ x: "0", y: "80", z: "0", yaw: "0", pitch: "0" });
+  const chunkRadius = ref("4");
+  const pathDuration = ref("8000");
+  const tickRate = ref("20");
+
+  const bookmarks = ref<Bookmark[]>(L.loadBookmarks(storage));
+  const keyframes = ref<Keyframe[]>(L.loadKeyframes(storage));
+  const bookmarkName = ref("");
+
+  const viewerUrlInput = ref("");
+  const viewerUrl = ref(L.loadViewerUrl(storage));
+  const viewerVisible = ref(false);
+  const viewerStatus = ref(
+    "No viewer URL saved yet. Entering one is optional — without it, use your usual Horizon Web/native viewer beside this tab.",
+  );
+
+  const statusData = ref<StatusJson | null>(null);
+  const players = ref<PlayerJson[]>([]);
+  const autoRefresh = ref(false);
+  const autoInterval = ref("2");
+
+  const outText = ref("Ready.");
+  const exportText = ref("");
+  const importText = ref("");
+
+  const api = new LivecamApi(() => token.value);
+  let autoTimer: ReturnType<typeof setInterval> | null = null;
+
+  const stickySummary = computed(() => L.feedbackSummary(outText.value));
+  const statusSummary = computed(() => L.formatStatusSummary(statusData.value));
+  const playerRows = computed(() =>
+    players.value.map((playerInfo) => ({
+      player: playerInfo,
+      pose: L.playerPose(playerInfo),
+    })),
+  );
+
+  function setOut(text: string): void {
+    outText.value = text;
+  }
+  function reportError(e: unknown): void {
+    setOut("error: " + (e instanceof Error ? e.message : String(e)));
+  }
+  function playerValue(): string {
+    return player.value.trim();
+  }
+  function playerField(): { player?: string } {
+    const p = playerValue();
+    return p ? { player: p } : {};
+  }
+  function poseFromInputs(): ValidatedPose {
+    return L.validatePose({ x: pose.x, y: pose.y, z: pose.z, yaw: pose.yaw, pitch: pose.pitch });
+  }
+  function setPoseInputs(next: {
+    x: number;
+    y: number;
+    z: number;
+    yaw?: number;
+    pitch?: number;
+  }): void {
+    pose.x = String(next.x);
+    pose.y = String(next.y);
+    pose.z = String(next.z);
+    pose.yaw = String(next.yaw === undefined ? 0 : next.yaw);
+    pose.pitch = String(next.pitch === undefined ? 0 : next.pitch);
+  }
+
+  async function call<T = unknown>(
+    run: () => Promise<ApiResult<T>>,
+    showOut = true,
+  ): Promise<ApiResult<T> | null> {
+    let result: ApiResult<T>;
+    try {
+      result = await run();
+    } catch (e) {
+      reportError(e);
+      return null;
+    }
+    if (showOut) setOut(result.status + " " + result.text);
+    return result;
+  }
+
+  function send<T>(build: () => T, run: (body: T) => Promise<ApiResult>): void {
+    let body: T;
+    try {
+      body = build();
+    } catch (e) {
+      reportError(e);
+      return;
+    }
+    void call(() => run(body));
+  }
+
+  /* ----- players / status ----- */
+
+  function persistBookmarks(): void {
+    L.saveBookmarks(storage, L.BOOKMARKS_KEY, bookmarks.value);
+  }
+  function persistKeyframes(): void {
+    L.saveKeyframes(storage, L.KEYFRAMES_KEY, keyframes.value);
+  }
+
+  function savePlayerBookmark(playerInfo: PlayerJson, playerPose: ValidatedPose & { yaw: number; pitch: number }): void {
+    const name = bookmarkName.value.trim() || String(playerInfo.name ?? "") + " pose";
+    try {
+      bookmarks.value = L.upsertBookmark(bookmarks.value, {
+        name,
+        x: playerPose.x,
+        y: playerPose.y,
+        z: playerPose.z,
+        yaw: playerPose.yaw,
+        pitch: playerPose.pitch,
+      });
+    } catch (e) {
+      reportError(e);
+      return;
+    }
+    persistBookmarks();
+    setOut(`Saved bookmark "${name}" (bookmarks are stored locally in this browser only; no token is stored).`);
+  }
+
+  function addKeyframe(keyframe: unknown): boolean {
+    let validated: Keyframe;
+    try {
+      validated = L.validateKeyframe(keyframe);
+    } catch (e) {
+      reportError(e);
+      return false;
+    }
+    if (keyframes.value.length >= L.MAX_PATH_POINTS) {
+      setOut("error: path exceeds maximum of " + L.MAX_PATH_POINTS + " points");
+      return false;
+    }
+    keyframes.value = [...keyframes.value, validated];
+    persistKeyframes();
+    return true;
+  }
+
+  async function refreshLive(showOut: boolean): Promise<void> {
+    const result = await call(() => api.getStatus(), showOut);
+    if (result?.json) {
+      statusData.value = result.json;
+      if (Array.isArray(result.json.players)) players.value = result.json.players;
+    }
+  }
+
+  async function refreshPlayers(): Promise<void> {
+    const result = await call(() => api.getPlayers());
+    if (result?.json && Array.isArray(result.json.players)) players.value = result.json.players;
+  }
+
+  function restartAutoRefresh(): void {
+    if (autoTimer !== null) {
+      clearInterval(autoTimer);
+      autoTimer = null;
+    }
+    if (!autoRefresh.value) return;
+    let seconds: number;
+    try {
+      seconds = L.parseRefreshIntervalSeconds(autoInterval.value);
+    } catch (e) {
+      reportError(e);
+      return;
+    }
+    autoTimer = setInterval(() => {
+      void refreshLive(false);
+    }, seconds * 1000);
+  }
+
+  watch([autoRefresh, autoInterval], restartAutoRefresh);
+  onUnmounted(() => {
+    if (autoTimer !== null) clearInterval(autoTimer);
+  });
+
+  function usePlayerPose(playerInfo: PlayerJson, playerPoseValue: ValidatedPose): void {
+    setPoseInputs(playerPoseValue);
+    player.value = String(playerInfo.name ?? "");
+    setOut(
+      "Loaded pose for " + (playerInfo.name || "player") +
+        ". Edit the pose fields, or teleport/bookmark/add it as a keyframe.",
+    );
+  }
+
+  function addPlayerToPath(playerInfo: PlayerJson, playerPoseValue: ValidatedPose & { yaw: number; pitch: number }): void {
+    if (
+      addKeyframe({
+        name: typeof playerInfo.name === "string" ? playerInfo.name : undefined,
+        x: playerPoseValue.x,
+        y: playerPoseValue.y,
+        z: playerPoseValue.z,
+        yaw: playerPoseValue.yaw,
+        pitch: playerPoseValue.pitch,
+      })
+    ) {
+      setOut("Added " + (playerInfo.name || "player") + " pose as a path keyframe.");
+    }
+  }
+
+  /* ----- direct camera controls ----- */
+
+  function teleport(): void {
+    send(
+      () => L.buildTeleportBody(poseFromInputs(), playerValue()),
+      (body) => api.teleport(body),
+    );
+  }
+
+  function viewCenter(): void {
+    send(
+      () => {
+        const p = poseFromInputs();
+        return { ...playerField(), x: p.x, z: p.z };
+      },
+      (body) => api.viewCenter(body),
+    );
+  }
+
+  function clearViewCenter(): void {
+    void call(() => api.viewCenter({ ...playerField(), off: true }));
+  }
+
+  function stopCamera(): void {
+    void call(() => api.stopCamera(playerField()));
+  }
+
+  function setChunkArea(): void {
+    send(
+      () => {
+        const p = poseFromInputs();
+        return {
+          ...playerField(),
+          x: p.x,
+          z: p.z,
+          radius: L.parseChunkRadius(chunkRadius.value),
+          ticking: false,
+        };
+      },
+      (body) => api.chunkArea(body),
+    );
+  }
+
+  function clearChunkArea(): void {
+    void call(() => api.chunkArea({ ...playerField(), off: true }));
+  }
+
+  function setTickRate(): void {
+    send(
+      () => L.parseTickRate(tickRate.value),
+      (rate) => api.setTickRate(rate),
+    );
+  }
+
+  function timelapseStart(): void {
+    send(
+      () => L.buildTimelapseStartBody(poseFromInputs(), tickRate.value, playerValue()),
+      (body) => api.timelapseStart(body),
+    );
+  }
+
+  function timelapseStop(): void {
+    void call(() => api.timelapseStop(playerField()));
+  }
+
+  /* ----- bookmarks ----- */
+
+  function saveCurrentPoseAsBookmark(): void {
+    const name = bookmarkName.value.trim();
+    if (!name) {
+      setOut("error: enter a bookmark name first");
+      return;
+    }
+    try {
+      const p = poseFromInputs();
+      bookmarks.value = L.upsertBookmark(bookmarks.value, {
+        name,
+        x: p.x,
+        y: p.y,
+        z: p.z,
+        yaw: p.yaw,
+        pitch: p.pitch,
+      });
+    } catch (e) {
+      reportError(e);
+      return;
+    }
+    persistBookmarks();
+    setOut(`Saved bookmark "${name}" (stored locally in this browser only; no token is stored).`);
+  }
+
+  function useBookmark(bookmark: Bookmark): void {
+    setPoseInputs(bookmark);
+    setOut(`Loaded bookmark "${bookmark.name}" into the pose fields.`);
+  }
+
+  function editBookmark(bookmark: Bookmark): void {
+    setPoseInputs(bookmark);
+    bookmarkName.value = bookmark.name;
+    setOut(
+      `Editing "${bookmark.name}": adjust the pose fields, then “Save current pose” overwrites this bookmark (same name).`,
+    );
+  }
+
+  function addBookmarkToPath(bookmark: Bookmark): void {
+    if (
+      addKeyframe({
+        name: bookmark.name,
+        x: bookmark.x,
+        y: bookmark.y,
+        z: bookmark.z,
+        yaw: bookmark.yaw,
+        pitch: bookmark.pitch,
+      })
+    ) {
+      setOut(`Added bookmark "${bookmark.name}" as a path keyframe.`);
+    }
+  }
+
+  function deleteBookmarkByName(bookmark: Bookmark): void {
+    bookmarks.value = L.deleteBookmark(bookmarks.value, bookmark.name);
+    persistBookmarks();
+    setOut(`Deleted bookmark "${bookmark.name}".`);
+  }
+
+  /* ----- path builder ----- */
+
+  function useKeyframe(keyframe: Keyframe): void {
+    setPoseInputs(keyframe);
+  }
+
+  function moveKeyframe(index: number, delta: number): void {
+    keyframes.value = L.moveItem<Keyframe>(keyframes.value, index, delta);
+    persistKeyframes();
+  }
+
+  function deleteKeyframe(index: number): void {
+    keyframes.value = L.removeItemAt<Keyframe>(keyframes.value, index);
+    persistKeyframes();
+  }
+
+  function addCurrentPoseAsKeyframe(): void {
+    try {
+      const p = poseFromInputs();
+      const point = L.poseToPathPoint(p);
+      const name = bookmarkName.value.trim();
+      if (
+        addKeyframe({
+          name: name || undefined,
+          x: point[0],
+          y: point[1],
+          z: point[2],
+          yaw: point[3],
+          pitch: point[4],
+        })
+      ) {
+        setOut("Added current pose as keyframe #" + keyframes.value.length + ".");
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
+  function sendPath(): void {
+    send(
+      () => L.buildPathBody(keyframes.value, pathDuration.value, playerValue()),
+      (body) => api.sendPath(body),
+    );
+  }
+
+  function clearKeyframes(): void {
+    keyframes.value = [];
+    persistKeyframes();
+    setOut("Cleared all path keyframes (this does not stop a running camera path; use Stop camera for that).");
+  }
+
+  /* ----- scout export / import ----- */
+
+  function generateExport(): L.ScoutExport {
+    const data = L.buildScoutExport({
+      bookmarks: bookmarks.value,
+      keyframes: keyframes.value,
+      durationMs: pathDuration.value,
+      player: playerValue() || undefined,
+      viewerUrl: viewerUrl.value || undefined,
+    });
+    exportText.value = JSON.stringify(data, null, 2);
+    return data;
+  }
+
+  function generateExportFromUi(): void {
+    try {
+      generateExport();
+      setOut("Generated scout export below (bookmarks + keyframes/path points; no token included).");
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
+  async function copyExport(): Promise<void> {
+    try {
+      if (!exportText.value) generateExport();
+      if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(exportText.value);
+        setOut("Copied scout export to the clipboard.");
+      } else {
+        setOut("Clipboard API unavailable here — the export is shown above; press Ctrl/Cmd+C to copy.");
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
+  function downloadExport(): void {
+    try {
+      if (!exportText.value) generateExport();
+      const blob = new Blob([exportText.value], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "livecam-scouting.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setOut("Downloaded livecam-scouting.json.");
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
+  function importExport(): void {
+    try {
+      const parsed = L.parseScoutExportImport(importText.value);
+      bookmarks.value = parsed.bookmarks;
+      keyframes.value = parsed.keyframes;
+      if (parsed.durationMs !== undefined) pathDuration.value = parsed.durationMs;
+      if (parsed.player !== undefined) player.value = parsed.player;
+      if (parsed.viewerUrl !== undefined) {
+        viewerUrl.value = L.saveViewerUrl(storage, L.VIEWER_URL_KEY, parsed.viewerUrl);
+        viewerUrlInput.value = viewerUrl.value;
+      }
+      persistBookmarks();
+      persistKeyframes();
+      setOut(
+        `Imported scout JSON (${bookmarks.value.length} bookmarks, ${keyframes.value.length} keyframes; no token is imported).`,
+      );
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
+  /* ----- external viewer ----- */
+
+  function persistViewerUrl(): string {
+    viewerUrl.value = L.saveViewerUrl(storage, L.VIEWER_URL_KEY, viewerUrlInput.value);
+    if (viewerUrl.value) viewerUrlInput.value = viewerUrl.value;
+    return viewerUrl.value;
+  }
+
+  function saveViewer(): void {
+    try {
+      persistViewerUrl();
+      viewerStatus.value = viewerUrl.value
+        ? "Saved viewer URL locally (non-secret). The viewer is external Horizon Web/native rendering — this mod page does not render video."
+        : "Viewer URL cleared. This mod page is the control/scouting cockpit and does not render video.";
+    } catch (e) {
+      viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function persistViewerUrlFromInput(): void {
+    try {
+      persistViewerUrl();
+    } catch (e) {
+      viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function openViewer(): void {
+    try {
+      const url = persistViewerUrl();
+      if (!url) {
+        viewerStatus.value =
+          "Enter a viewer URL first (e.g. your Horizon Web page). This mod page does not render video — the viewer is external.";
+        return;
+      }
+      viewerStatus.value = L.openViewerInNewTab(url).message;
+    } catch (e) {
+      viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function toggleViewer(): void {
+    try {
+      if (viewerVisible.value) {
+        viewerVisible.value = false;
+        viewerStatus.value = "Viewer iframe hidden.";
+        return;
+      }
+      const url = persistViewerUrl();
+      if (!url) {
+        viewerStatus.value =
+          "Enter a viewer URL first (e.g. your Horizon Web page). This mod page does not render video — the viewer is external.";
+        return;
+      }
+      viewerVisible.value = true;
+      viewerStatus.value =
+        "Showing the external viewer in an iframe. Rendering is done by that external Horizon Web/native viewer, not by this mod server. If cross-origin or mixed-content rules block it, use “Open in new tab” instead.";
+    } catch (e) {
+      viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  // Restore viewer field from storage (same as the vanilla panel init).
+  if (viewerUrl.value) {
+    viewerUrlInput.value = viewerUrl.value;
+    viewerStatus.value =
+      "Viewer URL restored from local storage. The viewer is external Horizon Web/native rendering — this mod page does not render video.";
+  }
+
+  return {
+    token,
+    player,
+    pose,
+    chunkRadius,
+    pathDuration,
+    tickRate,
+    bookmarks,
+    keyframes,
+    bookmarkName,
+    viewerUrlInput,
+    viewerUrl,
+    viewerVisible,
+    viewerStatus,
+    statusData,
+    players,
+    autoRefresh,
+    autoInterval,
+    outText,
+    exportText,
+    importText,
+    stickySummary,
+    statusSummary,
+    playerRows,
+    setOut,
+    refreshLive: () => void refreshLive(true),
+    refreshPlayers,
+    teleport,
+    viewCenter,
+    clearViewCenter,
+    stopCamera,
+    setChunkArea,
+    clearChunkArea,
+    setTickRate,
+    timelapseStart,
+    timelapseStop,
+    usePlayerPose,
+    savePlayerBookmark,
+    addPlayerToPath,
+    saveCurrentPoseAsBookmark,
+    useBookmark,
+    editBookmark,
+    addBookmarkToPath,
+    deleteBookmark: deleteBookmarkByName,
+    useKeyframe,
+    moveKeyframe,
+    deleteKeyframe,
+    addCurrentPoseAsKeyframe,
+    sendPath,
+    clearKeyframes,
+    generateExport: generateExportFromUi,
+    copyExport,
+    downloadExport,
+    importExport,
+    saveViewer,
+    persistViewerUrlFromInput,
+    openViewer,
+    toggleViewer,
+  };
+}
+
+export type Cockpit = ReturnType<typeof useCockpit>;
+export const CockpitKey: InjectionKey<Cockpit> = Symbol("livecam-cockpit");
+
+export function useCockpitContext(): Cockpit {
+  const cockpit = inject(CockpitKey);
+  if (!cockpit) throw new Error("livecam cockpit context is missing (App.vue must provide it)");
+  return cockpit;
+}

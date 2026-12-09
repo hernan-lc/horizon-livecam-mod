@@ -173,10 +173,10 @@ before a take (timelapse-start sets it; a bare teleport does not).
 
 Control surfaces (all shapes in [`control-api.md`](control-api.md)):
 
-- **HTML scouting cockpit** at `http://127.0.0.1:8765/` (no auth on the page
+- **Vue scouting cockpit** at `http://127.0.0.1:8765/` (no auth on the page
   itself; paste the token per session — page-memory only, never stored) for
   live player/status watch (manual or auto-refresh), teleports, view-center/
-  chunk-area, bookmarks, path building, scout-JSON export, and an optional
+  chunk-area, bookmarks, path building, scout-JSON export/import, and an optional
   embedded/opened external viewer URL. The cockpit itself renders nothing:
   the external Horizon Web/native viewer beside it does the rendering. See
   [`control-api.md`](control-api.md#get--scouting-cockpit-panel).

@@ -121,20 +121,35 @@ pub fn is_authorized(headers: &[(String, String)], token: &str) -> bool {
 /// not restrict the panel framing the external viewer — that viewer is
 /// governed by its own response headers.
 ///
-/// Honest scope: the panel is a single inlined document, so `script-src`
-/// and `style-src` must allow `'unsafe-inline'` — the CSP therefore does
-/// not claim strong XSS protection against injected inline markup. What
-/// it does pin down: nothing loads by default (except the export
-/// download's `blob:` object URL), fetches stay same-origin (`/v1/*`),
-/// no objects/base-URI changes/form posts/workers, and framing the panel
+/// The Vue panel is served as external same-origin assets
+/// (`/assets/app.js`, `/assets/app.css`) rather than one inlined
+/// document, so `script-src`/`style-src` are pinned to `'self'` with no
+/// `'unsafe-inline'`: the tightest policy that still runs the built app
+/// (its templates avoid inline `style` attributes and the production
+/// Vue bundle needs no `eval`). It also pins: nothing loads by default
+/// (`default-src 'none'` on its own — `'none'` beside any other source
+/// is invalid and ignored), fetches stay same-origin (`/v1/*`), no
+/// objects/base-URI changes/form posts/workers, and framing the panel
 /// is denied (`frame-ancestors 'none'`, belt-and-braces with
-/// `X-Frame-Options`). `frame-src http: https:` stays broad because the
-/// viewer URL is operator-entered; `child-src` is its legacy fallback.
+/// `X-Frame-Options`). `frame-src http: https:` stays broad because
+/// the viewer URL is operator-entered; `child-src` is its legacy
+/// fallback. The scout-export download (`downloadExport` in
+/// `web/src/composables/useCockpit.ts`) clicks a top-level
+/// `<a download>` at a `blob:` object URL; a download activation is
+/// not a CSP-gated fetch/navigation, and the panel cannot be framed
+/// for Firefox's in-frame `frame-src` download quirk to apply, so it
+/// needs no `blob:` allowance (`blob:` stays only in `img-src`).
 pub const PANEL_X_FRAME_OPTIONS: &str = "DENY";
-pub const PANEL_CONTENT_SECURITY_POLICY: &str = "default-src 'none' blob:; \
-    script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; \
-    frame-src http: https:; child-src http: https:; worker-src 'none'; \
+pub const PANEL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; \
+    script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; \
+    connect-src 'self'; frame-src http: https:; child-src http: https:; worker-src 'none'; \
     object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// Stable routes of the built Vue panel assets (see `web/vite.config.ts`).
+pub const PANEL_JS_ROUTE: &str = "/assets/app.js";
+pub const PANEL_CSS_ROUTE: &str = "/assets/app.css";
+pub const PANEL_JS_CONTENT_TYPE: &str = "text/javascript; charset=utf-8";
+pub const PANEL_CSS_CONTENT_TYPE: &str = "text/css; charset=utf-8";
 
 fn panel_security_headers() -> Vec<(String, String)> {
     vec![
@@ -147,6 +162,18 @@ fn panel_security_headers() -> Vec<(String, String)> {
             PANEL_CONTENT_SECURITY_POLICY.to_owned(),
         ),
         ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        // Unhashed asset names must be revalidated after an upgrade.
+        ("Cache-Control".to_owned(), "no-cache".to_owned()),
+    ]
+}
+
+/// Headers for the panel's JS/CSS subresources: sniffing protection and
+/// revalidation only. The document CSP on `GET /` is what governs how
+/// the panel may load them; `/v1/*` responses carry none of this.
+fn panel_asset_headers() -> Vec<(String, String)> {
+    vec![
+        ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        ("Cache-Control".to_owned(), "no-cache".to_owned()),
     ]
 }
 
@@ -651,6 +678,27 @@ fn dispatch_inner(request: &HttpRequest, route_path: &str, config: &LivecamConfi
         };
     }
 
+    // Built Vue panel assets: same unauthenticated, same-origin serving
+    // model as the HTML shell (they contain no token or secret), at the
+    // stable unhashed routes the shell references.
+    if route_path == PANEL_JS_ROUTE || route_path == PANEL_CSS_ROUTE {
+        if method != "GET" {
+            return Response::error(405, "method not allowed");
+        }
+        let (content_type, body) = if route_path == PANEL_JS_ROUTE {
+            (PANEL_JS_CONTENT_TYPE, CONTROL_PANEL_JS)
+        } else {
+            (PANEL_CSS_CONTENT_TYPE, CONTROL_PANEL_CSS)
+        };
+        return Response {
+            status: 200,
+            content_type: content_type.to_owned(),
+            body: body.to_owned(),
+            cors_origin: None,
+            extra_headers: panel_asset_headers(),
+        };
+    }
+
     if !route_path.starts_with("/v1/") && route_path != "/v1" {
         return Response::error(404, "not found");
     }
@@ -1097,20 +1145,18 @@ fn handle_conn_with_deadline(mut stream: TcpStream, request_timeout: Duration) {
     respond(&mut stream, response);
 }
 
-/// Control-panel template and logic, generated from the editable sources
-/// `src/control_panel.html` and `src/control_panel_logic.js` into a plain
-/// `.rs` module. Horizon's native-build staging copies Rust sources but
-/// not adjacent `.html`/`.js` assets, so the compiled mod must come from
-/// these raw-string constants, never from adjacent-file inclusion.
-/// Regenerate with `bun run tools/generate_control_panel_inlined.ts`
-/// after editing either source (see `src/control_panel_inlined.rs`).
-pub use crate::control_panel_inlined::{CONTROL_PANEL, CONTROL_PANEL_LOGIC};
+/// Built control-panel assets (HTML shell, JS, CSS), generated from the
+/// Vite build in `web/dist/` into a plain `.rs` module. Horizon's
+/// native-build staging copies Rust sources but not adjacent build
+/// outputs, so the compiled mod must come from these raw-string
+/// constants, never from adjacent-file inclusion. Regenerate with
+/// `bun run build:web && bun run tools/generate_control_panel_inlined.ts`
+/// after changing `web/` (see `src/control_panel_inlined.rs`).
+pub use crate::control_panel_inlined::{CONTROL_PANEL, CONTROL_PANEL_CSS, CONTROL_PANEL_JS};
 
-const CONTROL_PANEL_LOGIC_MARKER: &str = "/*__LIVECAM_PANEL_LOGIC__*/";
-
-/// Render the served control-panel page by inlining the panel logic.
+/// The served control-panel HTML shell (loads `/assets/app.js|css`).
 pub fn control_panel_html() -> String {
-    CONTROL_PANEL.replace(CONTROL_PANEL_LOGIC_MARKER, CONTROL_PANEL_LOGIC)
+    CONTROL_PANEL.to_owned()
 }
 #[cfg(test)]
 mod tests {
@@ -1212,14 +1258,26 @@ mod tests {
         let csp = header_value(&headers, "content-security-policy").expect("panel CSP header");
         // Clickjacking: nobody may frame the panel.
         assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
-        // The single-file panel needs its inline script/style.
-        assert!(csp.contains("script-src 'unsafe-inline'"), "{csp}");
-        assert!(csp.contains("style-src 'unsafe-inline'"), "{csp}");
+        // JS/CSS are external same-origin assets now: no inline script or
+        // style is allowed by the panel CSP.
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+        assert!(csp.contains("style-src 'self'"), "{csp}");
+        assert!(!csp.contains("'unsafe-inline'"), "{csp}");
+        assert!(!csp.contains("'unsafe-eval'"), "{csp}");
         // Fetches stay same-origin; the operator-entered external viewer
         // (http/https) may still be framed by the panel itself.
         assert!(csp.contains("connect-src 'self'"), "{csp}");
         assert!(csp.contains("frame-src http: https:"), "{csp}");
         assert!(csp.contains("object-src 'none'"), "{csp}");
+        // `'none'` must be the only source in `default-src` (beside
+        // another source Chrome ignores it and warns). The export
+        // download clicks a top-level `<a download>` at a `blob:` URL,
+        // which no fetch directive gates, so no `blob:` allowance is
+        // added to `default-src`/`frame-src`; `blob:` stays in `img-src`.
+        assert!(csp.contains("default-src 'none';"), "{csp}");
+        assert!(!csp.contains("default-src 'none' blob:"), "{csp}");
+        assert!(csp.contains("frame-src http: https:;"), "{csp}");
+        assert!(csp.contains("img-src 'self' blob:"), "{csp}");
 
         // Panel-only: a built API/auth response carries none of these,
         // so /v1 behaviour (exact bearer auth, exact-origin CORS) is
@@ -1239,48 +1297,77 @@ mod tests {
         assert!(text.contains("Access-Control-Allow-Origin: http://127.0.0.1:8080"));
         assert!(text.contains("Connection: close"));
         assert!(!CONTROL_PANEL.contains("0123456789abcdef"));
+        assert!(!CONTROL_PANEL_JS.contains("0123456789abcdef"));
+        assert!(!CONTROL_PANEL_CSS.contains("0123456789abcdef"));
         assert!(!control_panel_html().contains("0123456789abcdef"));
     }
 
     #[test]
-    fn control_panel_html_inlines_logic_with_scouting_features() {
-        let panel = control_panel_html();
-        // Logic is inlined (no leftover placeholder) and cannot break out
-        // of the inline <script> element.
-        assert!(!panel.contains(CONTROL_PANEL_LOGIC_MARKER));
-        assert!(panel.contains("LivecamPanelLogic"));
-        assert!(!CONTROL_PANEL_LOGIC.contains("</script>"));
+    fn panel_asset_headers_prevent_sniffing_without_panel_csp() {
+        let headers = panel_asset_headers();
+        assert_eq!(
+            header_value(&headers, "x-content-type-options"),
+            Some("nosniff")
+        );
+        assert_eq!(header_value(&headers, "cache-control"), Some("no-cache"));
+        // The document CSP belongs on `GET /`, not on subresources, and
+        // never on `/v1/*` (covered by the API-response assertions above).
+        assert_eq!(header_value(&headers, "content-security-policy"), None);
+        assert_eq!(header_value(&headers, "x-frame-options"), None);
+    }
 
-        // Scouting-cockpit surfaces: live players, bookmarks, path builder,
-        // export helper, external viewer, and the preserved direct controls.
+    #[test]
+    fn vue_panel_shell_and_assets_preserve_cockpit_features() {
+        let panel = control_panel_html();
+        // The HTML is only a shell mounting the Vue app; the cockpit
+        // markup/logic live in the external JS bundle. No inline script
+        // element carries application code (the CSP forbids it).
         for marker in [
             "<title>Livecam Control</title>",
-            "type=\"password\"",
-            "id=\"players-body\"",
-            "id=\"auto-refresh\"",
-            "id=\"bookmark-name\"",
-            "id=\"bookmarks-list\"",
-            "id=\"path-add-current\"",
-            "id=\"path-send\"",
-            "id=\"path-duration\"",
-            "id=\"keyframes-list\"",
-            "id=\"export-out\"",
-            "id=\"export-download\"",
-            "id=\"viewer-url\"",
-            "id=\"viewer-open\"",
-            "id=\"viewer-frame\"",
+            "id=\"app\"",
+            "/assets/app.js",
+            "/assets/app.css",
+        ] {
+            assert!(
+                panel.contains(marker),
+                "panel shell missing marker: {marker}"
+            );
+        }
+        assert!(!panel.contains("LivecamPanelLogic"));
+        assert!(!CONTROL_PANEL_JS.contains("LivecamPanelLogic"));
+
+        // The served app (shell + JS + CSS) preserves the
+        // scouting-cockpit surfaces: live players, bookmarks, path
+        // builder, export/import helper, external viewer, sticky
+        // feedback, and the preserved direct controls.
+        let app = format!("{panel}\n{}\n{}", CONTROL_PANEL_JS, CONTROL_PANEL_CSS);
+        for marker in [
+            "password",
+            "players-body",
+            "auto-refresh",
+            "bookmark-name",
+            "bookmarks-list",
+            "path-add-current",
+            "path-send",
+            "path-duration",
+            "keyframes-list",
+            "export-out",
+            "export-download",
+            "import-apply",
+            "Import scout JSON",
+            "viewer-url",
+            "viewer-open",
+            "viewer-frame",
             // Sticky feedback bar mirroring #out (see feedbackSummary).
-            "id=\"sticky-status\"",
-            "id=\"sticky-status-text\"",
-            "position: sticky",
-            "aria-live=\"polite\"",
-            "$(\"sticky-status-text\")",
+            "sticky-status",
+            "sticky-status-text",
+            "aria-live",
             // Viewer opens always sever the opener handle.
             "noopener,noreferrer",
-            "id=\"teleport\"",
-            "id=\"viewcenter\"",
-            "id=\"tickrate\"",
-            "id=\"tlstart\"",
+            "teleport",
+            "viewcenter",
+            "tickrate",
+            "tlstart",
             "does not render video",
             "/v1/camera/path",
             "/v1/camera/teleport",
@@ -1290,47 +1377,52 @@ mod tests {
             "livecam.bookmarks.v1",
             "livecam.keyframes.v1",
             "livecam.viewerUrl.v1",
+            // Tailwind-generated utilities prove the stylesheet is the
+            // built app CSS, not an empty placeholder.
+            ".sticky",
         ] {
-            assert!(panel.contains(marker), "panel missing marker: {marker}");
+            assert!(app.contains(marker), "panel app missing marker: {marker}");
         }
 
         // The token must never be persisted or put in a cookie: there is
-        // no token storage key and no cookie use anywhere in the page.
-        assert!(!panel.contains("livecam.token"));
-        assert!(!panel.contains("document.cookie"));
+        // no token storage key and no cookie/session use anywhere in
+        // the served app. User data renders via Vue text interpolation,
+        // never v-html (no such directive in the bundle either).
+        assert!(!app.contains("livecam.token"));
+        assert!(!app.contains("document.cookie"));
+        assert!(!app.contains("sessionStorage"));
+        assert!(!app.contains("v-html"));
     }
 
     #[test]
-    fn inlined_control_panel_constants_match_editable_sources() {
+    fn inlined_control_panel_constants_match_vite_build_output_when_present() {
         // The compiled constants live in the generated `.rs` module (see
-        // `control_panel_inlined`); the editable `.html`/`.js` sources are
-        // the source of truth. Native-build staging copies only `.rs`
-        // sources, so the editable files may be absent there — the Bun
-        // test (`tools/control_panel_inlined.test.ts`) is authoritative in
-        // that layout. In a normal checkout both files are present and a
-        // stale generated module must fail here. Comparison uses the
-        // generator's normalization: UTF-8 text with CRLF/CR folded to LF.
-        // No Bun is involved, so `cargo test` stays self-contained.
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let html_path = src.join("control_panel.html");
-        let logic_path = src.join("control_panel_logic.js");
-        if !html_path.exists() || !logic_path.exists() {
+        // `control_panel_inlined`); the Vite build output in `web/dist/`
+        // is their source. Native-build staging copies only `.rs`
+        // sources, so `web/dist/` may be absent there — the Bun test
+        // (`tools/control_panel_inlined.test.ts`, which rebuilds first)
+        // is authoritative in that layout. In a normal checkout after
+        // `bun run build:web`, a stale generated module must fail here.
+        // Comparison uses the generator's normalization: UTF-8 text with
+        // CRLF/CR folded to LF. No Bun is involved, so `cargo test`
+        // stays self-contained.
+        let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/dist");
+        let html_path = dist.join("index.html");
+        let js_path = dist.join("assets/app.js");
+        let css_path = dist.join("assets/app.css");
+        if !html_path.exists() || !js_path.exists() || !css_path.exists() {
             return;
         }
         let normalize = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
-        let html = std::fs::read_to_string(&html_path).expect("control_panel.html must be UTF-8");
-        let logic =
-            std::fs::read_to_string(&logic_path).expect("control_panel_logic.js must be UTF-8");
-        assert!(
-            CONTROL_PANEL == normalize(&html),
-            "stale src/control_panel_inlined.rs: run \
-             `bun run tools/generate_control_panel_inlined.ts`"
-        );
-        assert!(
-            CONTROL_PANEL_LOGIC == normalize(&logic),
-            "stale src/control_panel_inlined.rs: run \
-             `bun run tools/generate_control_panel_inlined.ts`"
-        );
+        let html = std::fs::read_to_string(&html_path).expect("web/dist/index.html must be UTF-8");
+        let js = std::fs::read_to_string(&js_path).expect("web/dist/assets/app.js must be UTF-8");
+        let css =
+            std::fs::read_to_string(&css_path).expect("web/dist/assets/app.css must be UTF-8");
+        let stale = "stale src/control_panel_inlined.rs: run \
+             `bun run build:web && bun run tools/generate_control_panel_inlined.ts`";
+        assert!(CONTROL_PANEL == normalize(&html), "{stale}");
+        assert!(CONTROL_PANEL_JS == normalize(&js), "{stale}");
+        assert!(CONTROL_PANEL_CSS == normalize(&css), "{stale}");
     }
 
     #[test]
@@ -1590,19 +1682,49 @@ mod tests {
 
         let panel = raw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(panel.starts_with("HTTP/1.1 200"), "{panel}");
+        assert!(panel.contains("Content-Type: text/html"), "{panel}");
         assert!(panel.contains("<title>Livecam Control</title>"));
-        assert!(panel.contains("id=\"players-body\""));
-        assert!(panel.contains("id=\"viewer-frame\""));
-        assert!(panel.contains("id=\"sticky-status-text\""));
-        assert!(!panel.contains(CONTROL_PANEL_LOGIC_MARKER));
+        assert!(panel.contains("id=\"app\""));
+        assert!(panel.contains("/assets/app.js"), "{panel}");
+        assert!(panel.contains("/assets/app.css"), "{panel}");
         assert!(!panel.contains("loopback-test-token-16"));
         // Panel-only clickjacking/security headers on the HTML response.
         assert!(panel.contains("X-Frame-Options: DENY"), "{panel}");
         assert!(panel.contains("Content-Security-Policy: "), "{panel}");
         assert!(panel.contains("frame-ancestors 'none'"), "{panel}");
-        assert!(panel.contains("script-src 'unsafe-inline'"), "{panel}");
+        assert!(panel.contains("script-src 'self'"), "{panel}");
+        assert!(panel.contains("style-src 'self'"), "{panel}");
+        assert!(!panel.contains("'unsafe-inline'"), "{panel}");
         assert!(panel.contains("frame-src http: https:"), "{panel}");
         assert!(panel.contains("X-Content-Type-Options: nosniff"), "{panel}");
+
+        // Stable asset routes serve the built Vue bundle without auth,
+        // with script/stylesheet content types and sniffing protection.
+        let js = raw("GET /assets/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(js.starts_with("HTTP/1.1 200"), "{js}");
+        assert!(
+            js.contains("Content-Type: text/javascript; charset=utf-8"),
+            "{js}"
+        );
+        assert!(js.contains("/v1/camera/teleport"), "{js}");
+        assert!(js.contains("sticky-status-text"), "{js}");
+        assert!(js.contains("X-Content-Type-Options: nosniff"), "{js}");
+        assert!(!js.contains("loopback-test-token-16"), "{js}");
+
+        let css = raw("GET /assets/app.css HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(css.starts_with("HTTP/1.1 200"), "{css}");
+        assert!(
+            css.contains("Content-Type: text/css; charset=utf-8"),
+            "{css}"
+        );
+        assert!(css.contains(".sticky"), "{css}");
+        assert!(css.contains("X-Content-Type-Options: nosniff"), "{css}");
+
+        let asset_wrong_method = raw("POST /assets/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            asset_wrong_method.starts_with("HTTP/1.1 405"),
+            "{asset_wrong_method}"
+        );
 
         let unauthenticated = raw("GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(

@@ -59,13 +59,14 @@ present. When neither exists, the game writes the registered default into
 
 ## GET / — scouting cockpit panel
 
-Serves the same-origin HTML page (`src/control_panel.html` with
-`src/control_panel_logic.js` inlined by `src/http.rs`) without auth. The
-editable sources are compiled from the generated
-`src/control_panel_inlined.rs` (regenerate with
-`bun run tools/generate_control_panel_inlined.ts` after editing either
-source) because native-build staging copies only `.rs` sources, not
-adjacent `.html`/`.js` assets. The page
+Serves the same-origin Vue cockpit shell without auth, plus its built
+assets at the stable routes `GET /assets/app.js` and
+`GET /assets/app.css` (the editable source is the Vite + Vue 3 +
+TypeScript + Tailwind app in `web/`). The compiled assets are embedded
+in the generated `src/control_panel_inlined.rs` (regenerate with
+`bun run build:web && bun run tools/generate_control_panel_inlined.ts`
+after changing `web/`) because native-build staging copies only `.rs`
+sources, not adjacent build outputs. The page
 never contains the configured token: paste it into the token field per
 session, where it lives only in page memory/input (sent as the
 `Authorization` header) — it is **never** written to `localStorage`, cookies,
@@ -76,13 +77,20 @@ Web/native viewer (below).
 The HTML response carries panel-only clickjacking/security headers —
 `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and a
 Content-Security-Policy (`frame-ancestors 'none'`; `default-src 'none'`
-plus the export download's `blob:`; `connect-src 'self'` for `/v1/*`;
-`frame-src http: https:` so the panel can still frame the
-operator-entered external viewer) — while `/v1/*` API/auth responses do
-not carry them and keep exact bearer auth and exact-origin CORS
-unchanged. Because the panel is a single inlined document, its CSP must
-allow inline script/style (`'unsafe-inline'`); treat it as
-framing/fetch/object defense-in-depth, not as strong XSS protection.
+on its own — `'none'` beside another source is invalid and ignored;
+`script-src 'self'` and `style-src 'self'` for the external
+`/assets/app.js|css` with no `'unsafe-inline'`; `connect-src 'self'`
+for `/v1/*`; `frame-src http: https:` so the panel can still frame the
+operator-entered external viewer) — while `/v1/*` API/auth responses
+do not carry them and keep exact bearer auth and exact-origin CORS
+unchanged. The scout-export download needs no `blob:` allowance: it
+clicks a top-level `<a download>` at a `blob:` object URL, which is not
+a CSP-gated fetch/navigation (and the panel cannot be framed, so
+Firefox's in-frame `frame-src` blob-download quirk does not apply);
+`blob:` remains only in `img-src`. The JS/CSS asset
+responses carry `nosniff` and `Cache-Control: no-cache` (unhashed
+names must revalidate after an upgrade) with `text/javascript` /
+`text/css` content types.
 
 Results and errors appear both in the full output `<pre id="out">` at the
 bottom of the page and as a one-line summary in the sticky “Last result”
@@ -120,11 +128,12 @@ Panel surfaces and the endpoints they call:
   poses, reorder (Up/Down)/delete, `duration_ms`, then
   `POST /v1/camera/path` (at least 2 keyframes) or camera stop. Keyframes
   persist under `livecam.keyframes.v1`.
-- **Shot export:** generates/copies/downloads JSON labelled
+- **Shot export/import:** generates/copies/downloads JSON labelled
   `kind: "livecam-scouting-data"` with `bookmarks`, `keyframes`, `points`
   (`[x,y,z,yaw,pitch]`), `duration_ms`, optional `player`/`viewer_url`, and
-  an explanatory `note`. It is planning/scouting data, not a full
-  shot-config schema, and contains no token.
+  an explanatory `note`, and imports such a payload back (replacing the
+  current bookmarks/keyframes). It is planning/scouting data, not a full
+  shot-config schema, and contains/imports no token.
 - **Tick rate / timelapse:** `POST /v1/tick-rate`,
   `POST /v1/timelapse/start`, `POST /v1/timelapse/stop` as below.
 

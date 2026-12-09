@@ -58,18 +58,23 @@ separately (external):  Horizon Web browser client <-- relay --> game server
   `Authorization: Bearer <token>` for `/v1/*`, an unauthenticated same-origin
   HTML control panel at `/` (never contains the token), exact-origin CORS
   for `OPTIONS`, JSON validation, and error mapping.
-- `src/control_panel.html` + `src/control_panel_logic.js` — the editable
-  sources of the scouting cockpit page served (inlined) at `/`: live
-  players, pose/bookmark/path tooling, scout export, and an optional
-  external-viewer embed. The logic file's pure helpers are tested by
-  `tools/control_panel_logic.test.ts`. The compiled mod does **not** read
-  those adjacent files: `src/control_panel_inlined.rs` is generated from
-  them (raw-string constants) because Horizon's native-build staging
-  copies only `.rs` sources, not arbitrary adjacent assets. After editing
-  either source, regenerate it with
-  `bun run tools/generate_control_panel_inlined.ts` and keep the generated
+- `web/` — the editable Vite + Vue 3 + TypeScript + Tailwind source of
+  the scouting cockpit page served at `/`: live players, pose/bookmark/
+  path tooling, scout export/import, and an optional external-viewer
+  embed, built as reusable SFCs (`web/src/components/`) over a typed API
+  client and pure helpers (`web/src/lib/`, tested by the Bun tests beside
+  them). `bun run build:web` emits deterministic `web/dist/index.html` +
+  `assets/app.js` + `assets/app.css` (no hashed names, one JS/CSS file).
+  The compiled mod does **not** read those build outputs at compile time:
+  `src/control_panel_inlined.rs` embeds them as raw-string constants
+  because Horizon's native-build staging copies only `.rs` sources, not
+  arbitrary adjacent assets. After changing `web/`, rebuild and
+  regenerate it with `bun run build:web &&
+  bun run tools/generate_control_panel_inlined.ts` and keep the generated
   file in sync (never edit it by hand; see
-  [Build & install](#build--install)).
+  [Build & install](#build--install)). TypeScript is pinned to 5.9.3
+  because `vue-tsc` 3.4.1 requires the `typescript/lib/tsc` subpath that
+  TypeScript 7 no longer exports.
 - `src/state.rs` — shared queues/snapshot, path interpolation (piecewise
   linear, shortest-angle yaw), and pure helpers.
 - `src/host_ops.rs` — everything that touches the game host: player lookup,
@@ -164,9 +169,9 @@ Treat the control plane as **local-only operator tooling**, not a public API:
   browser `localStorage`, and they are non-secret by construction. The
   panel response also sends `X-Frame-Options: DENY` plus a CSP
   (`frame-ancestors 'none'`, same-origin fetches, http/https viewer
-  framing; inline script/style remain allowed for the single-file page,
-  so the CSP is defense-in-depth, not an XSS barrier) — `/v1/*` responses
-  are unchanged.
+  framing; because JS/CSS are external same-origin assets now —
+  `script-src 'self'`, `style-src 'self'`, no `'unsafe-inline'`) —
+  `/v1/*` responses are unchanged.
 - `cors_origin` is an *exact* origin match (scheme + host + port). Leave it
   empty for same-origin use.
 - Anyone who can reach the game server port can also join as extra players;
@@ -213,21 +218,24 @@ Prerequisite: the launcher base release must be installed. Replace the
 `/path/to/...` placeholders and `SERVER` with your own paths:
 
 The Rust mod is self-contained: `src/control_panel_inlined.rs` holds the
-control-panel HTML/JS as raw-string constants generated from the editable
-`src/control_panel.html` + `src/control_panel_logic.js`, because
-native-build staging copies only `.rs` sources (adjacent `.html`/`.js`
-assets would be absent in the staged build). The generated file is kept
-in the repo, so a native build works without running Bun first — but it
-must be regenerated whenever either editable source changes:
+control-panel HTML/JS/CSS as raw-string constants generated from the
+Vite build output in `web/dist/` (`index.html`, `assets/app.js`,
+`assets/app.css`), because native-build staging copies only `.rs`
+sources (adjacent build outputs would be absent in the staged build).
+The generated file is kept in the repo, so a native build works without
+running Bun/Vite first — but it must be regenerated whenever `web/`
+changes:
 
 ```bash
+bun run build:web                                        # Vite build -> web/dist (deterministic names)
 bun run tools/generate_control_panel_inlined.ts          # regenerate src/control_panel_inlined.rs
 bun run tools/generate_control_panel_inlined.ts --check  # verify it is in sync (exits nonzero if stale)
 ```
 
-Never edit `src/control_panel_inlined.rs` by hand. Sources are embedded
-as UTF-8 with newlines normalized to LF; `bun test`
-(`tools/control_panel_inlined.test.ts`) and a Rust test in `src/http.rs`
+Never edit `src/control_panel_inlined.rs` by hand. Build outputs are
+embedded as UTF-8 with newlines normalized to LF; `bun test`
+(`tools/control_panel_inlined.test.ts`, which rebuilds the web app
+first) and a Rust test in `src/http.rs` (when `web/dist/` is present)
 fail if the generated file is stale.
 
 ```bash
@@ -253,6 +261,7 @@ cargo fmt --check
 cargo test
 cargo check
 bun install
+bun run build:web
 bun test
 bun run typecheck
 bun run tools/generate_control_panel_inlined.ts --check
@@ -280,7 +289,9 @@ LIVECAM_TOKEN="$TOKEN" bun run tools/livecam_ctl.ts timelapse-start \
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/` | HTML scouting cockpit panel (no auth, no token embedded/stored) |
+| GET | `/` | HTML scouting cockpit panel shell (no auth, no token embedded/stored) |
+| GET | `/assets/app.js` | Built Vue panel JavaScript (no auth; `text/javascript`, nosniff) |
+| GET | `/assets/app.css` | Built panel Tailwind stylesheet (no auth; `text/css`, nosniff) |
 | GET | `/v1/status` | Tick, players, active path, last error |
 | GET | `/v1/players` | Online player snapshots |
 | POST | `/v1/camera/teleport` | Teleport camera body `{player?,x,y,z,yaw?,pitch?}` |
@@ -297,8 +308,10 @@ All `/v1/*` endpoints require `Authorization: Bearer <token>`.
 ## Scouting cockpit panel (`GET /`)
 
 Open `http://127.0.0.1:8765/` in a local browser while the server runs. It is
-a small control/scouting page — **the mod server does not render video**;
-rendering remains the external Horizon Web/native viewer's job (see below).
+a Vite + Vue 3 + Tailwind single-page scouting cockpit served by the mod
+at `/` (plus `/assets/app.js` and `/assets/app.css`) — **the mod server
+does not render video**; rendering remains the external Horizon
+Web/native viewer's job (see below).
 Paste the `livecam-server.toml` token into the token field per session (it is
 kept only in page memory for that session — never `localStorage`, cookies, or
 exports), optionally set the player name, and:
@@ -328,11 +341,13 @@ exports), optionally set the player name, and:
   path* (`POST /v1/camera/path`, at least 2 keyframes) or *Stop camera*.
   Keyframes persist locally too. Remember the duration is nominal-tick based
   (see [Paths](#architecture)).
-- **Shot export:** *Generate/Copy/Download* produces JSON
+- **Shot export/import:** *Generate/Copy/Download* produces JSON
   (`kind: "livecam-scouting-data"`) with the bookmarks, keyframes, path
   points (`[x,y,z,yaw,pitch]`), duration, player, and viewer URL if set, for
-  pasting into shot-planning notes. It is scouting data, not a full
-  shot-config file, and never contains the token.
+  pasting into shot-planning notes. *Import* restores bookmarks/keyframes
+  (and duration/player/viewer URL when present) from such a payload. It is
+  scouting data, not a full shot-config file, and never contains or
+  imports a token.
 - **External viewer:** optionally paste your Horizon Web/native viewer URL
   (stored locally, non-secret; http/https only, blank allowed), *Open in new
   tab*, or *Show viewer iframe*. The iframe/new tab is that external viewer

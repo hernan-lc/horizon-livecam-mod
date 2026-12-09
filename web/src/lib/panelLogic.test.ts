@@ -1,24 +1,12 @@
 /**
- * Tests for the control-panel page logic in src/control_panel_logic.js
- * (Bun test). The panel script is a classic script that assigns its pure
- * helpers to `globalThis.LivecamPanelLogic` and only touches the DOM when
- * `document` exists, so importing it here exercises the helpers exactly as
- * the browser page runs them.
+ * Tests for the Vue cockpit's pure helpers in `./panelLogic.ts`
+ * (ported from the former vanilla panel logic tests). These helpers
+ * are framework-free, so importing them here exercises exactly the
+ * logic the browser app runs.
  */
 
-import { beforeAll, describe, expect, test } from "bun:test";
-
-// Minimal structural view of the helpers under test.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type PanelLogic = Record<string, any>;
-
-let L: PanelLogic;
-
-beforeAll(async () => {
-  // @ts-ignore -- classic-script JS source, intentionally not typechecked.
-  await import("../src/control_panel_logic.js");
-  L = (globalThis as unknown as { LivecamPanelLogic: PanelLogic }).LivecamPanelLogic;
-});
+import { describe, expect, test } from "bun:test";
+import * as L from "./panelLogic.ts";
 
 describe("pose validation", () => {
   test("parses numeric strings and keeps blank yaw/pitch undefined", () => {
@@ -78,7 +66,7 @@ describe("request bodies", () => {
     expect(() => L.buildPathBody(keyframes, 0)).toThrow(/duration_ms/);
     expect(() => L.buildPathBody(keyframes, 1500.5)).toThrow(/integer/);
     expect(() =>
-      L.buildPathBody([{ x: 0, y: 80, z: 0, pitch: 120 }, keyframes[1]], 1000),
+      L.buildPathBody([{ x: 0, y: 80, z: 0, pitch: 120 }, keyframes[1] as never], 1000),
     ).toThrow(/pitch/);
   });
 
@@ -107,6 +95,24 @@ describe("players, bookmarks, and keyframes", () => {
     expect(L.playerPose(null)).toBeNull();
   });
 
+  test("formatStatusSummary renders tick/path/listener fields and tolerates null", () => {
+    expect(L.formatStatusSummary(null)).toBe("No status received yet.");
+    expect(
+      L.formatStatusSummary({
+        tick: 42,
+        server_active: true,
+        current_tick_rate: 80,
+        camera_player: "CameraBot",
+        active_path: { player: "CameraBot", progress: 0.25, elapsed_ticks: 5, duration_ticks: 20 },
+        listener: { bind: "127.0.0.1:8765", enabled: true },
+        last_error: null,
+      }),
+    ).toBe(
+      "tick=42 | server_active=true | tick_rate=80 | camera_player=CameraBot | " +
+        "active_path=CameraBot 25% (5/20 ticks) | listener=127.0.0.1:8765 enabled=true | last_error=none",
+    );
+  });
+
   test("bookmarks normalize, overwrite by name, and delete", () => {
     const first = L.normalizeBookmark({ name: "  village dawn ", x: 1, y: 80, z: 2 });
     expect(first).toEqual({ name: "village dawn", x: 1, y: 80, z: 2, yaw: 0, pitch: 0 });
@@ -116,17 +122,15 @@ describe("players, bookmarks, and keyframes", () => {
     list = L.upsertBookmark(list, { name: "village dawn", x: 9, y: 90, z: 9, yaw: 45, pitch: -5 });
     expect(list).toEqual([{ name: "village dawn", x: 9, y: 90, z: 9, yaw: 45, pitch: -5 }]);
     list = L.upsertBookmark(list, { name: "forest", x: 0, y: 70, z: 0 });
-    expect(L.deleteBookmark(list, "village dawn").map((b: { name: string }) => b.name)).toEqual([
-      "forest",
-    ]);
+    expect(L.deleteBookmark(list, "village dawn").map((b) => b.name)).toEqual(["forest"]);
   });
 
   test("move/remove reorder without mutating the input list", () => {
     const items = [{ name: "a" }, { name: "b" }, { name: "c" }];
-    expect(L.moveItem(items, 0, 1).map((i: { name: string }) => i.name)).toEqual(["b", "a", "c"]);
-    expect(L.moveItem(items, 0, -1).map((i: { name: string }) => i.name)).toEqual(["a", "b", "c"]);
-    expect(items.map((i: { name: string }) => i.name)).toEqual(["a", "b", "c"]);
-    expect(L.removeItemAt(items, 1).map((i: { name: string }) => i.name)).toEqual(["a", "c"]);
+    expect(L.moveItem(items, 0, 1).map((i) => i.name)).toEqual(["b", "a", "c"]);
+    expect(L.moveItem(items, 0, -1).map((i) => i.name)).toEqual(["a", "b", "c"]);
+    expect(items.map((i) => i.name)).toEqual(["a", "b", "c"]);
+    expect(L.removeItemAt(items, 1).map((i) => i.name)).toEqual(["a", "c"]);
   });
 });
 
@@ -136,7 +140,10 @@ describe("storage (non-secret only)", () => {
     L.saveBookmarks(store, L.BOOKMARKS_KEY, [{ name: "hill", x: 1, y: 80, z: 2, yaw: 10, pitch: 0 }]);
     expect(L.loadBookmarks(store)).toEqual([{ name: "hill", x: 1, y: 80, z: 2, yaw: 10, pitch: 0 }]);
 
-    L.saveKeyframes(store, L.KEYFRAMES_KEY, [{ x: 0, y: 80, z: 0 }, { x: 5, y: 80, z: 5, yaw: 90 }]);
+    L.saveKeyframes(store, L.KEYFRAMES_KEY, [
+      { x: 0, y: 80, z: 0, yaw: 0, pitch: 0 },
+      { x: 5, y: 80, z: 5, yaw: 90, pitch: 0 },
+    ]);
     expect(L.loadKeyframes(store)).toEqual([
       { x: 0, y: 80, z: 0, yaw: 0, pitch: 0 },
       { x: 5, y: 80, z: 5, yaw: 90, pitch: 0 },
@@ -167,10 +174,10 @@ describe("storage (non-secret only)", () => {
   test("stored payloads never contain a token passed around the panel", () => {
     const store = L.memoryStorage();
     const sentinel = "sentinel-token-must-never-be-stored";
-    L.saveBookmarks(store, L.BOOKMARKS_KEY, [{ name: "lookout", x: 1, y: 80, z: 2 }]);
+    L.saveBookmarks(store, L.BOOKMARKS_KEY, [{ name: "lookout", x: 1, y: 80, z: 2, yaw: 0, pitch: 0 }]);
     L.saveViewerUrl(store, L.VIEWER_URL_KEY, "http://127.0.0.1:8080/");
     const stored = [L.BOOKMARKS_KEY, L.KEYFRAMES_KEY, L.VIEWER_URL_KEY]
-      .map((key: string) => store.getItem(key) ?? "")
+      .map((key) => store.getItem(key) ?? "")
       .join("\n");
     expect(stored).not.toContain(sentinel);
     expect(L.BOOKMARKS_KEY).not.toContain("token");
@@ -181,8 +188,6 @@ describe("storage (non-secret only)", () => {
 
 describe("viewer open (noopener) handling", () => {
   test("a null handle with severing features is 'requested', not falsely blocked", () => {
-    // With noopener/noreferrer the browser severs the handle, so
-    // window.open returns null even when the tab did open.
     const outcome = L.viewerOpenOutcome(null, "noopener,noreferrer");
     expect(outcome.status).toBe("requested");
     expect(outcome.message).toMatch(/Requested the external viewer/);
@@ -212,7 +217,7 @@ describe("viewer open (noopener) handling", () => {
     const calls: unknown[][] = [];
     const outcome = L.openViewerInNewTab("http://127.0.0.1:8080/", (...args: unknown[]) => {
       calls.push(args);
-      return null; // what a noopener open returns in modern browsers
+      return null;
     });
     expect(calls).toEqual([["http://127.0.0.1:8080/", "_blank", "noopener,noreferrer"]]);
     expect(L.VIEWER_OPEN_FEATURES).toBe("noopener,noreferrer");
@@ -254,7 +259,7 @@ describe("sticky feedback summary", () => {
 
 describe("scout export", () => {
   test("builds labelled scouting JSON with bookmarks, keyframes, and path points", () => {
-    const data = L.buildScoutExport({
+    const options = {
       exportedAt: "2026-01-01T00:00:00.000Z",
       player: " Cam ",
       durationMs: "8000",
@@ -266,7 +271,8 @@ describe("scout export", () => {
       ],
       // A stray token field must never leak into the export.
       token: "sentinel-token-must-never-be-exported",
-    });
+    };
+    const data = L.buildScoutExport(options as unknown as L.ScoutExportOptions);
     expect(data.kind).toBe("livecam-scouting-data");
     expect(data.version).toBe(1);
     expect(data.exported_at).toBe("2026-01-01T00:00:00.000Z");
@@ -284,6 +290,39 @@ describe("scout export", () => {
   test("export tolerates a blank duration (bookmarks-only) but rejects an invalid one", () => {
     expect(L.buildScoutExport({ bookmarks: [], keyframes: [], durationMs: "" }).duration_ms).toBeNull();
     expect(() => L.buildScoutExport({ durationMs: "0" })).toThrow(/duration_ms/);
+  });
+
+  test("round-trips through parseScoutExportImport without importing a token", () => {
+    const exported = L.buildScoutExport({
+      exportedAt: "2026-01-01T00:00:00.000Z",
+      player: "Cam",
+      durationMs: "4000",
+      viewerUrl: "http://127.0.0.1:8080/",
+      bookmarks: [{ name: "hill", x: 1, y: 80, z: 2 }],
+      keyframes: [
+        { x: 0, y: 80, z: 0 },
+        { x: 5, y: 80, z: 5, yaw: 90 },
+      ],
+    });
+    const payload = JSON.stringify({ ...exported, token: "sentinel-must-not-import" });
+    const imported = L.parseScoutExportImport(payload);
+    expect(imported.bookmarks).toEqual([{ name: "hill", x: 1, y: 80, z: 2, yaw: 0, pitch: 0 }]);
+    expect(imported.keyframes).toEqual([
+      { x: 0, y: 80, z: 0, yaw: 0, pitch: 0 },
+      { x: 5, y: 80, z: 5, yaw: 90, pitch: 0 },
+    ]);
+    expect(imported.durationMs).toBe("4000");
+    expect(imported.player).toBe("Cam");
+    expect(imported.viewerUrl).toBe("http://127.0.0.1:8080/");
+    expect(JSON.stringify(imported)).not.toContain("sentinel-must-not-import");
+  });
+
+  test("import rejects non-scout JSON and malformed entries", () => {
+    expect(() => L.parseScoutExportImport("{nope")).toThrow(/not valid JSON/);
+    expect(() => L.parseScoutExportImport(JSON.stringify({ kind: "other" }))).toThrow(/livecam-scouting-data/);
+    expect(() =>
+      L.parseScoutExportImport(JSON.stringify({ bookmarks: [{ name: "bad", x: "nope" }] })),
+    ).toThrow(/finite number/);
   });
 
   test("formatPose renders a compact pose line", () => {
