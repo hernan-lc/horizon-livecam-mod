@@ -185,17 +185,30 @@
  * `--horizon-args "extra flags"` appends launch flags to the native
  * client when its CLI differs from the built-in defaults.
  *
- * Opt-in real audio (`--audio`, pose export only): the export client
- * is launched with `HORIZON_AUDIO=1` (no `HORIZON_NO_AUDIO`, and a
- * resolvable `PULSE_SERVER`), a raw s16le PulseAudio capture runs per
- * segment just before `export start` into `<out-dir>/audio/`, and
- * per-`export step 1` wall-clock timestamps (each `afterMs` taken at
- * completion, after the held/idle wait) align/tempo-adjust each
- * segment to its kept frames before the AAC mux. Replay mode and
- * `--record-only` reject `--audio`; a capture that cannot start or
- * produces no bytes fails the export instead of silently omitting
- * audio. Sound assets must be prepared (`horizon-prepare sounds`) or
- * the track may be valid but silent (reported via peak/warnings).
+ * Opt-in live recording audio (`--audio`, native recorder):
+ * the *recording* client is launched with game audio enabled
+ * (`HORIZON_AUDIO=1`, no `HORIZON_NO_AUDIO`, resolvable
+ * `PULSE_SERVER`) and a raw s16le PulseAudio capture runs for the
+ * whole live recording — started just before `studio record start`,
+ * stopped after `studio record stop` — into
+ * `<out-dir>/recording-audio.raw`, i.e. exactly the audio a real
+ * player at the recording body/eye receives, at recording timing.
+ * The manifest's `recording_audio.clock_sync` maps recording
+ * `elapsed_ms` (authoritative `studio_record_status`) onto capture
+ * time, with `capture_started_at_ms` taken from ffmpeg's parsed
+ * Pulse input wallclock stream-start (`Duration: ..., start:
+ * <epoch seconds>`), not the ffmpeg process spawn time (kept
+ * separately as `process_spawned_at_ms` diagnostics); a missing or
+ * malformed stream-start header fails the capture instead of
+ * falling back to spawn. Export launches silently and only trims
+ * the sidecar at each segment's kept-frame recording interval (accounting for
+ * `trim_start_ms`, never the export warmup), pads an exact-duration
+ * tail only if the capture ends short, concatenates, and muxes AAC;
+ * nothing is tempo-adjusted. A capture that cannot start, produces
+ * no bytes, or cannot be clock-synced fails clearly; `--skip-record`
+ * requires the matching sidecar/metadata. Sound assets must be
+ * prepared (`horizon-prepare sounds`) before recording or the track
+ * may be valid but silent/quiet (reported via peak/warnings).
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -735,6 +748,48 @@ export const CAMERA_PATH_PREROLL_MS = 200;
 export const CAMERA_PATH_MIN_POINTS = 2;
 /** Server mod limit (`MAX_PATH_POINTS`): paths hold at most this many points. */
 export const CAMERA_PATH_MAX_POINTS = 1024;
+/**
+ * Player eye height above the entity origin (feet/body position), in
+ * blocks (vanilla 1.62). Harness orbit poses are camera/eye positions,
+ * but the server camera-path API teleports the player *entity origin*
+ * (feet): a body teleported to an eye position renders/listens from
+ * `eye + 1.62`. Dense server-path generation therefore converts eye
+ * positions to body/feet positions (`y - PLAYER_EYE_HEIGHT`) so the
+ * recording player's eye — and thus the `Game` audio listener, which
+ * follows the render camera — lands exactly on the intended orbit.
+ * Export camera poses stay at eye positions (see
+ * {@link eyePositionToPlayerBodyPosition}); sound-cue positions are
+ * world positions and are never converted.
+ */
+export const PLAYER_EYE_HEIGHT = 1.62;
+export const PLAYER_EYE_HEIGHT_BLOCKS = PLAYER_EYE_HEIGHT;
+
+/** Convert an eye/camera Y to the player body (feet) Y for server paths. */
+export function eyeYToPlayerBodyY(eyeY: number): number {
+  const y = Number(eyeY);
+  if (!Number.isFinite(y)) throw new UsageError(`player eye Y must be finite, got ${reprValue(eyeY)}`);
+  return roundTo(y - PLAYER_EYE_HEIGHT, 2);
+}
+
+/** Eye/camera `[x, y, z]` → player body/feet `[x, y, z]` for server paths only. */
+export function eyePositionToPlayerBodyPosition(position: readonly number[]): [number, number, number] {
+  if (!Array.isArray(position) || position.length < 3 || !position.slice(0, 3).every((value) => Number.isFinite(Number(value)))) {
+    throw new UsageError(`player eye position must be [x, y, z] numbers, got ${reprValue(position)}`);
+  }
+  return [roundTo(Number(position[0]), 2), eyeYToPlayerBodyY(Number(position[1])), roundTo(Number(position[2]), 2)];
+}
+
+export const cameraEyeToPlayerBodyPosition = eyePositionToPlayerBodyPosition;
+
+/** Eye/camera server point `[x, y, z, yaw, pitch]` → body/feet point (yaw/pitch unchanged). */
+export function cameraEyeToPlayerBodyPoint(
+  point: readonly [number, number, number, number, number],
+): ServerCameraPathPoint {
+  const [x, y, z] = eyePositionToPlayerBodyPosition(point);
+  return [x, y, z, Number(point[3]), Number(point[4])];
+}
+
+export const eyePointToPlayerBodyPoint = cameraEyeToPlayerBodyPoint;
 
 export function validateRenderDistance(value: number): number {
   if (!Number.isInteger(value) || value < 2 || value > 32) {
@@ -1510,6 +1565,12 @@ export interface CameraPathMetadata {
   point_count: number;
   preroll_ms: number;
   start_pose: ServerCameraPathPoint;
+  /**
+   * Player eye height (blocks) subtracted from orbit eye Y to produce
+   * these body/feet server points ({@link PLAYER_EYE_HEIGHT}). Absent
+   * on legacy manifests whose points were written at eye Y.
+   */
+  player_eye_height?: number;
 }
 
 export interface RecordingSegment {
@@ -1536,6 +1597,13 @@ export interface RecordingManifest {
   mcpr_path: string;
   generated_at: string;
   segments: RecordingSegment[];
+  /**
+   * Whole-record live-audio sidecar metadata + clock sync, present
+   * only when the recording was made with `--audio` (absent on
+   * video-only/legacy recordings, which cannot supply live audio to
+   * a later `--skip-record` export).
+   */
+  recording_audio?: RecordingAudioMetadata;
 }
 
 type AnyRecord = Record<string, any>;
@@ -1865,13 +1933,17 @@ export function shotHoldMsAfterPreroll(shot: Shot, prerollMs: number = CAMERA_PA
 export const holdMsAfterPreroll = cameraPathHoldMsAfterPreroll;
 
 /**
- * Expected pose at the pre-roll time, as a server point
+ * Expected body pose at the pre-roll time, as a server point
  * `[x, y, z, yaw, pitch]`. This samples the same pure orbit the dense
  * server path is generated from (`orbitPoseAtTimeMs(shot, center,
- * prerollMs)`), so it is the pose the body has been teleported to by
- * the time the segment start is captured — not the path's first
- * (t=0) point. Fails clearly if the shot is too short for the
- * pre-roll (see {@link validateCameraPathPrerollMs}).
+ * prerollMs)`) and converts the eye/camera position to the player
+ * body/feet position (subtract {@link PLAYER_EYE_HEIGHT} from Y; see
+ * {@link cameraEyeToPlayerBodyPoint}), so it is the position the body
+ * has been teleported to by the time the segment start is captured —
+ * not the path's first (t=0) point. Fails clearly if the shot is too
+ * short for the pre-roll (see {@link validateCameraPathPrerollMs}).
+ * Export camera poses stay at eye positions; only this server-path
+ * expectation is converted.
  */
 export function cameraPathPrerollStartPose(
   shot: Shot,
@@ -1881,7 +1953,7 @@ export function cameraPathPrerollStartPose(
 ): ServerCameraPathPoint {
   const preroll = validateCameraPathPrerollMs(shotDurationMs(shot), prerollMs);
   const pose = orbitPoseAtTimeMs(shot, center, preroll, defaults);
-  return [pose.x, pose.y, pose.z, pose.yaw, pose.pitch];
+  return cameraEyeToPlayerBodyPoint([pose.x, pose.y, pose.z, pose.yaw, pose.pitch]);
 }
 
 /**
@@ -1934,7 +2006,12 @@ export const serverCameraPathPointAtMs = interpolateServerCameraPathPointAtMs;
  * limit; very long shots are resampled evenly to 1024 points). Each
  * point is `[x, y, z, yaw, pitch]` — roll/fov are dropped because the
  * server mod API does not support them (they remain export-only in
- * the legacy `pose` export mode).
+ * the legacy `pose` export mode). Orbit poses are eye/camera
+ * positions; server points are player body/feet positions (eye Y
+ * minus {@link PLAYER_EYE_HEIGHT}, see
+ * {@link cameraEyeToPlayerBodyPoint}) because the server teleports
+ * the entity origin, so the rendered eye and the audio listener land
+ * on the intended orbit. Export poses are not converted.
  */
 export function generateServerCameraPath(
   shot: Shot,
@@ -1965,7 +2042,7 @@ export function generateServerCameraPath(
   }
   return effective.map((timeMs): ServerCameraPathPoint => {
     const pose = orbitPoseAtTimeMs(shot, center, timeMs, defaults);
-    return [pose.x, pose.y, pose.z, pose.yaw, pose.pitch];
+    return cameraEyeToPlayerBodyPoint([pose.x, pose.y, pose.z, pose.yaw, pose.pitch]);
   });
 }
 
@@ -2030,6 +2107,7 @@ export function buildCameraPathMetadata(
     point_count: points.length,
     preroll_ms: preroll,
     start_pose: startPose,
+    player_eye_height: PLAYER_EYE_HEIGHT,
   };
 }
 
@@ -2481,6 +2559,13 @@ export function validateCameraPathMetadata(value: unknown, sceneId = "segment"):
   }
   const pitch = Number((pose as unknown[])[4]);
   if (pitch < -90 || pitch > 90) throw new Error(`${prefix} 'start_pose' pitch must be within -90..90`);
+  if (meta.player_eye_height !== undefined) {
+    if (!isFiniteNumber(meta.player_eye_height) || Math.abs(Number(meta.player_eye_height) - PLAYER_EYE_HEIGHT) > 1e-9) {
+      throw new Error(
+        `${prefix} 'player_eye_height' must equal ${PLAYER_EYE_HEIGHT} (server points are body/feet positions), got ${reprValue(meta.player_eye_height)}`,
+      );
+    }
+  }
   return meta;
 }
 
@@ -2505,6 +2590,9 @@ export function validateRecordingManifest(data: unknown): RecordingManifest {
     }
     if (seg.camera_path !== undefined) validateCameraPathMetadata(seg.camera_path, seg.scene_id);
     previousEnd = Number(seg.end_ms);
+  }
+  if (manifest.recording_audio !== undefined) {
+    manifest.recording_audio = validateRecordingAudioMetadata(manifest.recording_audio);
   }
   return manifest;
 }
@@ -2610,8 +2698,21 @@ export async function writeFrameSequence(
 export const writeFramesSequence = writeFrameSequence;
 
 // ---------------------------------------------------------------------------
-// Opt-in PulseAudio capture / alignment / muxing (`--audio`, pose export only)
+// Opt-in live recording audio (`--audio`): whole-record PulseAudio sidecar,
+// manifest clock sync, recording-timeline trims, AAC mux
 // ---------------------------------------------------------------------------
+//
+// Correctness contract: with `--audio` the *native recording client* is
+// launched with game audio enabled and PulseAudio is captured for the
+// whole live recording — exactly the audio a real player at the
+// recording body/eye receives, at recording wall-clock timing. Export
+// never captures audio and never tempo-warps it: it only trims the
+// whole-record sidecar (`<out-dir>/recording-audio.raw`) at the
+// recording-timeline interval each segment's kept video frames
+// represent, pads an exact-duration tail only when the capture ends
+// slightly short, concatenates, and muxes AAC. The old frame-stepped
+// export capture + `atempo` path is removed (it coupled positional
+// audio to CPU render-step wall time, not recording time).
 
 /** Audio capture is strictly opt-in: default runs never spawn audio ffmpeg. */
 export const DEFAULT_AUDIO_ENABLED = false;
@@ -2625,9 +2726,41 @@ export const AUDIO_CHANNELS = DEFAULT_AUDIO_CHANNELS;
 /** Fallback PulseAudio monitor source when `pactl get-default-source` is unavailable. */
 export const DEFAULT_AUDIO_SOURCE_FALLBACK = "devin_output.monitor";
 export const FALLBACK_AUDIO_SOURCE = DEFAULT_AUDIO_SOURCE_FALLBACK;
-/** Conservative per-filter atempo bounds used when chaining tempo factors. */
-export const ATEMPO_MIN = 0.5;
-export const ATEMPO_MAX = 2;
+/** Whole-record live-audio sidecar filename in `--out-dir` (never in the cleaned `audio/` export dir). */
+export const RECORDING_AUDIO_FILENAME = "recording-audio.raw";
+export const RECORDING_AUDIO_SIDECAR_FILENAME = RECORDING_AUDIO_FILENAME;
+/**
+ * Honest capture-mode label for metadata/summaries: audio recorded
+ * live from the recording player/client exactly as received. There is
+ * no export-stepped capture and no tempo adjustment in this mode.
+ */
+export const LIVE_RECORDING_AUDIO_CAPTURE_MODE = "live_recording_player_audio";
+export const AUDIO_CAPTURE_MODE_LIVE_RECORDING = LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+/**
+ * Clock-sync method: recording-zero estimated by intersecting the
+ * per-sample zero intervals implied by bracketed
+ * `studio record status` replies (plus the record-start bracket and
+ * capture-start lower bound when present). This is control-plane
+ * synchronization — expect residual uncertainty in tens of ms under
+ * CPU load, not sample-accurate hardware timestamps (see
+ * {@link RecordingAudioClockSync}).
+ */
+export const RECORDING_CLOCK_SYNC_METHOD = "studio_record_status_interval_intersection";
+export const AUDIO_CLOCK_SYNC_METHOD = RECORDING_CLOCK_SYNC_METHOD;
+/**
+ * Legacy clock-sync method (median of roundtrip midpoints). Persisted
+ * metadata carrying it stays loadable so `--skip-record`/export can
+ * recompute the improved interval estimate from the stored raw
+ * samples instead of trusting the older stored offset (see
+ * {@link recomputeRecordingAudioClockSync}).
+ */
+export const LEGACY_RECORDING_CLOCK_SYNC_METHOD = "studio_record_status_midpoint_median";
+/** Default sample count for clock-sync polling (intersection tightens with more samples; still negligible delay). */
+export const DEFAULT_RECORDING_CLOCK_SYNC_SAMPLE_COUNT = 5;
+/** Default tolerance (ms) rescuing a near-miss empty interval intersection (integer-ms/elapsed-clock rounding). */
+export const DEFAULT_RECORDING_CLOCK_SYNC_TOLERANCE_MS = 2;
+/** Authoritative elapsed-time source for segment/clock-sync math. */
+export const RECORDING_ELAPSED_SOURCE = "studio_record_status";
 /** Validate/normalize a PulseAudio source name (no whitespace). */
 export function validateAudioSource(value: string): string {
   if (typeof value !== "string" || value.trim() === "") {
@@ -2683,10 +2816,14 @@ export function audioSourceOf(args: { audioSource?: string }): string | undefine
 }
 
 /**
- * Early validation for the opt-in audio options. Pose-mode export is the
- * only supported capture mode (audio is aligned from per-frame `export
- * step 1` wall-clock timestamps, which only pose mode produces); replay
- * mode is rejected clearly instead of falling back to a guessed offset.
+ * Early validation for the opt-in audio options. Live recording audio
+ * is captured from the *native* recording client, so a fresh browser
+ * recording is rejected clearly; `--skip-record` (which reuses a
+ * native recording's sidecar) and `--record-only` (which only records)
+ * are both fine, and the export camera mode is irrelevant because
+ * export only trims the sidecar on the recording timeline — it never
+ * captures game audio. `exportCamera`/`recordOnly` are accepted for
+ * call-site compatibility and intentionally not restricted.
  */
 export function validateAudioExportOptions(input: {
   audio?: boolean;
@@ -2696,6 +2833,8 @@ export function validateAudioExportOptions(input: {
   audioBitrate?: string | number;
   exportCamera?: ExportCameraMode | string;
   recordOnly?: boolean;
+  recorder?: RecorderMode | string;
+  skipRecord?: boolean;
 }): { enabled: boolean; source?: string; bitrate: string } {
   const enabled = audioEnabledOf(input);
   if (!enabled) {
@@ -2704,15 +2843,14 @@ export function validateAudioExportOptions(input: {
     }
     return { enabled: false, source: undefined, bitrate: DEFAULT_AUDIO_BITRATE };
   }
-  if (input.recordOnly) {
-    throw new UsageError("--audio cannot be combined with --record-only: audio is captured during the export phase");
-  }
-  const camera = parseExportCameraMode(input.exportCamera);
-  if (camera !== "pose") {
-    throw new UsageError(
-      "--audio requires --export-camera pose: replay-mode audio capture is unsupported " +
-        "(alignment needs per-frame export step timestamps from pose mode)",
-    );
+  if (!input.skipRecord && input.recorder !== undefined) {
+    const recorder = parseRecorderMode(typeof input.recorder === "string" ? input.recorder : undefined);
+    if (recorder !== "native") {
+      throw new UsageError(
+        "--audio requires --recorder native: live player audio is captured from the native recording client " +
+          "(browser recording is unsupported); re-run with --recorder native --audio",
+      );
+    }
   }
   return {
     enabled: true,
@@ -2855,74 +2993,686 @@ export function formatFilterNumber(value: number): string {
 }
 
 /**
- * Decompose a tempo ratio into a chain of `atempo` filters with each
- * factor inside [0.5, 2.0] (ffmpeg `atempo` accepts 0.5..100, but
- * chaining conservative factors keeps extreme ratios valid without
- * relying on the widest documented range). The product of the chain
- * equals the requested tempo (up to filter-string rounding).
+ * One raw clock-sync measurement: a `studio record status` reply's
+ * authoritative `elapsed_ms` bracketed by local wall-clock reads
+ * immediately before sending and after receiving the reply.
+ * `wall_before_ms`/`wall_after_ms` are epoch ms (`Date.now`-style).
  */
-export function atempoChainForTempo(tempo: number): string[] {
-  if (typeof tempo !== "number" || !Number.isFinite(tempo) || tempo <= 0) {
-    throw new HarnessError(`audio tempo ratio must be a positive finite number, got ${reprValue(tempo)}`);
-  }
-  if (tempo < 0.01 || tempo > 100) {
-    throw new HarnessError(`audio tempo ratio ${tempo} is outside the supported range 0.01..100 for atempo chaining`);
-  }
-  const factors: number[] = [];
-  let remaining = tempo;
-  while (remaining > ATEMPO_MAX) {
-    factors.push(ATEMPO_MAX);
-    remaining /= ATEMPO_MAX;
-  }
-  while (remaining < ATEMPO_MIN) {
-    factors.push(ATEMPO_MIN);
-    remaining /= ATEMPO_MIN;
-  }
-  factors.push(remaining);
-  return factors.map((factor) => `atempo=${formatFilterNumber(factor)}`);
+export interface RecordingClockSyncSampleInput {
+  elapsed_ms: number;
+  wall_before_ms: number;
+  wall_after_ms: number;
 }
 
-export function buildAtempoFilter(tempo: number): string {
-  return atempoChainForTempo(tempo).join(",");
+/** A clock-sync sample enriched with its midpoint zero estimate. */
+export interface RecordingClockSyncSample extends RecordingClockSyncSampleInput {
+  wall_midpoint_ms: number;
+  roundtrip_ms: number;
+  /** Per-sample recording-zero estimate: midpoint − elapsed (kept for audit; not the final estimate). */
+  estimated_zero_wall_ms: number;
+  /** Per-sample recording-zero interval low: `wall_before_ms − elapsed_ms`. */
+  zero_interval_low_ms: number;
+  /** Per-sample recording-zero interval high: `wall_after_ms − elapsed_ms`. */
+  zero_interval_high_ms: number;
 }
 
-export const atempoFiltersForTempo = atempoChainForTempo;
-export const tempoToAtempoChain = atempoChainForTempo;
+/**
+ * Wall-clock bracket around the actual `studio record start` command
+ * in the native recorder. Recording-zero (elapsed 0) occurs while that
+ * command is being processed, so this is an elapsed=0 interval
+ * constraint `[wall_before_ms, wall_after_ms]` on recording-zero.
+ */
+export interface RecordingStartBracket {
+  wall_before_ms: number;
+  wall_after_ms: number;
+}
 
-/** Wall-clock timestamps recorded immediately before/after one `export step 1`. */
-export interface AudioStepTimestamp {
-  index: number;
-  beforeMs: number;
+/** Input shape for {@link RecordingStartBracket} (snake_case or camelCase fields). */
+export interface RecordingStartBracketInput {
+  wall_before_ms?: number;
+  wall_after_ms?: number;
+  wallBeforeMs?: number;
+  wallAfterMs?: number;
+}
+
+/**
+ * Manifest `recording_audio.clock_sync`: everything needed to map a
+ * recording-timeline instant (`elapsed_ms`, authoritative from
+ * `studio_record_status`) to a position in the whole-record capture.
+ *
+ * Semantics (exact): for recording elapsed `E` ms, the matching
+ * wall-clock instant is approximately `recording_zero_wall_ms + E`,
+ * so its capture-relative time is
+ * `(recording_zero_wall_ms + E − capture_started_at_ms) / 1000` s =
+ * `(capture_offset_ms + E) / 1000` s, where
+ * `capture_offset_ms = recording_zero_wall_ms − capture_started_at_ms`.
+ * `capture_started_at_ms` is the Pulse input stream's wallclock
+ * initial PTS as reported by ffmpeg's input header
+ * (`Duration: ..., start: <epoch seconds>`, parsed to epoch ms —
+ * see {@link parseFfmpegPulseStreamStartMs}), i.e. the origin of
+ * the PCM timeline in the sidecar. It is *not* the ffmpeg process
+ * spawn time (retained separately as diagnostic
+ * `process_spawned_at_ms` where present): ffmpeg initializes the
+ * Pulse input a little after spawn, so spawn-time alignment would
+ * be systematically late by that startup latency. The residual
+ * alignment error after this correction is small but not
+ * sample-accurate (Pulse/ffmpeg buffering plus the clock-sync
+ * estimate below).
+ * `recording_zero_wall_ms` is estimated by interval intersection:
+ * each sample implies recording-zero lies in
+ * `[wall_before_ms − elapsed_ms, wall_after_ms − elapsed_ms]` (the
+ * reply's elapsed value is generated somewhere inside its roundtrip),
+ * the `studio record start` bracket (when recorded) is an elapsed=0
+ * interval `[wall_before_ms, wall_after_ms]`, and when a live capture
+ * exists `capture_started_at_ms` is a lower bound (record start is
+ * only issued after the capture stream start is known, so recording
+ * necessarily started at or after it). The estimate is the midpoint
+ * of the intersection of those intervals and
+ * `offset_uncertainty_ms` its half-width, when consistent (a
+ * near-miss empty intersection within tolerance is rescued; otherwise
+ * a median-of-midpoints fallback clamped to the bracket/lower bound
+ * is used and `interval_consistent` is false). This is
+ * control-plane synchronization with residual uncertainty in tens of
+ * ms under CPU load, not sample-accurate hardware timestamps — do
+ * not claim sample-accurate (or sub-ms/few-ms) sync.
+ */
+export interface RecordingAudioClockSync {
+  capture_mode: string;
+  method: string;
+  authoritative_elapsed_source: string;
+  capture_started_at_ms: number;
+  capture_stopped_at_ms: number;
+  recording_zero_wall_ms: number;
+  capture_offset_ms: number;
+  offset_uncertainty_ms: number;
+  samples: RecordingClockSyncSample[];
   /**
-   * Completion time: recorded only after `waitForExportHeldOrIdle`
-   * returns for this step (held again, or drained idle for the final
-   * frame) — never when the `export step 1` command merely queues
-   * the frame. The pose/step command itself is issued before the
-   * wait; `afterMs` marks when the frame is known complete.
+   * Wall-clock bracket around `studio record start` (elapsed=0
+   * interval constraint), or null/absent on recordings made before
+   * bracket capture. Present on new recordings.
    */
-  afterMs: number;
+  record_start_bracket?: RecordingStartBracket | null;
+  /**
+   * Final recording-zero interval used for the estimate
+   * (intersection when consistent; estimate ± uncertainty envelope
+   * on the inconsistent fallback). Absent on legacy metadata.
+   */
+  zero_interval_low_ms?: number;
+  zero_interval_high_ms?: number;
+  /** Whether the interval intersection was consistent (see above). Absent on legacy metadata. */
+  interval_consistent?: boolean;
 }
 
-export interface AudioAlignment {
-  firstKeptFrameIndex: number;
-  first_kept_frame_index: number;
-  lastFrameIndex: number;
-  last_frame_index: number;
+/**
+ * Manifest `recording_audio` metadata: the whole-record live-audio
+ * sidecar captured during native recording. `raw_path` is the
+ * absolute record-time location; `file` is its basename for
+ * relocation (see {@link resolveRecordingAudioSidecarPath}).
+ */
+export interface RecordingAudioMetadata {
+  capture_mode: string;
+  source: string;
+  sample_rate: number;
+  channels: number;
+  file: string;
+  raw_path: string;
+  bytes: number;
+  /**
+   * Epoch ms of the Pulse input stream's initial PTS as reported by
+   * ffmpeg (`start: <epoch seconds>`), not the ffmpeg process spawn
+   * time. This is the capture timeline origin used by clock sync.
+   */
+  capture_started_at_ms: number;
+  capture_stopped_at_ms: number;
+  /**
+   * Diagnostic only (present on recordings made after the
+   * stream-start correction): epoch ms when the ffmpeg capture
+   * process was spawned, before Pulse input initialization. Never
+   * used for alignment; absent on older recordings.
+   */
+  process_spawned_at_ms?: number;
+  clock_sync: RecordingAudioClockSync;
+}
+
+function normalizeClockSyncSample(
+  raw: RecordingClockSyncSampleInput | Record<string, unknown>,
+  index: number,
+): RecordingClockSyncSample {
+  const record = raw as Record<string, unknown>;
+  const elapsed = Number(record["elapsed_ms"] ?? record["elapsedMs"]);
+  const before = Number(record["wall_before_ms"] ?? record["wallBeforeMs"] ?? record["beforeMs"]);
+  const after = Number(record["wall_after_ms"] ?? record["wallAfterMs"] ?? record["afterMs"]);
+  if (!Number.isFinite(elapsed) || elapsed < 0) {
+    throw new HarnessError(`recording clock-sync sample ${index}: elapsed_ms must be a nonnegative finite number, got ${reprValue(record["elapsed_ms"] ?? record["elapsedMs"])}`);
+  }
+  if (!Number.isFinite(before) || !Number.isFinite(after) || after < before) {
+    throw new HarnessError(`recording clock-sync sample ${index}: wall-clock bracket must be finite with after >= before, got before=${reprValue(record["wall_before_ms"])} after=${reprValue(record["wall_after_ms"])}`);
+  }
+  const midpoint = (before + after) / 2;
+  const elapsedMs = Math.round(elapsed);
+  return {
+    elapsed_ms: elapsedMs,
+    wall_before_ms: before,
+    wall_after_ms: after,
+    wall_midpoint_ms: midpoint,
+    roundtrip_ms: after - before,
+    estimated_zero_wall_ms: midpoint - elapsed,
+    zero_interval_low_ms: before - elapsedMs,
+    zero_interval_high_ms: after - elapsedMs,
+  };
+}
+
+function normalizeRecordStartBracket(
+  raw: RecordingStartBracketInput | RecordingStartBracket | null | undefined,
+  label = "recording clock-sync record-start bracket",
+): RecordingStartBracket | null {
+  if (raw === undefined || raw === null) return null;
+  const record = raw as unknown as Record<string, unknown>;
+  const before = Number(record["wall_before_ms"] ?? record["wallBeforeMs"] ?? record["beforeMs"]);
+  const after = Number(record["wall_after_ms"] ?? record["wallAfterMs"] ?? record["afterMs"]);
+  if (!Number.isFinite(before) || !Number.isFinite(after) || after < before) {
+    throw new HarnessError(`${label} must be a finite wall-clock bracket with after >= before, got before=${reprValue(record["wall_before_ms"] ?? record["wallBeforeMs"])} after=${reprValue(record["wall_after_ms"] ?? record["wallAfterMs"])}`);
+  }
+  return { wall_before_ms: before, wall_after_ms: after };
+}
+
+/** Options for {@link estimateRecordingZeroWallMs}. */
+export interface EstimateRecordingZeroOptions {
+  /**
+   * Lower bound on recording-zero wall time (epoch ms). When a live
+   * capture exists this is `capture_started_at_ms`: `studio record
+   * start` is only issued after the capture stream start is known,
+   * so recording necessarily started at or after it. The final
+   * estimate is never below a valid lower bound.
+   */
+  lowerBoundWallMs?: number;
+  /** Alias for {@link EstimateRecordingZeroOptions.lowerBoundWallMs}. */
+  captureStartedAtMs?: number;
+  capture_started_at_ms?: number;
+  /** Alias for {@link EstimateRecordingZeroOptions.lowerBoundWallMs}. */
+  lower_bound_wall_ms?: number;
+  /** Elapsed=0 interval constraint from bracketing `studio record start`. */
+  recordStartBracket?: RecordingStartBracketInput | RecordingStartBracket | null;
+  record_start_bracket?: RecordingStartBracketInput | RecordingStartBracket | null;
+  /**
+   * Tolerance (ms) for integer-ms rounding/control noise: a
+   * near-miss empty intersection (gap ≤ 2×tolerance) is rescued at
+   * the gap midpoint with uncertainty at least the tolerance instead
+   * of falling back. Defaults to
+   * {@link DEFAULT_RECORDING_CLOCK_SYNC_TOLERANCE_MS}.
+   */
+  toleranceMs?: number;
+  tolerance_ms?: number;
+}
+
+/** Result of {@link estimateRecordingZeroWallMs}. */
+export interface RecordingZeroEstimate {
+  recording_zero_wall_ms: number;
+  offset_uncertainty_ms: number;
+  samples: RecordingClockSyncSample[];
+  /** Low end of the final recording-zero interval (see {@link RecordingAudioClockSync}). */
+  zero_interval_low_ms: number;
+  /** High end of the final recording-zero interval. */
+  zero_interval_high_ms: number;
+  /** Whether the interval intersection was consistent (incl. tolerance rescue). */
+  interval_consistent: boolean;
+  /** Normalized record-start bracket used as a constraint, or null when absent. */
+  record_start_bracket: RecordingStartBracket | null;
+}
+
+/**
+ * Estimate recording-zero wall time by intersecting per-sample zero
+ * intervals `[wall_before_ms − elapsed_ms, wall_after_ms − elapsed_ms]`
+ * (median-of-midpoints alone can land outside every interval and even
+ * before a known capture start under load). The record-start bracket
+ * and capture-start lower bound, when provided, are additional
+ * constraints. The estimate is the intersection midpoint and the
+ * uncertainty its half-width when consistent; a near-miss empty
+ * intersection within tolerance is rescued at the gap midpoint.
+ * Otherwise the legacy median-of-midpoints fallback is clamped into
+ * the bracket (when present) and never below the lower bound, with
+ * uncertainty covering the inconsistency gap — inconsistent input
+ * never silently yields a physically impossible (pre-capture) zero
+ * when a valid lower bound is provided.
+ */
+export function estimateRecordingZeroWallMs(
+  samples: readonly RecordingClockSyncSampleInput[],
+  opts: EstimateRecordingZeroOptions = {},
+): RecordingZeroEstimate {
+  if (!Array.isArray(samples) || samples.length === 0) {
+    throw new HarnessError(
+      "recording clock sync needs at least one studio record status sample with elapsed_ms; " +
+        "live recording audio cannot be aligned without the authoritative recording clock",
+    );
+  }
+  const toleranceRaw = Number(opts.toleranceMs ?? opts.tolerance_ms ?? DEFAULT_RECORDING_CLOCK_SYNC_TOLERANCE_MS);
+  if (!Number.isFinite(toleranceRaw) || toleranceRaw < 0) {
+    throw new HarnessError(`recording clock-sync tolerance must be a nonnegative finite number of ms, got ${reprValue(opts.toleranceMs ?? opts.tolerance_ms)}`);
+  }
+  const toleranceMs = toleranceRaw;
+  const lowerRaw = opts.lowerBoundWallMs ?? opts.captureStartedAtMs ?? opts.capture_started_at_ms ?? opts.lower_bound_wall_ms;
+  const lowerBoundWallMs = lowerRaw === undefined || lowerRaw === null ? null : Number(lowerRaw);
+  if (lowerBoundWallMs !== null && !Number.isFinite(lowerBoundWallMs)) {
+    throw new HarnessError(`recording clock-sync lower bound must be a finite epoch ms number, got ${reprValue(lowerRaw)}`);
+  }
+  const bracket = normalizeRecordStartBracket(opts.recordStartBracket ?? opts.record_start_bracket ?? null);
+  const enriched = samples.map((sample, index) => normalizeClockSyncSample(sample, index));
+  let lo = Math.max(...enriched.map((sample) => sample.zero_interval_low_ms));
+  let hi = Math.min(...enriched.map((sample) => sample.zero_interval_high_ms));
+  if (bracket) {
+    lo = Math.max(lo, bracket.wall_before_ms);
+    hi = Math.min(hi, bracket.wall_after_ms);
+  }
+  if (lowerBoundWallMs !== null) lo = Math.max(lo, lowerBoundWallMs);
+  if (lo <= hi) {
+    return {
+      recording_zero_wall_ms: Math.round((lo + hi) / 2),
+      offset_uncertainty_ms: Math.round((hi - lo) / 2),
+      samples: enriched,
+      zero_interval_low_ms: lo,
+      zero_interval_high_ms: hi,
+      interval_consistent: true,
+      record_start_bracket: bracket,
+    };
+  }
+  const gap = lo - hi;
+  if (gap <= 2 * toleranceMs) {
+    const midpoint = (lo + hi) / 2;
+    // Clamp the rescued midpoint into the physical constraints too
+    // (the gap may be exactly the lower-bound/bracket edge).
+    let estimate = midpoint;
+    if (bracket) estimate = Math.min(Math.max(estimate, bracket.wall_before_ms), bracket.wall_after_ms);
+    if (lowerBoundWallMs !== null) estimate = Math.max(estimate, lowerBoundWallMs);
+    const uncertainty = gap / 2 + toleranceMs + Math.abs(estimate - midpoint);
+    return {
+      recording_zero_wall_ms: Math.round(estimate),
+      offset_uncertainty_ms: Math.round(uncertainty),
+      samples: enriched,
+      zero_interval_low_ms: estimate - uncertainty,
+      zero_interval_high_ms: estimate + uncertainty,
+      interval_consistent: true,
+      record_start_bracket: bracket,
+    };
+  }
+  // Inconsistent beyond tolerance: legacy median fallback, clamped to
+  // the physical constraints so it can never be pre-capture when a
+  // lower bound is known.
+  const zeros = enriched.map((sample) => sample.estimated_zero_wall_ms).sort((a, b) => a - b);
+  const mid = Math.floor(zeros.length / 2);
+  let estimate = zeros.length % 2 === 1 ? (zeros[mid] as number) : ((zeros[mid - 1] as number) + (zeros[mid] as number)) / 2;
+  if (bracket) estimate = Math.min(Math.max(estimate, bracket.wall_before_ms), bracket.wall_after_ms);
+  if (lowerBoundWallMs !== null) estimate = Math.max(estimate, lowerBoundWallMs);
+  const worstHalfRoundtrip = Math.max(...enriched.map((sample) => sample.roundtrip_ms / 2));
+  const uncertainty = Math.max(worstHalfRoundtrip, gap / 2);
+  return {
+    recording_zero_wall_ms: Math.round(estimate),
+    offset_uncertainty_ms: Math.round(uncertainty),
+    samples: enriched,
+    zero_interval_low_ms: estimate - uncertainty,
+    zero_interval_high_ms: estimate + uncertainty,
+    interval_consistent: false,
+    record_start_bracket: bracket,
+  };
+}
+
+export const estimateRecordingZero = estimateRecordingZeroWallMs;
+
+/** Build persisted clock-sync metadata from capture wall times + status samples. */
+export function buildRecordingAudioClockSync(input: {
+  captureStartedAtMs: number;
+  captureStoppedAtMs: number;
+  samples: readonly RecordingClockSyncSampleInput[];
+  captureMode?: string;
+  /** Elapsed=0 bracket around `studio record start` (stored in metadata when present). */
+  recordStartBracket?: RecordingStartBracketInput | RecordingStartBracket | null;
+  record_start_bracket?: RecordingStartBracketInput | RecordingStartBracket | null;
+}): RecordingAudioClockSync {
+  const started = Number(input.captureStartedAtMs);
+  const stopped = Number(input.captureStoppedAtMs);
+  if (!Number.isFinite(started) || !Number.isFinite(stopped) || stopped < started) {
+    throw new HarnessError(`recording audio capture wall-clock window must be finite with stop >= start, got start=${reprValue(input.captureStartedAtMs)} stop=${reprValue(input.captureStoppedAtMs)}`);
+  }
+  // The parsed Pulse capture start is a hard lower bound: record
+  // start is only issued after the capture header/stream start is
+  // known, so recording-zero cannot precede it.
+  const estimate = estimateRecordingZeroWallMs(input.samples, {
+    lowerBoundWallMs: Math.round(started),
+    recordStartBracket: input.recordStartBracket ?? input.record_start_bracket ?? null,
+  });
+  return {
+    capture_mode: input.captureMode ?? LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+    method: RECORDING_CLOCK_SYNC_METHOD,
+    authoritative_elapsed_source: RECORDING_ELAPSED_SOURCE,
+    capture_started_at_ms: Math.round(started),
+    capture_stopped_at_ms: Math.round(stopped),
+    recording_zero_wall_ms: estimate.recording_zero_wall_ms,
+    capture_offset_ms: estimate.recording_zero_wall_ms - Math.round(started),
+    offset_uncertainty_ms: estimate.offset_uncertainty_ms,
+    samples: estimate.samples,
+    record_start_bracket: estimate.record_start_bracket,
+    zero_interval_low_ms: estimate.zero_interval_low_ms,
+    zero_interval_high_ms: estimate.zero_interval_high_ms,
+    interval_consistent: estimate.interval_consistent,
+  };
+}
+
+export const buildClockSync = buildRecordingAudioClockSync;
+
+/**
+ * Recompute a stored clock sync with the interval-intersection
+ * estimator from its raw samples (+ record-start bracket and
+ * capture-start lower bound when present), upgrading legacy
+ * median-of-midpoints metadata instead of trusting its stored
+ * `capture_offset_ms`. Idempotent for already-current metadata.
+ * Metadata without usable samples/capture times is returned
+ * unchanged (there is nothing raw to recompute from).
+ */
+export function recomputeRecordingAudioClockSync(sync: RecordingAudioClockSync): RecordingAudioClockSync {
+  const raw = sync as unknown as Record<string, unknown> | null;
+  if (!raw || typeof raw !== "object") return sync;
+  const samplesRaw = raw["samples"];
+  const started = Number(raw["capture_started_at_ms"]);
+  const stopped = Number(raw["capture_stopped_at_ms"]);
+  if (!Array.isArray(samplesRaw) || samplesRaw.length === 0) return sync;
+  if (!Number.isFinite(started) || !Number.isFinite(stopped) || stopped < started) return sync;
+  try {
+    return buildRecordingAudioClockSync({
+      captureStartedAtMs: started,
+      captureStoppedAtMs: stopped,
+      samples: samplesRaw as RecordingClockSyncSampleInput[],
+      captureMode: typeof raw["capture_mode"] === "string" ? raw["capture_mode"] : undefined,
+      recordStartBracket: (raw["record_start_bracket"] ?? null) as RecordingStartBracket | null,
+    });
+  } catch {
+    return sync;
+  }
+}
+
+export const refreshRecordingAudioClockSync = recomputeRecordingAudioClockSync;
+export const recomputeClockSync = recomputeRecordingAudioClockSync;
+
+/** Recompute whole recording-audio metadata's clock sync (see {@link recomputeRecordingAudioClockSync}). */
+export function recomputeRecordingAudioMetadata(meta: RecordingAudioMetadata): RecordingAudioMetadata {
+  if (!meta || !(meta as unknown as Record<string, unknown>)["clock_sync"]) return meta;
+  return { ...meta, clock_sync: recomputeRecordingAudioClockSync(meta.clock_sync) };
+}
+
+export const refreshRecordingAudioMetadata = recomputeRecordingAudioMetadata;
+
+/**
+ * Sample `studio record status` `count` times (default
+ * {@link DEFAULT_RECORDING_CLOCK_SYNC_SAMPLE_COUNT}), bracketing each
+ * reply with wall-clock reads so {@link estimateRecordingZeroWallMs}
+ * can intersect the per-sample zero intervals. Replies without a
+ * usable `elapsed_ms` (and non-interrupt errors) are skipped; the
+ * caller decides whether zero samples is fatal (for `--audio` it
+ * is). `InterruptError` always propagates.
+ */
+export async function sampleRecordingClockSync(
+  control: ControlClientLike,
+  opts: { count?: number; nowFn?: () => number; signal?: AbortSignal } = {},
+): Promise<RecordingClockSyncSampleInput[]> {
+  const count = Math.max(1, Math.trunc(opts.count ?? DEFAULT_RECORDING_CLOCK_SYNC_SAMPLE_COUNT) || 1);
+  const nowFn = opts.nowFn ?? Date.now;
+  const samples: RecordingClockSyncSampleInput[] = [];
+  for (let attempt = 0; attempt < count; attempt += 1) {
+    const before = nowFn();
+    try {
+      const answer = await control.control("studio record status", 15, opts.signal);
+      const after = nowFn();
+      const elapsed = extractRecordingElapsedMs(answer);
+      if (elapsed !== null) samples.push({ elapsed_ms: elapsed, wall_before_ms: before, wall_after_ms: after });
+    } catch (error) {
+      if (error instanceof InterruptError) throw error;
+      // A failed poll only loses one sample; remaining polls may succeed.
+    }
+  }
+  return samples;
+}
+
+export const sampleClockSync = sampleRecordingClockSync;
+
+/** Validate persisted clock-sync metadata (shape + internal consistency). */
+export function validateRecordingAudioClockSync(value: unknown, label = "recording_audio.clock_sync"): RecordingAudioClockSync {
+  if (!isPlainObject(value)) throw new Error(`${label} must be an object`);
+  const sync = value as unknown as RecordingAudioClockSync;
+  if (sync.capture_mode !== LIVE_RECORDING_AUDIO_CAPTURE_MODE) {
+    throw new Error(`${label} 'capture_mode' must be ${reprValue(LIVE_RECORDING_AUDIO_CAPTURE_MODE)}, got ${reprValue(sync.capture_mode)}`);
+  }
+  // Legacy median-of-midpoints metadata stays loadable: export
+  // recomputes it from the raw samples (see
+  // recomputeRecordingAudioClockSync) rather than trusting its
+  // stored offset, so old sidecars benefit from the improved
+  // estimator without a re-record.
+  if (sync.method !== RECORDING_CLOCK_SYNC_METHOD && sync.method !== LEGACY_RECORDING_CLOCK_SYNC_METHOD) {
+    throw new Error(
+      `${label} 'method' must be ${reprValue(RECORDING_CLOCK_SYNC_METHOD)} (or legacy ${reprValue(LEGACY_RECORDING_CLOCK_SYNC_METHOD)} for recompute on export), got ${reprValue(sync.method)}`,
+    );
+  }
+  if (sync.authoritative_elapsed_source !== RECORDING_ELAPSED_SOURCE) {
+    throw new Error(
+      `${label} 'authoritative_elapsed_source' must be ${reprValue(RECORDING_ELAPSED_SOURCE)}, got ${reprValue(sync.authoritative_elapsed_source)}`,
+    );
+  }
+  for (const key of ["capture_started_at_ms", "capture_stopped_at_ms", "recording_zero_wall_ms", "capture_offset_ms", "offset_uncertainty_ms"] as const) {
+    if (!isFiniteNumber(sync[key])) throw new Error(`${label} '${key}' must be a finite number, got ${reprValue(sync[key])}`);
+  }
+  if (Number(sync.capture_stopped_at_ms) < Number(sync.capture_started_at_ms)) {
+    throw new Error(`${label} 'capture_stopped_at_ms' must be >= 'capture_started_at_ms'`);
+  }
+  const expectedOffset = Number(sync.recording_zero_wall_ms) - Number(sync.capture_started_at_ms);
+  if (Math.abs(Number(sync.capture_offset_ms) - expectedOffset) > 1) {
+    throw new Error(
+      `${label} 'capture_offset_ms' must equal recording_zero_wall_ms - capture_started_at_ms (${expectedOffset}), got ${sync.capture_offset_ms}`,
+    );
+  }
+  if (!Array.isArray(sync.samples) || sync.samples.length === 0) {
+    throw new Error(`${label} 'samples' must be a non-empty list`);
+  }
+  sync.samples = sync.samples.map((sample, index) => normalizeClockSyncSample(sample as RecordingClockSyncSampleInput, index));
+  if (sync.record_start_bracket !== undefined && sync.record_start_bracket !== null) {
+    try {
+      sync.record_start_bracket = normalizeRecordStartBracket(sync.record_start_bracket, `${label} 'record_start_bracket'`);
+    } catch (error) {
+      throw new Error(error instanceof Error ? error.message : String(error));
+    }
+  }
+  for (const key of ["zero_interval_low_ms", "zero_interval_high_ms"] as const) {
+    if (sync[key] !== undefined && !isFiniteNumber(sync[key])) {
+      throw new Error(`${label} '${key}' must be a finite number when present, got ${reprValue(sync[key])}`);
+    }
+  }
+  if (
+    sync.zero_interval_low_ms !== undefined &&
+    sync.zero_interval_high_ms !== undefined &&
+    Number(sync.zero_interval_low_ms) > Number(sync.zero_interval_high_ms)
+  ) {
+    throw new Error(
+      `${label} 'zero_interval_low_ms' must be <= 'zero_interval_high_ms', got ${sync.zero_interval_low_ms} > ${sync.zero_interval_high_ms}`,
+    );
+  }
+  if (sync.interval_consistent !== undefined && typeof sync.interval_consistent !== "boolean") {
+    throw new Error(`${label} 'interval_consistent' must be a boolean when present, got ${reprValue(sync.interval_consistent)}`);
+  }
+  return sync;
+}
+
+/** Validate persisted whole-record audio metadata. */
+export function validateRecordingAudioMetadata(value: unknown, label = "recording_audio"): RecordingAudioMetadata {
+  if (!isPlainObject(value)) throw new Error(`${label} must be an object`);
+  const meta = value as unknown as RecordingAudioMetadata;
+  if (meta.capture_mode !== LIVE_RECORDING_AUDIO_CAPTURE_MODE) {
+    throw new Error(
+      `${label} 'capture_mode' must be ${reprValue(LIVE_RECORDING_AUDIO_CAPTURE_MODE)} (live recording player audio), got ${reprValue(meta.capture_mode)}`,
+    );
+  }
+  meta.source = validateAudioSource(meta.source);
+  const format = validateAudioFormat(Number(meta.sample_rate), Number(meta.channels));
+  meta.sample_rate = format.sampleRate;
+  meta.channels = format.channels;
+  if (!isFiniteNumber(meta.bytes) || Number(meta.bytes) <= 0) {
+    throw new Error(`${label} 'bytes' must be a positive number, got ${reprValue(meta.bytes)}`);
+  }
+  if (!isFiniteNumber(meta.capture_started_at_ms) || !isFiniteNumber(meta.capture_stopped_at_ms)) {
+    throw new Error(`${label} capture start/stop wall times must be finite numbers`);
+  }
+  if (meta.process_spawned_at_ms !== undefined && !isFiniteNumber(meta.process_spawned_at_ms)) {
+    throw new Error(`${label} 'process_spawned_at_ms' must be a finite number when present, got ${reprValue(meta.process_spawned_at_ms)}`);
+  }
+  meta.clock_sync = validateRecordingAudioClockSync(meta.clock_sync, `${label}.clock_sync`);
+  const file = typeof meta.file === "string" && meta.file.trim() !== "" ? path.basename(meta.file) : RECORDING_AUDIO_FILENAME;
+  meta.file = file;
+  if (typeof meta.raw_path !== "string" || meta.raw_path.trim() === "") meta.raw_path = file;
+  return meta;
+}
+
+export const validateRecordingAudio = validateRecordingAudioMetadata;
+
+/** The manifest's live recording-audio metadata, if present and valid-shaped. */
+export function recordingAudioMetadataOf(manifest: RecordingManifest | null | undefined): RecordingAudioMetadata | null {
+  return manifest?.recording_audio ?? null;
+}
+
+/** Candidate sidecar locations, best first (see {@link resolveRecordingAudioSidecarPath}). */
+export function recordingAudioSidecarCandidates(input: {
+  outDir?: string;
+  manifestPath?: string;
+  mcprPath?: string;
+  manifest?: RecordingManifest | null;
+  recordingAudio?: RecordingAudioMetadata | null;
+}): string[] {
+  const meta = input.recordingAudio ?? recordingAudioMetadataOf(input.manifest);
+  const base = path.basename(meta?.file && meta.file.trim() !== "" ? meta.file : RECORDING_AUDIO_FILENAME) || RECORDING_AUDIO_FILENAME;
+  const candidates: string[] = [];
+  const push = (candidate: string | undefined): void => {
+    if (candidate && !candidates.includes(candidate)) candidates.push(candidate);
+  };
+  if (input.manifestPath) push(path.join(path.dirname(path.resolve(input.manifestPath)), base));
+  if (input.outDir) push(path.join(path.resolve(input.outDir), base));
+  if (meta?.raw_path && path.isAbsolute(meta.raw_path)) push(path.resolve(meta.raw_path));
+  if (input.mcprPath) push(path.join(path.dirname(path.resolve(input.mcprPath)), base));
+  return candidates;
+}
+
+/**
+ * Locate the whole-record sidecar for a manifest: alongside the
+ * manifest first (relocated recordings stay together), then in
+ * `--out-dir`, then at the record-time absolute path, then alongside
+ * the `.mcpr`. Returns null when no candidate exists.
+ */
+export function resolveRecordingAudioSidecarPath(input: {
+  outDir?: string;
+  manifestPath?: string;
+  mcprPath?: string;
+  manifest?: RecordingManifest | null;
+  recordingAudio?: RecordingAudioMetadata | null;
+}): string | null {
+  for (const candidate of recordingAudioSidecarCandidates(input)) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Require a matching live-audio sidecar for export: manifest metadata
+ * must be present and the sidecar file must exist with exactly the
+ * recorded byte count. Every failure names the remedy — re-record
+ * with `--audio` — because export cannot recover live player audio
+ * from a `.mcpr` alone (the removed export-stepped capture coupled
+ * audio to render-step wall time and is not a fallback). Returned
+ * metadata has its clock sync recomputed from the stored raw
+ * samples/bracket (see {@link recomputeRecordingAudioClockSync}), so
+ * `--skip-record`/export of a sidecar recorded with the older
+ * midpoint estimator benefits from the interval estimate instead of
+ * trusting the stored `capture_offset_ms`.
+ */
+export async function assertRecordingAudioSidecarForExport(input: {
+  outDir?: string;
+  manifestPath?: string;
+  mcprPath?: string;
+  manifest: RecordingManifest;
+}): Promise<{ metadata: RecordingAudioMetadata; sidecarPath: string; bytes: number }> {
+  const meta = recordingAudioMetadataOf(input.manifest);
+  const manifestWhere = input.manifestPath ? ` at ${input.manifestPath}` : "";
+  if (!meta) {
+    throw new HarnessError(
+      `--audio was requested but the recording manifest${manifestWhere} has no live recording-audio metadata ` +
+        `('recording_audio'): this recording was made without --audio (or before live recording audio existed). ` +
+        `Re-record with --audio --recorder native to capture ${RECORDING_AUDIO_FILENAME}, then export`,
+    );
+  }
+  const validated = recomputeRecordingAudioMetadata(validateRecordingAudioMetadata(structuredClone(meta)));
+  const sidecarPath = resolveRecordingAudioSidecarPath({ ...input, recordingAudio: validated });
+  if (!sidecarPath) {
+    const searched = recordingAudioSidecarCandidates({ ...input, recordingAudio: validated }).join(", ");
+    throw new HarnessError(
+      `--audio was requested but the live recording-audio sidecar ${validated.file} was not found (searched: ${searched}). ` +
+        `Re-record with --audio --recorder native, or place the matching ${validated.file} next to the manifest / in --out-dir`,
+    );
+  }
+  let actualBytes = 0;
+  try {
+    actualBytes = (await stat(sidecarPath)).size;
+  } catch {
+    actualBytes = 0;
+  }
+  if (actualBytes <= 0 || actualBytes !== Number(validated.bytes)) {
+    throw new HarnessError(
+      `live recording-audio sidecar at ${sidecarPath} does not match the manifest metadata ` +
+        `(expected ${validated.bytes} bytes, found ${actualBytes}): re-record with --audio --recorder native ` +
+        `to capture a matching ${validated.file}`,
+    );
+  }
+  return { metadata: validated, sidecarPath, bytes: actualBytes };
+}
+
+export const assertLiveRecordingAudioSidecar = assertRecordingAudioSidecarForExport;
+
+/**
+ * Recording-timeline trim for one exported segment: the interval of
+ * the whole-record live capture that the segment's kept video frames
+ * represent. No tempo field exists — the trim length is exactly the
+ * kept-frame duration by construction.
+ */
+export interface LiveRecordingAudioTrim {
+  capture_mode: string;
+  /** Manifest segment start (recording elapsed ms). */
+  segmentStartMs: number;
+  segment_start_ms: number;
+  /** Editorial trim frames discarded before the kept frames. */
+  trimStartFrames: number;
+  trim_start_frames: number;
+  /** Recording elapsed ms of the first kept frame. */
+  keptStartRecordingMs: number;
+  kept_start_recording_ms: number;
+  recordingStartMs: number;
+  recording_start_ms: number;
+  /** Recording elapsed ms just past the last kept frame. */
+  recordingEndMs: number;
+  recording_end_ms: number;
+  /** Capture-relative trim window (seconds into the sidecar). */
   trimStartSec: number;
   trim_start_sec: number;
   trimEndSec: number;
   trim_end_sec: number;
-  capturedDurationSec: number;
-  captured_duration_sec: number;
+  /** Exact kept-video duration: `framesFound / fps`. */
   targetDurationSec: number;
   target_duration_sec: number;
   videoDurationSec: number;
   video_duration_sec: number;
-  tempo: number;
-  atempoChain: string[];
-  atempo_chain: string[];
-  atempoFilter: string;
-  atempo_filter: string;
+  capturedDurationSec: number;
+  captured_duration_sec: number;
+  /** Capture-relative time of recording elapsed 0 (s). */
+  captureOffsetMs: number;
+  capture_offset_ms: number;
+  /** Whole-capture duration (s) when the byte count is known, else null. */
+  availableDurationSec: number | null;
+  available_duration_sec: number | null;
+  /** Seconds past the capture end that must be silence-padded (0 when covered). */
+  shortfallSec: number;
+  shortfall_sec: number;
+  paddedSec: number;
+  padded_sec: number;
   framesFound: number;
   frames_found: number;
   fps: number;
@@ -2930,109 +3680,155 @@ export interface AudioAlignment {
   channels: number;
 }
 
-function normalizeStepTimestamp(
-  step: AudioStepTimestamp | { before_ms: number; after_ms: number } | { before: number; after: number },
-  fallbackIndex: number,
-): AudioStepTimestamp {
-  const record = step as Record<string, unknown>;
-  const before = metricNumber(record["beforeMs"] ?? record["before_ms"] ?? record["before"]);
-  const after = metricNumber(record["afterMs"] ?? record["after_ms"] ?? record["after"]);
-  if (before === null || after === null) {
-    throw new HarnessError(`audio step timestamp ${fallbackIndex} has no usable before/after wall-clock times`);
-  }
-  const index = metricNumber(record["index"]);
-  return { index: index ?? fallbackIndex, beforeMs: before, afterMs: after };
+export interface LiveRecordingAudioTrimInput {
+  /** Manifest segment start (recording elapsed ms). */
+  segmentStartMs?: number;
+  startMs?: number;
+  segment_start_ms?: number;
+  /** Editorial head trim in ms; converted to frames when `trimStartFrames` is absent. */
+  trimStartMs?: number;
+  trim_start_ms?: number;
+  /** Editorial head trim as a frame count (wins over `trimStartMs`). */
+  trimStartFrames?: number;
+  trim_start_frames?: number;
+  /** Kept frames in the exported segment (exact target duration source). */
+  framesFound?: number;
+  frames_found?: number;
+  keptFrames?: number;
+  fps: number;
+  /** Persisted clock sync (from `recording_audio.clock_sync`). */
+  clockSync?: RecordingAudioClockSync | null;
+  /** Whole `recording_audio` metadata; supplies clock sync + format. */
+  recordingAudio?: RecordingAudioMetadata | null;
+  /** Direct offset override: capture-relative ms of recording elapsed 0. */
+  captureOffsetMs?: number;
+  capture_offset_ms?: number;
+  captureStartedAtMs?: number;
+  recordingZeroWallMs?: number;
+  /** Whole-sidecar byte count, for availability/shortfall accounting. */
+  captureBytes?: number | null;
+  bytes?: number | null;
+  sampleRate?: number;
+  channels?: number;
 }
 
 /**
- * Align one segment's raw capture to its kept video frames. The first
- * kept frame is exported step index `warmupFrames + trimStartFrames`;
- * the last kept frame is `first + framesFound - 1`. Trimming the raw
- * capture between those steps' wall-clock timestamps (relative to the
- * recorder start) and tempo-adjusting by
- * `capturedDuration / (framesFound / fps)` makes the audio length match
- * the post-trim video duration despite small per-step timing drift.
+ * Compute one segment's trim of the whole-record live capture.
+ *
+ * The kept frames represent recording elapsed
+ * `[segmentStartMs + trimStartFrames*1000/fps, + framesFound*1000/fps)`:
+ * the export warmup head is export-only and never shifts production
+ * audio, while `trim_start_ms` (via its frame count,
+ * `ceil(trim_start_ms*fps/1000)`) does — exactly the frames discarded
+ * before proof/copy/encode. Mapping through the clock sync
+ * (`capture_offset_ms`) gives the capture-relative window. The target
+ * duration is exactly `framesFound / fps`; when the sidecar ends
+ * before the window the shortfall is reported here and silence-padded
+ * (with a warning) by the processing filter instead of tempo-warping.
+ * A window starting before the capture is a hard failure.
  */
-export function computeAudioAlignment(input: {
-  captureStartedAtMs: number;
-  capture_start_ms?: number;
-  stepTimestamps?: ReadonlyArray<AudioStepTimestamp | { before_ms: number; after_ms: number } | { before: number; after: number }>;
-  steps?: ReadonlyArray<AudioStepTimestamp | { before_ms: number; after_ms: number } | { before: number; after: number }>;
-  warmupFrames?: number;
-  trimStartFrames?: number;
-  trim_start_frames?: number;
-  framesFound?: number;
-  frames_found?: number;
-  fps: number;
-  sampleRate?: number;
-  channels?: number;
-}): AudioAlignment {
-  const captureStartedAtMs = input.captureStartedAtMs ?? input.capture_start_ms;
-  if (typeof captureStartedAtMs !== "number" || !Number.isFinite(captureStartedAtMs)) {
-    throw new HarnessError(`audio capture start timestamp must be finite, got ${reprValue(captureStartedAtMs)}`);
-  }
+export function computeLiveRecordingAudioTrim(input: LiveRecordingAudioTrimInput): LiveRecordingAudioTrim {
   const fps = Number(input.fps);
   if (!Number.isFinite(fps) || fps <= 0) {
-    throw new HarnessError(`audio alignment fps must be a positive finite number, got ${reprValue(input.fps)}`);
+    throw new HarnessError(`live recording audio trim fps must be a positive finite number, got ${reprValue(input.fps)}`);
   }
-  const warmupFrames = input.warmupFrames ?? 0;
-  const trimStartFrames = input.trimStartFrames ?? input.trim_start_frames ?? 0;
-  if (!Number.isInteger(warmupFrames) || warmupFrames < 0) {
-    throw new HarnessError(`audio alignment warmupFrames must be a nonnegative integer, got ${reprValue(warmupFrames)}`);
+  const segmentStartMsRaw = input.segmentStartMs ?? input.startMs ?? input.segment_start_ms;
+  if (segmentStartMsRaw === undefined || !Number.isFinite(Number(segmentStartMsRaw))) {
+    throw new HarnessError(`live recording audio trim segment start must be a finite number, got ${reprValue(segmentStartMsRaw)}`);
   }
-  if (!Number.isInteger(trimStartFrames) || trimStartFrames < 0) {
-    throw new HarnessError(`audio alignment trimStartFrames must be a nonnegative integer, got ${reprValue(trimStartFrames)}`);
+  const segmentStartMs = Number(segmentStartMsRaw);
+  const framesRaw = input.framesFound ?? input.frames_found ?? input.keptFrames;
+  if (framesRaw === undefined || !Number.isInteger(Number(framesRaw)) || Number(framesRaw) < 1) {
+    throw new HarnessError(`live recording audio trim framesFound must be a positive integer, got ${reprValue(framesRaw)}`);
   }
-  const framesFound = input.framesFound ?? input.frames_found;
-  if (framesFound === undefined || !Number.isInteger(framesFound) || framesFound < 1) {
-    throw new HarnessError(`audio alignment framesFound must be a positive integer, got ${reprValue(framesFound)}`);
+  const framesFound = Number(framesRaw);
+  let trimStartFrames = input.trimStartFrames ?? input.trim_start_frames;
+  if (trimStartFrames === undefined) {
+    const trimMs = input.trimStartMs ?? input.trim_start_ms ?? 0;
+    trimStartFrames = trimStartFrameCount(Number(trimMs), fps);
   }
-  const rawSteps = input.stepTimestamps ?? input.steps ?? [];
-  const steps = rawSteps.map((step, index) => normalizeStepTimestamp(step, index));
-  const firstKeptFrameIndex = warmupFrames + trimStartFrames;
-  const lastFrameIndex = firstKeptFrameIndex + framesFound - 1;
-  if (steps.length <= lastFrameIndex) {
+  if (!Number.isInteger(Number(trimStartFrames)) || Number(trimStartFrames) < 0) {
+    throw new HarnessError(`live recording audio trim trimStartFrames must be a nonnegative integer, got ${reprValue(trimStartFrames)}`);
+  }
+  trimStartFrames = Number(trimStartFrames);
+  const meta = input.recordingAudio ?? null;
+  const sync = input.clockSync ?? meta?.clock_sync ?? null;
+  let captureOffsetMs: number;
+  if (input.captureOffsetMs !== undefined || input.capture_offset_ms !== undefined) {
+    captureOffsetMs = Number(input.captureOffsetMs ?? input.capture_offset_ms);
+  } else if (sync) {
+    // Recompute from raw samples so a legacy midpoint-era sync (or
+    // one passed directly, bypassing export validation) is trimmed
+    // with the interval estimate, not a stale stored offset.
+    captureOffsetMs = Number(recomputeRecordingAudioClockSync(sync).capture_offset_ms);
+  } else if (input.captureStartedAtMs !== undefined && input.recordingZeroWallMs !== undefined) {
+    captureOffsetMs = Number(input.recordingZeroWallMs) - Number(input.captureStartedAtMs);
+  } else {
     throw new HarnessError(
-      `audio alignment needs step timestamps for kept frames ${firstKeptFrameIndex}..${lastFrameIndex} ` +
-        `but only ${steps.length} export step timestamps were recorded`,
+      "live recording audio trim needs clock-sync metadata (recording_audio.clock_sync) mapping recording elapsed ms to capture time",
     );
   }
-  const first = steps[firstKeptFrameIndex] as AudioStepTimestamp;
-  const last = steps[lastFrameIndex] as AudioStepTimestamp;
-  const trimStartSec = Math.max(0, (first.beforeMs - captureStartedAtMs) / 1000);
-  const trimEndSec = Math.max(trimStartSec, (last.afterMs - captureStartedAtMs) / 1000);
-  const capturedDurationSec = trimEndSec - trimStartSec;
-  if (!(capturedDurationSec > 0)) {
-    throw new HarnessError(
-      `audio alignment captured duration must be positive, got ${capturedDurationSec}s ` +
-        `(first kept step before=${first.beforeMs}ms, last step after=${last.afterMs}ms, capture start=${captureStartedAtMs}ms)`,
-    );
+  if (!Number.isFinite(captureOffsetMs)) {
+    throw new HarnessError(`live recording audio trim capture offset must be finite, got ${reprValue(captureOffsetMs)}`);
   }
+  const sampleRate = input.sampleRate ?? meta?.sample_rate ?? DEFAULT_AUDIO_SAMPLE_RATE;
+  const channels = input.channels ?? meta?.channels ?? DEFAULT_AUDIO_CHANNELS;
+  validateAudioFormat(sampleRate, channels);
+  const keptStartRecordingMs = segmentStartMs + (trimStartFrames * 1000) / fps;
   const targetDurationSec = framesFound / fps;
-  const tempo = capturedDurationSec / targetDurationSec;
-  const atempoChain = atempoChainForTempo(tempo);
-  const sampleRate = input.sampleRate ?? DEFAULT_AUDIO_SAMPLE_RATE;
-  const channels = input.channels ?? DEFAULT_AUDIO_CHANNELS;
+  const recordingEndMs = keptStartRecordingMs + targetDurationSec * 1000;
+  let trimStartSec = (captureOffsetMs + keptStartRecordingMs) / 1000;
+  if (trimStartSec < -1e-9) {
+    throw new HarnessError(
+      `live recording audio trim for segment starting at recording ${segmentStartMs}ms begins at capture time ${trimStartSec}s, ` +
+        `before the whole-record capture started (capture offset ${captureOffsetMs}ms): the sidecar does not cover this segment`,
+    );
+  }
+  trimStartSec = Math.max(0, trimStartSec);
+  const trimEndSec = trimStartSec + targetDurationSec;
+  const captureBytes = input.captureBytes ?? input.bytes ?? meta?.bytes ?? null;
+  let availableDurationSec: number | null = null;
+  let shortfallSec = 0;
+  if (captureBytes !== null && captureBytes !== undefined) {
+    if (!Number.isFinite(Number(captureBytes)) || Number(captureBytes) < 0) {
+      throw new HarnessError(`live recording audio trim capture byte count must be nonnegative, got ${reprValue(captureBytes)}`);
+    }
+    const frameBytes = 2 * channels;
+    // Frame positions = bytes / bytes-per-position; duration = positions / sampleRate.
+    availableDurationSec = Math.floor(Number(captureBytes) / frameBytes) / sampleRate;
+    shortfallSec = Math.max(0, trimEndSec - availableDurationSec);
+    if (shortfallSec < 1e-9) shortfallSec = 0;
+  }
   return {
-    firstKeptFrameIndex,
-    first_kept_frame_index: firstKeptFrameIndex,
-    lastFrameIndex,
-    last_frame_index: lastFrameIndex,
+    capture_mode: sync?.capture_mode ?? meta?.capture_mode ?? LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+    segmentStartMs,
+    segment_start_ms: segmentStartMs,
+    trimStartFrames,
+    trim_start_frames: trimStartFrames,
+    keptStartRecordingMs,
+    kept_start_recording_ms: keptStartRecordingMs,
+    recordingStartMs: keptStartRecordingMs,
+    recording_start_ms: keptStartRecordingMs,
+    recordingEndMs,
+    recording_end_ms: recordingEndMs,
     trimStartSec,
     trim_start_sec: trimStartSec,
     trimEndSec,
     trim_end_sec: trimEndSec,
-    capturedDurationSec,
-    captured_duration_sec: capturedDurationSec,
     targetDurationSec,
     target_duration_sec: targetDurationSec,
     videoDurationSec: targetDurationSec,
     video_duration_sec: targetDurationSec,
-    tempo,
-    atempoChain,
-    atempo_chain: atempoChain,
-    atempoFilter: atempoChain.join(","),
-    atempo_filter: atempoChain.join(","),
+    capturedDurationSec: targetDurationSec,
+    captured_duration_sec: targetDurationSec,
+    captureOffsetMs,
+    capture_offset_ms: captureOffsetMs,
+    availableDurationSec,
+    available_duration_sec: availableDurationSec,
+    shortfallSec,
+    shortfall_sec: shortfallSec,
+    paddedSec: shortfallSec,
+    padded_sec: shortfallSec,
     framesFound,
     frames_found: framesFound,
     fps,
@@ -3041,9 +3837,9 @@ export function computeAudioAlignment(input: {
   };
 }
 
-export const computeAudioTrim = computeAudioAlignment;
-export const calculateAudioAlignment = computeAudioAlignment;
-export const audioAlignmentForSegment = computeAudioAlignment;
+export const computeLiveAudioTrim = computeLiveRecordingAudioTrim;
+export const buildLiveRecordingAudioTrim = computeLiveRecordingAudioTrim;
+export const liveRecordingAudioTrimForSegment = computeLiveRecordingAudioTrim;
 
 function validateAudioFormat(sampleRate: number, channels: number): { sampleRate: number; channels: number } {
   if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000) {
@@ -3055,7 +3851,22 @@ function validateAudioFormat(sampleRate: number, channels: number): { sampleRate
   return { sampleRate, channels };
 }
 
-/** ffmpeg PulseAudio raw-PCM capture argv (spawned without a shell). */
+/**
+ * ffmpeg PulseAudio raw-PCM capture argv (spawned without a shell).
+ *
+ * The Pulse *input* options `-wallclock 1 -fragment_size 4096
+ * -frame_size 1024` deliberately come before `-i`: with wallclock
+ * timestamps ffmpeg reports the Pulse input stream's initial PTS as
+ * an epoch time in its input header (`Duration: ..., start:
+ * <epoch seconds>`), and the small fragment/frame sizes keep the
+ * captured PCM timeline following wall time closely (the Horizon
+ * client keeps a continuous cpal playback stream once launched, so
+ * the monitor emits continuous PCM, including silence). That parsed
+ * stream-start — not the ffmpeg process spawn time, which precedes
+ * Pulse input initialization by a variable startup latency — is the
+ * capture timeline origin used for alignment (see
+ * {@link parseFfmpegPulseStreamStartMs} and {@link PulseAudioCapture}).
+ */
 export function buildAudioCaptureArgs(input: {
   ffmpegPath: string;
   source: string;
@@ -3075,6 +3886,12 @@ export function buildAudioCaptureArgs(input: {
     "-y",
     "-f",
     "pulse",
+    "-wallclock",
+    "1",
+    "-fragment_size",
+    "4096",
+    "-frame_size",
+    "1024",
     "-i",
     source,
     "-f",
@@ -3090,16 +3907,72 @@ export function buildAudioCaptureArgs(input: {
 export const buildPulseAudioCaptureArgs = buildAudioCaptureArgs;
 export const ffmpegPulseCaptureArgs = buildAudioCaptureArgs;
 
+type FfmpegStreamStartEvidence =
+  | { kind: "ok"; startedAtMs: number; epochSeconds: number }
+  | { kind: "malformed"; token: string }
+  | { kind: "missing" };
+
+function ffmpegStreamStartEvidence(text: string, opts: { requireTerminator?: boolean } = {}): FfmpegStreamStartEvidence {
+  if (typeof text !== "string" || text === "") return { kind: "missing" };
+  const terminator = opts.requireTerminator ? "(?=[\\s,])" : "(?=[\\s,]|$)";
+  const duration = new RegExp(`Duration:[^\\r\\n]*?\\bstart:\\s*([^\\s,]+)${terminator}`).exec(text);
+  if (duration) {
+    const token = duration[1] as string;
+    const epochSeconds = Number(token);
+    if (Number.isFinite(epochSeconds) && epochSeconds > 0) {
+      return { kind: "ok", startedAtMs: Math.round(epochSeconds * 1000), epochSeconds };
+    }
+    return { kind: "malformed", token };
+  }
+  const generic = new RegExp(`\\bstart:\\s*([0-9]+(?:\\.[0-9]*)?)${terminator}`).exec(text);
+  if (generic) {
+    const epochSeconds = Number(generic[1]);
+    if (Number.isFinite(epochSeconds) && epochSeconds > 0) {
+      return { kind: "ok", startedAtMs: Math.round(epochSeconds * 1000), epochSeconds };
+    }
+  }
+  return { kind: "missing" };
+}
+
 /**
- * Per-segment ffmpeg argv: decode raw s16le, trim to the kept-video
- * window (`atrim`/`asetpts`), resample, tempo-adjust (`atempo`), and
- * write a normalized WAV for the final concatenation.
+ * Parse the epoch-ms capture origin from ffmpeg's Pulse input header.
+ *
+ * With `-wallclock 1` (see {@link buildAudioCaptureArgs}) ffmpeg
+ * prints the input stream's initial PTS as an epoch time, e.g.
+ * `Duration: N/A, start: 1796825786.353872, bitrate: ...`; this
+ * returns `Math.round(start * 1000)`. That parsed stream-start is
+ * the origin of the PCM timeline in the raw sidecar — the ffmpeg
+ * process spawn precedes Pulse initialization and must not be used
+ * for alignment. Returns `null` when the header is absent or its
+ * `start:` value is malformed/non-positive; callers for `--audio`
+ * must fail clearly in that case rather than fall back to spawn.
+ */
+export function parseFfmpegPulseStreamStartMs(text: string): number | null {
+  const evidence = ffmpegStreamStartEvidence(text);
+  return evidence.kind === "ok" ? evidence.startedAtMs : null;
+}
+
+export const parsePulseAudioStreamStartMs = parseFfmpegPulseStreamStartMs;
+export const parseAudioCaptureStreamStartMs = parseFfmpegPulseStreamStartMs;
+export const parseFfmpegStreamStartMs = parseFfmpegPulseStreamStartMs;
+
+/** Default bounded wait for ffmpeg's Pulse input (stream-start) header after spawn. */
+export const DEFAULT_PULSE_STREAM_START_TIMEOUT_MS = 5000;
+
+/**
+ * Per-segment ffmpeg argv: decode the whole-record raw s16le sidecar,
+ * trim to this segment's kept-frame window on the recording timeline
+ * (`atrim`/`asetpts`), silence-pad (`apad` + final `atrim`) to the
+ * exact kept-frame duration only when the capture ends short, resample,
+ * and write a normalized WAV for concatenation. There is deliberately
+ * no tempo adjustment anywhere in this chain — recording-time audio
+ * is used as-is.
  */
 export function buildAudioSegmentProcessingArgs(input: {
   ffmpegPath: string;
   rawPath: string;
   outPath: string;
-  alignment: Pick<AudioAlignment, "trimStartSec" | "trimEndSec" | "tempo">;
+  trim: Pick<LiveRecordingAudioTrim, "trimStartSec" | "trimEndSec" | "targetDurationSec">;
   sampleRate?: number;
   channels?: number;
 }): string[] {
@@ -3110,13 +3983,21 @@ export function buildAudioSegmentProcessingArgs(input: {
     input.sampleRate ?? DEFAULT_AUDIO_SAMPLE_RATE,
     input.channels ?? DEFAULT_AUDIO_CHANNELS,
   );
-  const { trimStartSec, trimEndSec, tempo } = input.alignment;
+  const { trimStartSec, trimEndSec, targetDurationSec } = input.trim;
   if (!Number.isFinite(trimStartSec) || trimStartSec < 0 || !Number.isFinite(trimEndSec) || trimEndSec <= trimStartSec) {
     throw new HarnessError(`audio segment trim window must be positive, got start=${trimStartSec}s end=${trimEndSec}s`);
   }
+  if (!Number.isFinite(targetDurationSec) || targetDurationSec <= 0) {
+    throw new HarnessError(`audio segment target duration must be positive, got ${targetDurationSec}s`);
+  }
+  if (Math.abs(trimEndSec - trimStartSec - targetDurationSec) > 0.01) {
+    throw new HarnessError(
+      `audio segment trim window (${trimEndSec - trimStartSec}s) must equal the exact kept-frame target duration (${targetDurationSec}s)`,
+    );
+  }
   const filter =
     `atrim=start=${formatFilterNumber(trimStartSec)}:end=${formatFilterNumber(trimEndSec)},` +
-    `asetpts=PTS-STARTPTS,aresample=${sampleRate},${buildAtempoFilter(tempo)},aresample=${sampleRate}`;
+    `asetpts=PTS-STARTPTS,apad,atrim=end=${formatFilterNumber(targetDurationSec)},asetpts=PTS-STARTPTS,aresample=${sampleRate}`;
   return [
     input.ffmpegPath,
     "-y",
@@ -3214,8 +4095,23 @@ export interface AudioCaptureStopResult {
   rawPath: string;
   raw_path: string;
   source: string;
+  /**
+   * Epoch ms of the Pulse input stream's wallclock initial PTS as
+   * reported by ffmpeg (`start: <epoch seconds>`), parsed — the
+   * PCM timeline origin in the raw capture. Not the process spawn.
+   */
   startedAtMs: number;
   started_at_ms: number;
+  /** Same parsed stream-start origin as `startedAtMs`. */
+  streamStartedAtMs?: number;
+  stream_started_at_ms?: number;
+  /**
+   * Diagnostic only: epoch ms when the ffmpeg capture process was
+   * spawned. Retained separately so it is never confused with the
+   * parsed stream-start origin above; never used for alignment.
+   */
+  processSpawnedAtMs?: number;
+  process_spawned_at_ms?: number;
   stoppedAtMs: number;
   stopped_at_ms: number;
   bytes: number;
@@ -3224,7 +4120,18 @@ export interface AudioCaptureStopResult {
 export interface AudioCaptureHandle {
   rawPath: string;
   source: string;
+  /**
+   * Parsed Pulse stream-start origin (epoch ms), not process spawn.
+   * For {@link PulseAudioCapture} this is `NaN` until ffmpeg's input
+   * header has been parsed; {@link startPulseAudioCapture} waits for
+   * the header (bounded) so a resolved handle always carries a
+   * finite value here. Custom factories must likewise report the
+   * stream-start origin their `stop()` reports.
+   */
   startedAtMs: number;
+  /** Diagnostic only: ffmpeg process spawn time, when known. */
+  processSpawnedAtMs?: number;
+  process_spawned_at_ms?: number;
   stop(): Promise<AudioCaptureStopResult>;
   terminate?: () => Promise<void> | void;
 }
@@ -3240,7 +4147,19 @@ export interface AudioCaptureStartOptions {
   pulseServer?: string;
   nowFn?: () => number;
   spawnFn?: (cmd: string[], opts: { env: Record<string, string> }) => ChildProcess;
+  /**
+   * Bounded wait (real time, not `nowFn`) for ffmpeg's Pulse input
+   * stream-start header after spawn. Reinterpreted from the old
+   * fixed startup-grace sleep: {@link startPulseAudioCapture}
+   * returns as soon as the header is parsed, and fails clearly when
+   * the header is missing/malformed by the deadline instead of
+   * falling back to process spawn time. `0` allows only an
+   * already/imminently arriving header (one macrotask tick).
+   * Defaults to {@link DEFAULT_PULSE_STREAM_START_TIMEOUT_MS}.
+   */
   startupGraceMs?: number;
+  /** Preferred alias for `startupGraceMs`; wins when both are set. */
+  streamStartTimeoutMs?: number;
   stopTimeoutMs?: number;
 }
 
@@ -3254,11 +4173,29 @@ export type AudioCaptureFactory = (
  * `stop()` terminates ffmpeg (SIGTERM, then SIGKILL), then fails
  * clearly when the process died early or produced zero bytes — an
  * explicit `--audio` capture is never silently omitted.
+ *
+ * Timeline origin: `startedAtMs` is the epoch ms parsed from
+ * ffmpeg's Pulse input header (`Duration: ..., start: <epoch
+ * seconds>` under `-wallclock 1`), i.e. the origin of the PCM
+ * timeline in the raw file — *not* the process spawn time, which
+ * precedes Pulse initialization by a variable latency. The spawn
+ * time is retained separately as `processSpawnedAtMs` /
+ * `process_spawned_at_ms` for diagnostics and is never used for
+ * alignment. Before the header is parsed `startedAtMs` is `NaN`
+ * (see `streamStartedAtMs`, which is `null` then);
+ * `startPulseAudioCapture` waits bounded for the header so the
+ * handle it returns always has a finite parsed origin. A missing
+ * or malformed header is a clear `HarnessError` at start/stop —
+ * there is deliberately no fallback to spawn time.
  */
 export class PulseAudioCapture implements AudioCaptureHandle {
   readonly source: string;
   readonly rawPath: string;
-  readonly startedAtMs: number;
+  /** Parsed Pulse stream-start origin (epoch ms); `NaN` until the input header is parsed. */
+  startedAtMs: number = Number.NaN;
+  /** Diagnostic only: when the ffmpeg process was spawned (never the alignment origin). */
+  readonly processSpawnedAtMs: number;
+  readonly process_spawned_at_ms: number;
   private readonly proc: ChildProcess | null;
   private readonly nowFn: () => number;
   private readonly stopTimeoutMs: number;
@@ -3270,12 +4207,15 @@ export class PulseAudioCapture implements AudioCaptureHandle {
   private exitedBeforeStop = false;
   private exitWaiters: Array<() => void> = [];
   private stopPromise: Promise<AudioCaptureStopResult> | null = null;
+  private parsedStreamStartMs: number | null = null;
+  private malformedStreamStartToken: string | null = null;
 
   constructor(opts: AudioCaptureStartOptions & { ffmpegPath: string }) {
     this.source = validateAudioSource(opts.source);
     this.rawPath = opts.rawPath;
     this.nowFn = opts.nowFn ?? Date.now;
-    this.startedAtMs = this.nowFn();
+    this.processSpawnedAtMs = this.nowFn();
+    this.process_spawned_at_ms = this.processSpawnedAtMs;
     this.stopTimeoutMs = opts.stopTimeoutMs ?? 5000;
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(opts.env ?? opts.baseEnv ?? process.env)) {
@@ -3305,6 +4245,7 @@ export class PulseAudioCapture implements AudioCaptureHandle {
     const append = (chunk: Buffer) => {
       this.logText += chunk.toString("utf-8");
       if (this.logText.length > 65536) this.logText = this.logText.slice(-65536);
+      this.refreshStreamStartEvidence(false);
     };
     this.proc.stdout?.on("data", append);
     this.proc.stderr?.on("data", append);
@@ -3321,7 +4262,105 @@ export class PulseAudioCapture implements AudioCaptureHandle {
     this.exited = true;
     this.exitCode = code;
     if (!this.stopRequested) this.exitedBeforeStop = true;
+    // A header arriving without a trailing delimiter is complete once the process is gone.
+    this.refreshStreamStartEvidence(true);
     for (const resolve of this.exitWaiters.splice(0)) resolve();
+  }
+
+  /**
+   * (Re)try parsing ffmpeg's Pulse input stream-start header from the
+   * accumulated stderr. Strict mode requires a delimiter after the
+   * `start:` token (so a pipe chunk split inside the number cannot be
+   * misread); lenient mode also accepts end-of-buffer (final check at
+   * exit/stop/timeout).
+   */
+  private refreshStreamStartEvidence(lenient: boolean): void {
+    if (this.parsedStreamStartMs !== null || this.malformedStreamStartToken !== null) return;
+    const evidence = ffmpegStreamStartEvidence(this.logText, { requireTerminator: !lenient });
+    if (evidence.kind === "ok") {
+      this.parsedStreamStartMs = evidence.startedAtMs;
+      this.startedAtMs = evidence.startedAtMs;
+    } else if (evidence.kind === "malformed") {
+      this.malformedStreamStartToken = evidence.token;
+    }
+  }
+
+  /** Parsed Pulse stream-start origin (epoch ms), or `null` until the input header arrives. */
+  get streamStartedAtMs(): number | null {
+    return this.parsedStreamStartMs;
+  }
+
+  get stream_started_at_ms(): number | null {
+    return this.parsedStreamStartMs;
+  }
+
+  /** Alias for {@link streamStartedAtMs}. */
+  get parsedStreamStartEpochMs(): number | null {
+    return this.parsedStreamStartMs;
+  }
+
+  private streamStartFailureDetail(): string {
+    if (this.malformedStreamStartToken !== null) {
+      return (
+        `malformed ffmpeg Pulse input stream-start header (Duration "start:" value ${reprValue(this.malformedStreamStartToken)} ` +
+        `is not a positive epoch-seconds timestamp) for source ${reprValue(this.source)} ` +
+        `(process_spawned_at_ms=${this.processSpawnedAtMs}); refusing to fall back to process spawn time`
+      );
+    }
+    return (
+      `missing ffmpeg Pulse input stream-start header (no Duration "start: <epoch seconds>" line parsed) ` +
+      `for source ${reprValue(this.source)} (process_spawned_at_ms=${this.processSpawnedAtMs}); ` +
+      `refusing to fall back to process spawn time`
+    );
+  }
+
+  /**
+   * Wait (bounded, real time) until ffmpeg's Pulse input header has
+   * been parsed. Fails with a `HarnessError` on spawn/exit failure, a
+   * malformed header, or when the deadline passes with no usable
+   * `start:` evidence — never resolves on spawn time alone.
+   */
+  async waitForStreamStart(timeoutMs: number = DEFAULT_PULSE_STREAM_START_TIMEOUT_MS): Promise<number> {
+    const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
+    const deadline = Date.now() + budget;
+    let tickedPastDeadline = false;
+    for (;;) {
+      this.refreshStreamStartEvidence(false);
+      // Exit/spawn failures win over a parsed header: a recorder that
+      // dies during startup is a failed start even if its header arrived.
+      if (this.spawnError) {
+        throw new HarnessError(`audio capture failed to start for source ${reprValue(this.source)}: ${scrub(this.spawnError)}`);
+      }
+      if (this.exitedBeforeStop) {
+        this.refreshStreamStartEvidence(true);
+        throw new HarnessError(this.startError() ?? `audio capture exited during startup for source ${reprValue(this.source)}`);
+      }
+      if (this.parsedStreamStartMs !== null) return this.parsedStreamStartMs;
+      if (this.malformedStreamStartToken !== null) {
+        throw new HarnessError(`audio capture stream-start failed: ${this.streamStartFailureDetail()}: ${scrub(this.logText.slice(-500))}`);
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        if (!tickedPastDeadline) {
+          // Give an imminently arriving header (already-scheduled chunk) one macrotask.
+          tickedPastDeadline = true;
+          await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          continue;
+        }
+        this.refreshStreamStartEvidence(true);
+        // Back to the loop top so exit/spawn failures still win over a just-parsed header.
+        if (this.parsedStreamStartMs !== null) continue;
+        if (this.malformedStreamStartToken !== null) {
+          throw new HarnessError(`audio capture stream-start failed: ${this.streamStartFailureDetail()}: ${scrub(this.logText.slice(-500))}`);
+        }
+        throw new HarnessError(
+          `audio capture stream-start timed out after ${budget}ms: missing ffmpeg Pulse input header ` +
+            `(process_spawned_at_ms=${this.processSpawnedAtMs} for source ${reprValue(this.source)}); ` +
+            `refusing to fall back to process spawn time (ffmpeg tail: ${scrub(this.logText.slice(-500)) || "empty"})`,
+        );
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, Math.min(5, remainingMs)));
+    }
   }
 
   get pid(): number | undefined {
@@ -3336,8 +4375,15 @@ export class PulseAudioCapture implements AudioCaptureHandle {
   /** Spawn/startup failure observed so far, if any. */
   startError(): string | null {
     if (this.spawnError) return `audio capture failed to start for source ${reprValue(this.source)}: ${scrub(this.spawnError)}`;
+    if (this.malformedStreamStartToken !== null) {
+      return `audio capture stream-start failed: ${this.streamStartFailureDetail()}: ${scrub(this.logText.slice(-500))}`;
+    }
     if (this.exitedBeforeStop) {
-      return `audio capture exited during startup (code ${this.exitCode}) for source ${reprValue(this.source)}: ${scrub(this.logText.slice(-500))}`;
+      const headerNote =
+        this.parsedStreamStartMs === null
+          ? `; ${this.streamStartFailureDetail()}`
+          : "";
+      return `audio capture exited during startup (code ${this.exitCode}) for source ${reprValue(this.source)}${headerNote}: ${scrub(this.logText.slice(-500))}`;
     }
     return null;
   }
@@ -3396,9 +4442,18 @@ export class PulseAudioCapture implements AudioCaptureHandle {
     } catch {
       bytes = 0;
     }
+    this.refreshStreamStartEvidence(true);
     if (this.exitedBeforeStop && this.exitCode !== 0) {
+      const headerNote = this.parsedStreamStartMs === null ? `; ${this.streamStartFailureDetail()}` : "";
       throw new HarnessError(
-        `audio capture exited with code ${this.exitCode} before it was stopped for source ${reprValue(this.source)}: ${scrub(this.logText.slice(-500))}`,
+        `audio capture exited with code ${this.exitCode} before it was stopped for source ${reprValue(this.source)}${headerNote}: ${scrub(this.logText.slice(-500))}`,
+      );
+    }
+    if (this.parsedStreamStartMs === null) {
+      // No usable parsed stream-start: fail clearly, never fall back to spawn time.
+      throw new HarnessError(
+        `audio capture stream-start failed: ${this.streamStartFailureDetail()} at ${reprValue(this.rawPath)} ` +
+          `(ffmpeg tail: ${scrub(this.logText.slice(-500)) || "empty"})`,
       );
     }
     if (bytes === 0) {
@@ -3407,12 +4462,17 @@ export class PulseAudioCapture implements AudioCaptureHandle {
           `(ffmpeg tail: ${scrub(this.logText.slice(-500)) || "empty"})`,
       );
     }
+    const parsedStartedAtMs = this.parsedStreamStartMs;
     const result: AudioCaptureStopResult = {
       rawPath: this.rawPath,
       raw_path: this.rawPath,
       source: this.source,
-      startedAtMs: this.startedAtMs,
-      started_at_ms: this.startedAtMs,
+      startedAtMs: parsedStartedAtMs,
+      started_at_ms: parsedStartedAtMs,
+      streamStartedAtMs: parsedStartedAtMs,
+      stream_started_at_ms: parsedStartedAtMs,
+      processSpawnedAtMs: this.processSpawnedAtMs,
+      process_spawned_at_ms: this.process_spawned_at_ms,
       stoppedAtMs,
       stopped_at_ms: stoppedAtMs,
       bytes,
@@ -3434,16 +4494,31 @@ export class PulseAudioCapture implements AudioCaptureHandle {
 }
 
 /**
- * Start a PulseAudio capture and verify it survives a short startup
- * grace window (a bad source/server makes ffmpeg exit immediately).
+ * Start a PulseAudio capture and wait (bounded) until ffmpeg's Pulse
+ * input header has been parsed, so the returned handle's
+ * `startedAtMs` is the parsed stream-start origin — never the
+ * process spawn time. A bad source/server makes ffmpeg exit
+ * immediately (surfaced as a startup-exit failure); a missing or
+ * malformed `Duration: ..., start: <epoch seconds>` header fails
+ * clearly after the bounded timeout (see
+ * {@link AudioCaptureStartOptions.startupGraceMs} /
+ * `streamStartTimeoutMs`, default
+ * {@link DEFAULT_PULSE_STREAM_START_TIMEOUT_MS}) and the recorder is
+ * terminated. There is no spawn-time fallback for `--audio`.
  */
 export async function startPulseAudioCapture(
   opts: AudioCaptureStartOptions & { ffmpegPath: string },
 ): Promise<PulseAudioCapture> {
   const capture = new PulseAudioCapture(opts);
-  const graceMs = opts.startupGraceMs ?? 100;
-  if (graceMs > 0) {
-    await new Promise<void>((resolve) => setTimeout(resolve, graceMs));
+  const timeoutMs = opts.streamStartTimeoutMs ?? opts.startupGraceMs ?? DEFAULT_PULSE_STREAM_START_TIMEOUT_MS;
+  try {
+    await capture.waitForStreamStart(timeoutMs);
+  } catch (error) {
+    await capture.terminate().catch(() => undefined);
+    if (error instanceof HarnessError) throw error;
+    throw new HarnessError(
+      `audio capture failed to start for source ${reprValue(capture.source)}: ${scrub(error)}`,
+    );
   }
   const failure = capture.startError();
   if (failure) {
@@ -3456,26 +4531,36 @@ export async function startPulseAudioCapture(
 export const startAudioCapture = startPulseAudioCapture;
 export const createPulseAudioCapture = startPulseAudioCapture;
 
+/** Per-segment evidence for one trim of the whole-record sidecar (no tempo fields exist). */
 export interface AudioSegmentMetadata {
   scene_id: string;
   segment_index: number;
   artifact_name: string;
+  capture_mode: string;
   source: string;
+  /** Whole-record sidecar path (shared by every segment). */
   raw_path: string;
+  recording_audio_path: string;
   processed_path: string;
   wav_path: string;
   capture_started_at_ms: number | null;
   capture_stopped_at_ms: number | null;
   bytes: number | null;
+  /** Manifest segment start (recording elapsed ms). */
+  segment_start_ms: number;
+  trim_start_frames: number;
+  /** Recording elapsed ms of the first/last kept frame interval. */
+  recording_start_ms: number;
+  recording_end_ms: number;
+  /** Capture-relative trim window (seconds into the sidecar). */
   trim_start_sec: number;
   trim_end_sec: number;
   captured_duration_sec: number;
   target_duration_sec: number;
   video_duration_sec: number;
   duration_sec: number;
-  tempo: number;
-  atempo_chain: string[];
-  atempo_filter: string;
+  /** Silence padded past the capture end (seconds; 0 when fully covered). */
+  padded_sec: number;
   peak: number | null;
   peak_dbfs: number | null;
   rms: number | null;
@@ -3484,10 +4569,18 @@ export interface AudioSegmentMetadata {
 
 export interface AudioOutcome {
   enabled: true;
+  capture_mode: string;
   source: string;
   bitrate: string;
   pulse_server: string | null;
   pulseServer: string | null;
+  sample_rate: number;
+  channels: number;
+  /** Whole-record sidecar this outcome trimmed. */
+  recording_audio_path: string;
+  sidecar_path: string;
+  clock_sync: RecordingAudioClockSync | null;
+  recording_audio: RecordingAudioMetadata | null;
   segments: AudioSegmentMetadata[];
   raw_files: string[];
   files: string[];
@@ -3510,20 +4603,25 @@ export interface AudioSegmentProcessingInput {
   segment_index?: number;
   artifactName?: string;
   source: string;
+  /** Whole-record sidecar path (same for every segment). */
   rawPath: string;
   processedPath: string;
   captureStartedAtMs?: number | null;
   captureStoppedAtMs?: number | null;
   bytes?: number | null;
-  alignment: AudioAlignment;
+  /** Recording-timeline trim of the sidecar for this segment's kept frames. */
+  trim: LiveRecordingAudioTrim;
 }
 
 /**
- * Process every segment's raw capture into a normalized WAV
- * (trim/tempo/resample), measuring the trimmed peak from the raw PCM,
- * then concatenate in scene order into the combined WAV that the
- * final encode muxes as AAC. Fails clearly on any ffmpeg error or
+ * Trim every segment's kept-frame window out of the whole-record
+ * sidecar into a normalized WAV (trim/pad-to-exact/resample — never
+ * tempo-adjusted), measuring the trimmed peak from the raw PCM, then
+ * concatenate in scene order into the combined WAV that the final
+ * encode muxes as AAC. Fails clearly on any ffmpeg error or
  * missing/empty intermediate — audio is never silently dropped.
+ * Silent/quiet windows (sparse Minecraft music included) only warn:
+ * the recorded track is shipped as-is.
  */
 export async function processAudioSegments(
   runner: CommandRunnerFn,
@@ -3535,13 +4633,15 @@ export async function processAudioSegments(
     pulseServer?: string | null;
     sampleRate?: number;
     channels?: number;
+    clockSync?: RecordingAudioClockSync | null;
+    recordingAudio?: RecordingAudioMetadata | null;
   },
 ): Promise<AudioOutcome> {
   if (input.segments.length === 0) {
-    throw new HarnessError("audio processing needs at least one captured segment");
+    throw new HarnessError("audio processing needs at least one live recording segment trim");
   }
-  const sampleRate = input.sampleRate ?? DEFAULT_AUDIO_SAMPLE_RATE;
-  const channels = input.channels ?? DEFAULT_AUDIO_CHANNELS;
+  const sampleRate = input.sampleRate ?? input.recordingAudio?.sample_rate ?? DEFAULT_AUDIO_SAMPLE_RATE;
+  const channels = input.channels ?? input.recordingAudio?.channels ?? DEFAULT_AUDIO_CHANNELS;
   validateAudioFormat(sampleRate, channels);
   const bitrate = validateAudioBitrate(input.bitrate ?? DEFAULT_AUDIO_BITRATE);
   const source = validateAudioSource((input.segments[0] as AudioSegmentProcessingInput).source);
@@ -3552,15 +4652,15 @@ export async function processAudioSegments(
     const sceneId = segment.sceneId ?? segment.scene_id;
     const segmentIndex = segment.segmentIndex ?? segment.segment_index ?? segments.length;
     const artifactName = segment.artifactName ?? segmentArtifactName(sceneId, segmentIndex);
-    const alignment = segment.alignment;
-    if (!alignment) {
-      throw new HarnessError(`audio alignment is missing for scene ${reprValue(sceneId)} segment ${segmentIndex}`);
+    const trim = segment.trim;
+    if (!trim) {
+      throw new HarnessError(`live recording audio trim is missing for scene ${reprValue(sceneId)} segment ${segmentIndex}`);
     }
     const argv = buildAudioSegmentProcessingArgs({
       ffmpegPath: input.ffmpegPath,
       rawPath: segment.rawPath,
       outPath: segment.processedPath,
-      alignment,
+      trim,
       sampleRate,
       channels,
     });
@@ -3574,33 +4674,36 @@ export async function processAudioSegments(
     if (processedStat === null || processedStat.size === 0) {
       throw new HarnessError(`ffmpeg audio processing produced no output for scene ${reprValue(sceneId)} at ${segment.processedPath}`);
     }
-    // Peak/RMS over the trimmed window of the raw capture. A silent
-    // track is valid media (sound assets may not be prepared yet) but
-    // is always reported as a warning instead of pretending sound exists.
+    // Peak/RMS over this segment's window of the whole-record sidecar.
+    // A silent/quiet window is valid recorded audio (sparse music, or
+    // sound assets not prepared during recording) — warn, never fail.
     let peak: number | null = null;
     let peakDbfs: number | null = null;
     let rms: number | null = null;
+    let paddedSec = Math.max(0, Number(trim.paddedSec ?? trim.shortfallSec ?? 0));
     const segmentWarnings: string[] = [];
     try {
       const raw = await readFile(segment.rawPath);
-      const startByte = Math.floor(alignment.trimStartSec * sampleRate) * frameBytes;
-      const lengthBytes = Math.floor(alignment.capturedDurationSec * sampleRate) * frameBytes;
+      const startByte = Math.floor(trim.trimStartSec * sampleRate) * frameBytes;
+      const lengthBytes = Math.floor(trim.targetDurationSec * sampleRate) * frameBytes;
       const analysis = analyzeRawS16lePeak(raw, { offsetBytes: startByte, byteLength: lengthBytes });
       peak = analysis.peak;
       peakDbfs = analysis.peak_dbfs;
       rms = analysis.rms;
+      const availableSec = Math.floor(raw.length / frameBytes) / sampleRate;
+      paddedSec = Math.max(paddedSec, Math.max(0, trim.trimEndSec - availableSec));
       if (raw.length < startByte + lengthBytes) {
         segmentWarnings.push(
-          `raw capture is shorter than the aligned trim window for scene ${reprValue(sceneId)} ` +
-            `(${raw.length} bytes available, ${(startByte + lengthBytes) / frameBytes / sampleRate}s needed)`,
+          `live recording audio ends before the kept interval for scene ${reprValue(sceneId)} ends ` +
+            `(${availableSec.toFixed(3)}s of sidecar available; padded ${paddedSec.toFixed(3)}s of silence to the exact kept-frame duration)`,
         );
       }
       if (analysis.samples === 0) {
-        segmentWarnings.push(`no PCM samples in the trimmed audio window for scene ${reprValue(sceneId)}`);
+        segmentWarnings.push(`no PCM samples in the trimmed audio window for scene ${reprValue(sceneId)} (window padded with silence)`);
       } else if (peak === 0) {
         segmentWarnings.push(
-          `silent audio for scene ${reprValue(sceneId)} (peak 0): sound assets may not be prepared; ` +
-            `run horizon-prepare sounds and re-export for game audio`,
+          `silent audio for scene ${reprValue(sceneId)} (peak 0): sound assets may not have been prepared during recording; ` +
+            `run horizon-prepare sounds and re-record with --audio (re-exporting cannot recover live audio)`,
         );
       } else if (peakDbfs !== null && peakDbfs < -60) {
         segmentWarnings.push(`very quiet audio for scene ${reprValue(sceneId)} (peak ${formatFilterNumber(peak)} / ${formatFilterNumber(peakDbfs)} dBFS)`);
@@ -3613,22 +4716,26 @@ export async function processAudioSegments(
       scene_id: sceneId,
       segment_index: segmentIndex,
       artifact_name: artifactName,
+      capture_mode: trim.capture_mode ?? LIVE_RECORDING_AUDIO_CAPTURE_MODE,
       source: segment.source,
       raw_path: segment.rawPath,
+      recording_audio_path: segment.rawPath,
       processed_path: segment.processedPath,
       wav_path: segment.processedPath,
-      capture_started_at_ms: segment.captureStartedAtMs ?? null,
-      capture_stopped_at_ms: segment.captureStoppedAtMs ?? null,
-      bytes: segment.bytes ?? null,
-      trim_start_sec: alignment.trimStartSec,
-      trim_end_sec: alignment.trimEndSec,
-      captured_duration_sec: alignment.capturedDurationSec,
-      target_duration_sec: alignment.targetDurationSec,
-      video_duration_sec: alignment.targetDurationSec,
-      duration_sec: alignment.targetDurationSec,
-      tempo: alignment.tempo,
-      atempo_chain: [...alignment.atempoChain],
-      atempo_filter: alignment.atempoFilter,
+      capture_started_at_ms: segment.captureStartedAtMs ?? input.clockSync?.capture_started_at_ms ?? input.recordingAudio?.capture_started_at_ms ?? null,
+      capture_stopped_at_ms: segment.captureStoppedAtMs ?? input.clockSync?.capture_stopped_at_ms ?? input.recordingAudio?.capture_stopped_at_ms ?? null,
+      bytes: segment.bytes ?? input.recordingAudio?.bytes ?? null,
+      segment_start_ms: trim.segmentStartMs,
+      trim_start_frames: trim.trimStartFrames,
+      recording_start_ms: trim.recordingStartMs,
+      recording_end_ms: trim.recordingEndMs,
+      trim_start_sec: trim.trimStartSec,
+      trim_end_sec: trim.trimEndSec,
+      captured_duration_sec: trim.capturedDurationSec,
+      target_duration_sec: trim.targetDurationSec,
+      video_duration_sec: trim.targetDurationSec,
+      duration_sec: trim.targetDurationSec,
+      padded_sec: paddedSec,
       peak,
       peak_dbfs: peakDbfs,
       rms,
@@ -3652,20 +4759,28 @@ export async function processAudioSegments(
   }
   if (segments.some((segment) => segment.peak === 0)) {
     warnings.push(
-      "one or more audio segments are silent (peak 0): the muxed track is valid but quiet; " +
-        "prepare sound assets with horizon-prepare sounds for real game audio",
+      "one or more audio segments are silent (peak 0): the muxed track is the live recording as-is; " +
+        "prepare sound assets with horizon-prepare sounds and re-record with --audio for audible game audio",
     );
   }
   const durationSec = segments.reduce((sum, segment) => sum + segment.target_duration_sec, 0);
+  const sidecarPath = (input.segments[0] as AudioSegmentProcessingInput).rawPath;
   return {
     enabled: true,
+    capture_mode: LIVE_RECORDING_AUDIO_CAPTURE_MODE,
     source,
     bitrate,
     pulse_server: input.pulseServer ?? null,
     pulseServer: input.pulseServer ?? null,
+    sample_rate: sampleRate,
+    channels,
+    recording_audio_path: sidecarPath,
+    sidecar_path: sidecarPath,
+    clock_sync: input.clockSync ?? input.recordingAudio?.clock_sync ?? null,
+    recording_audio: input.recordingAudio ?? null,
     segments,
-    raw_files: segments.map((segment) => segment.raw_path),
-    files: segments.map((segment) => segment.raw_path),
+    raw_files: [sidecarPath],
+    files: [sidecarPath],
     processed_files: segments.map((segment) => segment.processed_path),
     combined_path: input.combinedPath,
     combined_wav_path: input.combinedPath,
@@ -4985,12 +6100,13 @@ export function buildNativeClientCommand(input: {
   width?: number;
   height?: number;
   /**
-   * Opt-in game audio (`--audio` export playback only). When enabled
-   * the launch sets `HORIZON_AUDIO=1`, removes `HORIZON_NO_AUDIO`, and
-   * resolves `PULSE_SERVER` (see {@link resolvePulseServer}) from the
-   * caller's original env when absent. Aliases: `audioEnabled`,
-   * `enableAudio`. Default (unset/false) keeps the legacy
-   * `HORIZON_NO_AUDIO=1` behavior.
+   * Opt-in game audio (`--audio`; used by the *recording* client —
+   * export launches silently). When enabled the launch sets
+   * `HORIZON_AUDIO=1`, removes `HORIZON_NO_AUDIO`, and resolves
+   * `PULSE_SERVER` (see {@link resolvePulseServer}) from the caller's
+   * original env when absent. Aliases: `audioEnabled`, `enableAudio`.
+   * Default (unset/false) keeps the legacy `HORIZON_NO_AUDIO=1`
+   * behavior.
    */
   audio?: boolean;
   /** Alias for {@link buildNativeClientCommand}`s `audio` option. */
@@ -5011,7 +6127,7 @@ export function buildNativeClientCommand(input: {
   // `--home` CLI flag plus HORIZON_HOME / XDG dirs instead.
   env["HORIZON_HOME"] = input.homeDir;
   if (audioEnabledOf(input)) {
-    // Real game audio during export playback: cpal/ALSA needs a
+    // Real game audio during live recording: cpal/ALSA needs a
     // reachable PulseAudio server, which without PULSE_SERVER may
     // only be discoverable via the ~/.config/pulse/*-runtime
     // symlinks — resolved here from the caller's *original* env
@@ -5981,8 +7097,9 @@ export interface CinematicVideoArgs {
   browserWidth?: number;
   browserHeight?: number;
   /**
-   * Opt-in real audio capture/muxing (`--audio`, pose export only;
-   * default off). See {@link validateAudioExportOptions}.
+   * Opt-in live recording audio (`--audio`; default off): the native
+   * recording client plays game audio and the whole recording is
+   * captured to a sidecar. See {@link validateAudioExportOptions}.
    */
   audio?: boolean;
   /** Alias of {@link CinematicVideoArgs.audio} (kept in sync by the CLI parser). */
@@ -5991,6 +7108,8 @@ export interface CinematicVideoArgs {
   audioSource?: string;
   /** AAC mux bitrate (default {@link DEFAULT_AUDIO_BITRATE}). */
   audioBitrate?: string;
+  /** Injectable live-capture starter for tests (defaults to {@link startPulseAudioCapture}). */
+  audioCaptureFactory?: AudioCaptureFactory;
 }
 
 export interface RecordingOutcome {
@@ -6001,6 +7120,10 @@ export interface RecordingOutcome {
   segments: RecordingSegment[];
   sceneLogs: AnyRecord[];
   cleanupErrors: string[];
+  /** Live whole-record audio metadata when `--audio` captured a sidecar; else null. */
+  audio: RecordingAudioMetadata | null;
+  /** Whole-record sidecar path when `--audio` was enabled; else null. */
+  recordingAudioPath: string | null;
 }
 
 async function captureRecordingElapsed(
@@ -6324,6 +7447,12 @@ export async function runBrowserRecordingPhase(
   fps: number,
   signal?: AbortSignal,
 ): Promise<RecordingOutcome> {
+  if (audioEnabledOf(args)) {
+    throw new HarnessError(
+      "--audio requires --recorder native: live player audio is captured for the whole native recording " +
+        "(the browser recorder has no comparable native-client audio path); re-run with --recorder native --audio",
+    );
+  }
   if (!args.server.includes(":")) {
     throw new HarnessError(`--server must be HOST:PORT, got ${reprValue(args.server)}`);
   }
@@ -6472,7 +7601,7 @@ export async function runBrowserRecordingPhase(
     await mkdir(path.dirname(manifestPath), { recursive: true });
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
 
-    return { manifest, manifestPath, mcprPath, mcprBytes: data.length, segments, sceneLogs, cleanupErrors };
+    return { manifest, manifestPath, mcprPath, mcprBytes: data.length, segments, sceneLogs, cleanupErrors, audio: null, recordingAudioPath: null };
   } finally {
     // Even on error/interruption: stop a live recording, remove tagged
     // entities, clear areas/view-center, and reset the tick rate.
@@ -6506,13 +7635,24 @@ export async function runBrowserRecordingPhase(
 // Phase A (native): record with the caller-supplied horizon-client directly
 // ---------------------------------------------------------------------------
 
+export interface NativeRecordingPhaseDeps {
+  /** Command runner for `pactl` source detection (defaults to {@link spawnCommandRunner}). */
+  commandRunner?: CommandRunnerFn;
+  /** Wall-clock source for clock-sync sampling (defaults to `Date.now`). */
+  nowFn?: () => number;
+  /** Live-audio capture starter override for tests (defaults to {@link startPulseAudioCapture}). */
+  audioCaptureFactory?: AudioCaptureFactory;
+}
+
 export async function runNativeRecordingPhase(
   args: CinematicVideoArgs,
   scenes: Scene[],
   shots: Map<string, Shot>,
   fps: number,
   signal?: AbortSignal,
+  deps: NativeRecordingPhaseDeps = {},
 ): Promise<RecordingOutcome> {
+  const nowFn = deps.nowFn ?? Date.now;
   if (!args.server.includes(":")) {
     throw new HarnessError(`--server must be HOST:PORT, got ${reprValue(args.server)}`);
   }
@@ -6537,6 +7677,15 @@ export async function runNativeRecordingPhase(
   const width = args.width ?? DEFAULT_EXPORT_WIDTH;
   const height = args.height ?? DEFAULT_EXPORT_HEIGHT;
   const renderDistance = validateRenderDistance(args.renderDistance ?? DEFAULT_RENDER_DISTANCE);
+  // Live player audio (`--audio`): resolve the monitor source and
+  // PulseAudio server before launching the recording client with game
+  // audio enabled, so a bad source/server fails before any recording.
+  const liveAudioEnabled = audioEnabledOf(args);
+  const liveAudioRunner = deps.commandRunner ?? spawnCommandRunner;
+  const liveAudioSource = liveAudioEnabled
+    ? await resolveAudioSource({ audioSource: args.audioSource, runner: liveAudioRunner })
+    : undefined;
+  const liveAudioPulseServer = liveAudioEnabled ? resolvePulseServer({ env: process.env }) : undefined;
 
   const scratchRoot = await mkdtemp(path.join(outDir, ".native-record-scratch-"));
   const gameDir = path.join(scratchRoot, "game");
@@ -6561,6 +7710,11 @@ export async function runNativeRecordingPhase(
     renderDistance,
     width,
     height,
+    // The *recording* client is the one that plays game audio: its
+    // listener follows the teleported body/eye, exactly what a real
+    // player there receives. (Export launches silently.)
+    audio: liveAudioEnabled,
+    pulseServer: liveAudioPulseServer,
   });
   const proc = new NativeClientProcess(launch.cmd, launch.cwd, launch.env);
   console.error(`started ${proc.label} (pid ${proc.pid})`);
@@ -6570,6 +7724,32 @@ export async function runNativeRecordingPhase(
   let sceneLogs: AnyRecord[] = [];
   let client: UnixSocketControlClient | null = null;
   let recordingStarted = false;
+  // Whole-record live-audio state (inert unless `--audio`).
+  let liveAudioHandle: AudioCaptureHandle | null = null;
+  let liveAudioSamples: RecordingClockSyncSampleInput[] = [];
+  let liveAudioRecordStartBracket: RecordingStartBracket | null = null;
+  let liveAudioPath: string | null = null;
+  let liveAudioStopped = false;
+  let liveAudioStopResult: AudioCaptureStopResult | null = null;
+  const stopLiveAudioCapture = async (): Promise<AudioCaptureStopResult> => {
+    if (liveAudioStopResult) return liveAudioStopResult;
+    if (!liveAudioHandle) throw new HarnessError("live recording audio capture was never started");
+    liveAudioStopped = true;
+    const stopped = await liveAudioHandle.stop();
+    if (!stopped || !(stopped.bytes > 0)) {
+      throw new HarnessError(
+        `live recording audio capture produced no bytes at ${reprValue(stopped?.rawPath ?? liveAudioPath ?? "unknown")}`,
+      );
+    }
+    if (!Number.isFinite(stopped.startedAtMs)) {
+      throw new HarnessError(
+        `live recording audio capture has no parsed Pulse stream-start origin (startedAtMs=${reprValue(stopped.startedAtMs)} ` +
+          `at ${reprValue(stopped.rawPath ?? liveAudioPath ?? "unknown")}); refusing to align on ffmpeg process spawn time`,
+      );
+    }
+    liveAudioStopResult = stopped;
+    return stopped;
+  };
   const sleepFn = (ms: number): Promise<void> => sleep(ms, signal);
 
   try {
@@ -6592,14 +7772,79 @@ export async function runNativeRecordingPhase(
       );
     }
 
+    // Live player audio: start the whole-record PulseAudio capture
+    // just *before* `studio record start` (during recording there is
+    // only this one native client, so the monitor is unmixed). A
+    // startup failure fails the run clearly — audio is never silently
+    // dropped. The sidecar lives at `<out-dir>/recording-audio.raw`
+    // (root, not the export-cleaned `audio/` dir).
+    if (liveAudioEnabled) {
+      liveAudioPath = path.join(outDir, RECORDING_AUDIO_FILENAME);
+      await mkdir(path.dirname(liveAudioPath), { recursive: true });
+      const factory: AudioCaptureFactory =
+        deps.audioCaptureFactory ?? args.audioCaptureFactory ?? startPulseAudioCapture;
+      try {
+        liveAudioHandle = await factory({
+          ffmpegPath: args.ffmpegPath,
+          source: liveAudioSource as string,
+          rawPath: liveAudioPath,
+          sampleRate: DEFAULT_AUDIO_SAMPLE_RATE,
+          channels: DEFAULT_AUDIO_CHANNELS,
+          pulseServer: liveAudioPulseServer,
+          nowFn,
+        });
+      } catch (error) {
+        throw new HarnessError(
+          `live recording audio capture failed to start for source ${reprValue(liveAudioSource)} at ${reprValue(liveAudioPath)}: ${scrub(error)}`,
+        );
+      }
+      if (liveAudioHandle.rawPath) liveAudioPath = liveAudioHandle.rawPath;
+      console.error(
+        `started live recording audio capture source=${liveAudioSource} path=${liveAudioPath} started_at_ms=${liveAudioHandle.startedAtMs} ` +
+          `process_spawned_at_ms=${liveAudioHandle.processSpawnedAtMs ?? liveAudioHandle.process_spawned_at_ms ?? "unknown"}`,
+      );
+    }
+
     // ONE recording for the whole multi-biome take, started before the
     // first scene transition; segments are cut out by elapsed-ms.
+    // Bracket the start command with wall-clock reads: recording-zero
+    // occurs while it is processed, so this is an elapsed=0 interval
+    // constraint for clock sync (stored in the sync metadata).
+    const recordStartWallBeforeMs = nowFn();
     const startAnswer = await control.control(`studio record start ${RECORDING_NAME}`, 30, signal);
+    const recordStartWallAfterMs = nowFn();
     if (answerIsError(startAnswer)) {
       throw new HarnessError(`studio record start failed: ${scrub(String(startAnswer).slice(0, 500))}`);
     }
     recordingStarted = true;
-    const recordStartedAt = Date.now();
+    if (liveAudioEnabled) {
+      liveAudioRecordStartBracket = { wall_before_ms: recordStartWallBeforeMs, wall_after_ms: recordStartWallAfterMs };
+    }
+    let recordStartedAt = recordStartWallAfterMs;
+    if (liveAudioEnabled) {
+      // Clock sync: bracket `studio record status` replies with
+      // wall-clock reads and estimate recording-zero by intersecting
+      // their zero intervals with the record-start bracket and the
+      // capture stream-start lower bound (see
+      // RecordingAudioClockSync). Segment elapsed times keep using
+      // studio_record_status authoritatively; this only maps that
+      // timeline onto the capture.
+      liveAudioSamples = await sampleRecordingClockSync(control, { nowFn, signal });
+      if (liveAudioSamples.length === 0) {
+        throw new HarnessError(
+          "live recording audio clock sync failed: 'studio record status' returned no elapsed_ms to estimate recording-zero; " +
+            "--audio requires the authoritative studio_record_status elapsed time to align the sidecar",
+        );
+      }
+      recordStartedAt = estimateRecordingZeroWallMs(liveAudioSamples, {
+        lowerBoundWallMs:
+          liveAudioHandle && Number.isFinite(liveAudioHandle.startedAtMs) ? liveAudioHandle.startedAtMs : undefined,
+        recordStartBracket: liveAudioRecordStartBracket,
+      }).recording_zero_wall_ms;
+      console.error(
+        `live recording audio clock sync recording_zero_wall_ms=${recordStartedAt} samples=${liveAudioSamples.length}`,
+      );
+    }
 
     const recorded = await recordScenes(
       args,
@@ -6658,17 +7903,65 @@ export async function runNativeRecordingPhase(
       await copyFile(sourcePath, mcprPath);
     }
 
+    // Stop the whole-record capture only after `studio record stop`:
+    // the tail past the last segment is trimmed away at export, and
+    // stopping here still fails clearly (no manifest) when the
+    // recorder died early or produced no bytes.
+    let recordingAudio: RecordingAudioMetadata | null = null;
+    if (liveAudioEnabled) {
+      const stopped = await stopLiveAudioCapture();
+      const clockSync = buildRecordingAudioClockSync({
+        captureStartedAtMs: stopped.startedAtMs,
+        captureStoppedAtMs: stopped.stoppedAtMs,
+        samples: liveAudioSamples,
+        recordStartBracket: liveAudioRecordStartBracket,
+      });
+      const stoppedProcessSpawnedAtMs = stopped.processSpawnedAtMs ?? stopped.process_spawned_at_ms;
+      recordingAudio = {
+        capture_mode: LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+        source: liveAudioSource as string,
+        sample_rate: DEFAULT_AUDIO_SAMPLE_RATE,
+        channels: DEFAULT_AUDIO_CHANNELS,
+        file: RECORDING_AUDIO_FILENAME,
+        raw_path: liveAudioPath as string,
+        bytes: stopped.bytes,
+        // Parsed Pulse stream-start origin (see RecordingAudioClockSync), not spawn.
+        capture_started_at_ms: stopped.startedAtMs,
+        capture_stopped_at_ms: stopped.stoppedAtMs,
+        ...(typeof stoppedProcessSpawnedAtMs === "number" && Number.isFinite(stoppedProcessSpawnedAtMs)
+          ? { process_spawned_at_ms: stoppedProcessSpawnedAtMs }
+          : {}),
+        clock_sync: clockSync,
+      };
+      console.error(
+        `stopped live recording audio capture path=${liveAudioPath} bytes=${stopped.bytes} ` +
+          `started_at_ms=${stopped.startedAtMs} process_spawned_at_ms=${stoppedProcessSpawnedAtMs ?? "unknown"} ` +
+          `stopped_at_ms=${stopped.stoppedAtMs} capture_offset_ms=${clockSync.capture_offset_ms}`,
+      );
+    }
+
     const manifest: RecordingManifest = {
       version: 1,
       recording_name: RECORDING_NAME,
       mcpr_path: mcprPath,
       generated_at: new Date().toISOString(),
       segments,
+      ...(recordingAudio ? { recording_audio: recordingAudio } : {}),
     };
     await mkdir(path.dirname(manifestPath), { recursive: true });
     await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
 
-    return { manifest, manifestPath, mcprPath, mcprBytes: data.length, segments, sceneLogs, cleanupErrors };
+    return {
+      manifest,
+      manifestPath,
+      mcprPath,
+      mcprBytes: data.length,
+      segments,
+      sceneLogs,
+      cleanupErrors,
+      audio: recordingAudio,
+      recordingAudioPath: liveAudioEnabled ? liveAudioPath : null,
+    };
   } finally {
     // Even on error/interruption: stop a live recording, remove tagged
     // entities, clear areas/view-center, and reset the tick rate.
@@ -6679,6 +7972,19 @@ export async function runNativeRecordingPhase(
         if (!(error instanceof InterruptError)) cleanupErrors.push(`cleanup studio record stop: ${scrub(error)}`);
       }
       recordingStarted = false;
+    }
+    // Never leave the audio recorder running on error/interruption.
+    if (liveAudioHandle && !liveAudioStopped) {
+      try {
+        if (typeof liveAudioHandle.terminate === "function") {
+          liveAudioStopped = true;
+          await liveAudioHandle.terminate();
+        } else {
+          await stopLiveAudioCapture();
+        }
+      } catch (error) {
+        if (!(error instanceof InterruptError)) cleanupErrors.push(`cleanup live recording audio capture: ${scrub(error)}`);
+      }
     }
     try {
       await cleanupRecordingWorldState(args, apiCfg, cleanupErrors);
@@ -6805,39 +8111,9 @@ export interface ExportSegmentInput {
   expectedBodyPosition?: readonly number[] | number[];
   playerName?: string;
   replaySpeed: number;
-  /**
-   * Opt-in audio capture for this segment (pose mode only; rejected
-   * clearly in replay mode). When enabled a recorder is started just
-   * before `export start`, stopped after the export drains, and
-   * per-`export step 1` wall-clock timestamps are recorded for
-   * alignment (see {@link computeAudioAlignment}). Default off: no
-   * audio process is ever spawned.
-   */
-  audio?: boolean;
-  /** Alias for {@link ExportSegmentInput.audio}. */
-  audioEnabled?: boolean;
-  /** Alias for {@link ExportSegmentInput.audio}. */
-  enableAudio?: boolean;
-  /** ffmpeg binary for the capture (default `ffmpeg`). */
-  ffmpegPath?: string;
-  /** PulseAudio source to capture (default {@link DEFAULT_AUDIO_SOURCE_FALLBACK}). */
-  audioSource?: string;
-  /** Directory for the raw capture (production: `<out-dir>/audio`). */
-  audioDir?: string;
-  /** Explicit raw capture path; wins over {@link ExportSegmentInput.audioDir}. */
-  audioRawPath?: string;
-  /** Resolved PulseAudio server socket for the recorder/client env. */
-  pulseServer?: string;
-  /** Base env for the recorder process (defaults to the caller's env). */
-  audioEnv?: Record<string, string | undefined>;
-  /** Injectable capture starter (tests); defaults to {@link startPulseAudioCapture}. */
-  audioCaptureFactory?: AudioCaptureFactory;
-  /** Alias for {@link ExportSegmentInput.audioCaptureFactory}. */
-  audioCaptureStarter?: AudioCaptureFactory;
-  /** Raw capture sample rate (default 44100). */
-  audioSampleRate?: number;
-  /** Raw capture channel count (default stereo). */
-  audioChannels?: number;
+  // No audio fields: export never captures game audio. Live recording
+  // audio (the whole-record sidecar) is trimmed in the export phase
+  // on the recording timeline after all segments are exported.
 }
 
 /**
@@ -6911,38 +8187,6 @@ export function expandExportPosesWithWarmup(
 export const withExportWarmupPoses = expandExportPosesWithWarmup;
 export const buildExportPoseSequence = expandExportPosesWithWarmup;
 
-/**
- * Per-segment audio capture/alignment evidence (`--audio` only; the
- * field is absent on the result when audio is disabled). Trim/tempo
- * fields are filled once the kept frame count is known; `alignment`
- * carries the full {@link AudioAlignment} used to process the raw PCM.
- */
-export interface AudioSegmentCaptureMetadata {
-  enabled: boolean;
-  source: string;
-  raw_path: string;
-  raw_file: string;
-  capture_started_at_ms: number | null;
-  capture_stopped_at_ms: number | null;
-  bytes: number | null;
-  step_timestamps: AudioStepTimestamp[];
-  first_kept_frame_index?: number;
-  last_frame_index?: number;
-  trim_start_sec?: number;
-  trim_start_ms?: number;
-  trim_end_sec?: number;
-  trim_end_ms?: number;
-  captured_duration_sec?: number;
-  target_duration_sec?: number;
-  video_duration_sec?: number;
-  tempo?: number;
-  atempo_chain?: string[];
-  atempo_filter?: string;
-  alignment?: AudioAlignment | null;
-  error?: string | null;
-  warnings: string[];
-}
-
 export interface ExportSegmentResult {
   export_camera: ExportCameraMode;
   scene_id: string;
@@ -7008,8 +8252,6 @@ export interface ExportSegmentResult {
   proof_frame_evaluation?: ProofFrameEvaluation;
   visual_suspicious?: boolean;
   poses_sent?: number;
-  /** Audio capture evidence; present only when `--audio` was enabled for this segment. */
-  audio?: AudioSegmentCaptureMetadata;
 }
 
 export interface ExportSceneSegmentDeps extends WaitOptions {
@@ -7030,32 +8272,6 @@ export interface ExportSceneSegmentDeps extends WaitOptions {
   snapshotFrames?: () => Promise<Set<string>>;
   collectFrames?: (before: Set<string>) => Promise<string[]>;
   proofFrameAnalyzer?: (files: string[]) => ProofFrameAnalysis[];
-  /** Opt-in audio capture override (see {@link ExportSegmentInput.audio}). */
-  audio?: boolean;
-  /** Alias for {@link ExportSceneSegmentDeps.audio}. */
-  audioEnabled?: boolean;
-  /** Alias for {@link ExportSceneSegmentDeps.audio}. */
-  enableAudio?: boolean;
-  /** ffmpeg binary for the capture when the input does not set one. */
-  ffmpegPath?: string;
-  /** PulseAudio source when the input does not set one. */
-  audioSource?: string;
-  /** Raw-capture directory when the input does not set one. */
-  audioDir?: string;
-  /** Explicit raw-capture path when the input does not set one. */
-  audioRawPath?: string;
-  /** Resolved PulseAudio server socket for the recorder env. */
-  pulseServer?: string;
-  /** Base env for the recorder process. */
-  audioEnv?: Record<string, string | undefined>;
-  /** Injectable capture starter (tests); defaults to the real Pulse recorder. */
-  audioCaptureFactory?: AudioCaptureFactory;
-  /** Alias for {@link ExportSceneSegmentDeps.audioCaptureFactory}. */
-  audioCaptureStarter?: AudioCaptureFactory;
-  /** Raw capture sample rate when the input does not set one. */
-  audioSampleRate?: number;
-  /** Raw capture channel count when the input does not set one. */
-  audioChannels?: number;
 }
 
 export async function exportSceneSegment(
@@ -7151,71 +8367,7 @@ export async function exportSceneSegment(
   const logFn = deps.logFn;
   const log = (message: string): void => logExportProgress(message, logFn);
   const cmd = (line: string, timeout = 30): Promise<unknown> => trackedNativeCommand(client, line, timeout, onCommand);
-  // Opt-in audio capture state. Everything stays inert (no process, no
-  // timestamps) unless audio was explicitly enabled for this segment.
-  const audioEnabled = audioEnabledOf({
-    audio: input.audio ?? deps.audio,
-    audioEnabled: input.audioEnabled ?? deps.audioEnabled,
-    enableAudio: input.enableAudio ?? deps.enableAudio,
-  });
-  const audioNow: () => number = deps.nowFn ?? Date.now;
-  const audioStepTimestamps: AudioStepTimestamp[] = [];
-  let audioHandle: AudioCaptureHandle | null = null;
-  let audioStopped = false;
-  let audioStopResult: AudioCaptureStopResult | null = null;
-  let audioRawPath: string | undefined;
-  let audioCaptureStartedAtMs: number | undefined;
-  const stopAudioCapture = async (): Promise<AudioCaptureStopResult> => {
-    if (audioStopResult) return audioStopResult;
-    if (!audioHandle) {
-      throw new HarnessError(`audio capture for scene ${reprValue(input.sceneId)} was never started`);
-    }
-    // Mark stopped *before* awaiting so a failing stop is never retried
-    // and the recorder process can never be left running by cleanup.
-    audioStopped = true;
-    const stopped = await audioHandle.stop();
-    const bytes = typeof stopped?.bytes === "number" ? stopped.bytes : 0;
-    if (!stopped || bytes <= 0) {
-      throw new HarnessError(
-        `audio capture produced no bytes for scene ${reprValue(input.sceneId)} ` +
-          `at ${reprValue(stopped?.rawPath ?? audioRawPath ?? "unknown")}`,
-      );
-    }
-    audioStopResult = stopped;
-    if (stopped.rawPath) audioRawPath = stopped.rawPath;
-    if (audioCaptureStartedAtMs === undefined && typeof stopped.startedAtMs === "number") {
-      audioCaptureStartedAtMs = stopped.startedAtMs;
-    }
-    return stopped;
-  };
-  const attachPartialAudioMetadata = (errorText: string | null): void => {
-    if (!audioEnabled || result.audio) return;
-    const source =
-      input.audioSource ?? deps.audioSource ?? audioHandle?.source ?? DEFAULT_AUDIO_SOURCE_FALLBACK;
-    result.audio = {
-      enabled: true,
-      source,
-      raw_path: audioRawPath ?? audioHandle?.rawPath ?? "",
-      raw_file: audioRawPath ?? audioHandle?.rawPath ?? "",
-      capture_started_at_ms: audioCaptureStartedAtMs ?? audioHandle?.startedAtMs ?? audioStopResult?.startedAtMs ?? null,
-      capture_stopped_at_ms: audioStopResult?.stoppedAtMs ?? null,
-      bytes: audioStopResult?.bytes ?? null,
-      step_timestamps: [...audioStepTimestamps],
-      alignment: null,
-      error: errorText,
-      warnings: [],
-    };
-  };
   try {
-    if (audioEnabled && exportCameraMode !== "pose") {
-      throw new HarnessError(
-        `audio capture requires --export-camera pose for scene ${reprValue(input.sceneId)}: ` +
-          `replay-mode audio capture is unsupported (alignment needs per-frame export step timestamps)`,
-      );
-    }
-    if (audioEnabled) {
-      validateAudioSource(input.audioSource ?? deps.audioSource ?? DEFAULT_AUDIO_SOURCE_FALLBACK);
-    }
     // Pose mode resolves deterministic per-frame poses from the shot
     // orbit timestamps. Neither mode depends on `camera path play`
     // (or its async reply): racing it against `export step` let the
@@ -7324,62 +8476,6 @@ export async function exportSceneSegment(
     // total, discards exactly those warmup frames below, then
     // editorially trims `trimStartFrames` production frames,
     // before proof/copy/encode.
-    if (audioEnabled) {
-      // Start the recorder just before `export start` so the raw
-      // capture only spans this segment's export (plus readiness
-      // drain). Production passes audioDir=<out-dir>/audio, giving
-      // <out-dir>/audio/segment-NNN-<scene>.raw (index-unique, so
-      // colliding scene ids can never overwrite each other).
-      const artifactName = resolveSegmentExportName(input.sceneId, input.segmentIndex ?? input.segment_index);
-      const audioDir = input.audioDir ?? deps.audioDir;
-      audioRawPath =
-        input.audioRawPath ??
-        deps.audioRawPath ??
-        (audioDir ? path.join(audioDir, `segment-${artifactName}.raw`) : `segment-${artifactName}.raw`);
-      try {
-        await mkdir(path.dirname(audioRawPath), { recursive: true });
-      } catch (error) {
-        throw new HarnessError(
-          `audio capture directory for scene ${reprValue(input.sceneId)} could not be created at ${reprValue(audioRawPath)}: ${scrub(error)}`,
-        );
-      }
-      const audioEnv: Record<string, string> = {};
-      for (const [key, value] of Object.entries(input.audioEnv ?? deps.audioEnv ?? process.env)) {
-        if (value !== undefined) audioEnv[key] = value;
-      }
-      const pulseServer =
-        input.pulseServer?.trim() ||
-        deps.pulseServer?.trim() ||
-        audioEnv["PULSE_SERVER"]?.trim() ||
-        resolvePulseServer({ env: input.audioEnv ?? deps.audioEnv ?? process.env });
-      if (pulseServer) audioEnv["PULSE_SERVER"] = pulseServer;
-      delete audioEnv["HORIZON_NO_AUDIO"];
-      audioEnv["HORIZON_AUDIO"] = "1";
-      const factory: AudioCaptureFactory =
-        input.audioCaptureFactory ?? deps.audioCaptureFactory ?? input.audioCaptureStarter ?? deps.audioCaptureStarter ?? startPulseAudioCapture;
-      const captureOpts: AudioCaptureStartOptions & { ffmpegPath: string } = {
-        ffmpegPath: input.ffmpegPath ?? deps.ffmpegPath ?? "ffmpeg",
-        source: validateAudioSource(input.audioSource ?? deps.audioSource ?? DEFAULT_AUDIO_SOURCE_FALLBACK),
-        rawPath: audioRawPath,
-        sampleRate: input.audioSampleRate ?? deps.audioSampleRate,
-        channels: input.audioChannels ?? deps.audioChannels,
-        env: audioEnv,
-        pulseServer,
-        nowFn: audioNow,
-      };
-      try {
-        audioHandle = await factory(captureOpts);
-      } catch (error) {
-        throw new HarnessError(
-          `audio capture failed to start for scene ${reprValue(input.sceneId)} source ${reprValue(captureOpts.source)}: ${scrub(error)}`,
-        );
-      }
-      if (audioHandle.rawPath) audioRawPath = audioHandle.rawPath;
-      audioCaptureStartedAtMs = audioHandle.startedAtMs ?? audioNow();
-      log(
-        `[export] scene ${input.sceneId} audio capture start source=${captureOpts.source} raw_path=${audioRawPath} started_at_ms=${audioCaptureStartedAtMs}`,
-      );
-    }
     const exportStartLine =
       `export start ${exportName} --size ${Math.trunc(input.width)}x${Math.trunc(input.height)} ` +
       `--fps ${Math.trunc(input.fps)} --frames ${totalExportFrames} --hold --no-settle`;
@@ -7424,7 +8520,6 @@ export async function exportSceneSegment(
         if (posesSent % 25 === 0) {
           log(`[export] scene ${input.sceneId} posing poses_sent=${posesSent}/${poses.length}`);
         }
-        const audioStepBeforeMs = audioEnabled ? audioNow() : 0;
         await cmd("export step 1", 600);
         // After each step wait for held again before posing the next
         // frame — except that the final step never becomes held: the
@@ -7439,14 +8534,6 @@ export async function exportSceneSegment(
         // still reports any shortfall if the native export drained
         // before every requested frame was written.
         const afterStepReply = await waitForExportHeldOrIdle(client, { ...deps, onCommand, logFn });
-        if (audioEnabled) {
-          // Timestamp precision: `export step 1` only queues the
-          // frame; completion is known only now, after the held/idle
-          // wait returns (for the final drained frame too, before
-          // the break below). Record `afterMs` at completion so the
-          // audio trim ends at the last kept frame's real finish.
-          audioStepTimestamps.push({ index, beforeMs: audioStepBeforeMs, afterMs: audioNow() });
-        }
         if (!parseExportStatus(afterStepReply).held) {
           log(
             `[export] scene ${input.sceneId} export drained after step poses_sent=${posesSent}/${poses.length} status=${exportStatusSignature(afterStepReply)}`,
@@ -7459,18 +8546,6 @@ export async function exportSceneSegment(
     // Wait for the drained completion/idle state, which is distinct
     // from the intermediate held state (pose mode) above.
     await waitForExportIdle(client, { ...deps, onCommand, logFn });
-
-    if (audioEnabled) {
-      // Stop after the drain/idle wait: the raw file then spans the
-      // whole export; trimming to the kept frames happens below via
-      // the step timestamps (audio after the last kept frame is cut).
-      // A recorder that produced no bytes fails the segment here
-      // instead of silently omitting audio downstream.
-      const stopped = await stopAudioCapture();
-      log(
-        `[export] scene ${input.sceneId} audio capture stop raw_path=${stopped.rawPath} bytes=${stopped.bytes} started_at_ms=${stopped.startedAtMs} stopped_at_ms=${stopped.stoppedAtMs}`,
-      );
-    }
 
     const collected = deps.collectFrames ? await deps.collectFrames(before) : [];
     const collectedSorted = sortFrameFiles(collected);
@@ -7532,70 +8607,6 @@ export async function exportSceneSegment(
       // frames still encode; overall verdict reflects it via `error`.
       result.passed = false;
     }
-    if (audioEnabled) {
-      const audioSource = validateAudioSource(input.audioSource ?? deps.audioSource ?? audioHandle?.source ?? DEFAULT_AUDIO_SOURCE_FALLBACK);
-      const stoppedAudio = audioStopResult as AudioCaptureStopResult | null;
-      try {
-        if (!stoppedAudio) {
-          throw new HarnessError(`audio capture for scene ${reprValue(input.sceneId)} was not stopped after the export drain`);
-        }
-        const alignment = computeAudioAlignment({
-          captureStartedAtMs: audioCaptureStartedAtMs ?? stoppedAudio.startedAtMs ?? audioHandle?.startedAtMs ?? 0,
-          stepTimestamps: audioStepTimestamps,
-          warmupFrames,
-          trimStartFrames,
-          framesFound: result.frames_found,
-          fps: input.fps,
-          sampleRate: input.audioSampleRate ?? deps.audioSampleRate,
-          channels: input.audioChannels ?? deps.audioChannels,
-        });
-        result.audio = {
-          enabled: true,
-          source: audioSource,
-          raw_path: audioRawPath ?? stoppedAudio.rawPath,
-          raw_file: audioRawPath ?? stoppedAudio.rawPath,
-          capture_started_at_ms: audioCaptureStartedAtMs ?? stoppedAudio.startedAtMs,
-          capture_stopped_at_ms: stoppedAudio.stoppedAtMs,
-          bytes: stoppedAudio.bytes,
-          step_timestamps: [...audioStepTimestamps],
-          first_kept_frame_index: alignment.firstKeptFrameIndex,
-          last_frame_index: alignment.lastFrameIndex,
-          trim_start_sec: alignment.trimStartSec,
-          trim_start_ms: Math.round(alignment.trimStartSec * 1000),
-          trim_end_sec: alignment.trimEndSec,
-          trim_end_ms: Math.round(alignment.trimEndSec * 1000),
-          captured_duration_sec: alignment.capturedDurationSec,
-          target_duration_sec: alignment.targetDurationSec,
-          video_duration_sec: alignment.videoDurationSec,
-          tempo: alignment.tempo,
-          atempo_chain: [...alignment.atempoChain],
-          atempo_filter: alignment.atempoFilter,
-          alignment,
-          error: null,
-          warnings: [],
-        };
-        log(
-          `[export] scene ${input.sceneId} audio alignment trim_start_s=${alignment.trimStartSec.toFixed(3)} trim_end_s=${alignment.trimEndSec.toFixed(3)} captured_s=${alignment.capturedDurationSec.toFixed(3)} target_s=${alignment.targetDurationSec.toFixed(3)} tempo=${alignment.tempo.toFixed(6)} atempo=${alignment.atempoFilter}`,
-        );
-      } catch (error) {
-        const message = `audio alignment failed for scene ${reprValue(input.sceneId)}: ${scrub(error)}`;
-        result.audio = {
-          enabled: true,
-          source: audioSource,
-          raw_path: audioRawPath ?? stoppedAudio?.rawPath ?? audioHandle?.rawPath ?? "",
-          raw_file: audioRawPath ?? stoppedAudio?.rawPath ?? audioHandle?.rawPath ?? "",
-          capture_started_at_ms: audioCaptureStartedAtMs ?? stoppedAudio?.startedAtMs ?? null,
-          capture_stopped_at_ms: stoppedAudio?.stoppedAtMs ?? null,
-          bytes: stoppedAudio?.bytes ?? null,
-          step_timestamps: [...audioStepTimestamps],
-          alignment: null,
-          error: message,
-          warnings: [],
-        };
-        result.error = result.error ? `${result.error}; ${message}` : message;
-        result.passed = false;
-      }
-    }
     // Visual proof-frame validation on the POST-TRIM kept frames
     // only (warmup head and editorial trim were discarded above):
     // analyze first/middle/last frames and fail the segment when
@@ -7645,28 +8656,11 @@ export async function exportSceneSegment(
       `[export] scene ${input.sceneId} done seek_ms=${result.seek_ms} capture_seek_ms=${result.capture_seek_ms} warmup_shift_ms=${result.warmup_shift_ms} frames_found=${result.frames_found} frames_requested=${keptFrames} warmup_ms=${warmupMs} warmup_frames=${warmupFrames} frames_discarded=${result.frames_discarded} trim_start_ms=${trimStartMs} trim_start_frames=${trimStartFrames} frames_trimmed=${result.frames_trimmed} frames_collected_total=${result.frames_collected_total} frames_exported_total=${result.frames_exported_total} passed=${result.passed} poses_sent=${result.poses_sent ?? 0}${result.error ? ` error=${scrub(result.error).slice(0, 300)}` : ""}`,
     );
   } catch (error) {
-    // Never leave a recorder running: stop it best-effort on any
-    // failure/interrupt, surfacing a stop failure alongside (not
-    // instead of) the original error.
-    let audioCleanupError: string | null = null;
-    if (audioEnabled && audioHandle && !audioStopped) {
-      try {
-        await stopAudioCapture();
-      } catch (stopError) {
-        audioCleanupError = `audio recorder cleanup stop failed: ${scrub(stopError)}`;
-      }
-    }
-    if (audioEnabled) {
-      attachPartialAudioMetadata(audioCleanupError ?? scrub(error));
-      if (result.audio && audioCleanupError) {
-        result.audio.error = result.audio.error ? `${result.audio.error}; ${audioCleanupError}` : audioCleanupError;
-      }
-    }
     if (error instanceof InterruptError) {
       log(`[export] scene ${input.sceneId} aborted frames_found=${result.frames_found}`);
       throw error;
     }
-    result.error = audioCleanupError ? `${scrub(error)}; ${audioCleanupError}` : scrub(error);
+    result.error = scrub(error);
     result.passed = false;
     log(
       `[export] scene ${input.sceneId} failed seek_ms=${result.seek_ms} capture_seek_ms=${result.capture_seek_ms} warmup_shift_ms=${result.warmup_shift_ms} frames_found=${result.frames_found} frames_requested=${keptFrames} warmup_ms=${warmupMs} warmup_frames=${warmupFrames} frames_discarded=${result.frames_discarded} trim_start_ms=${trimStartMs} trim_start_frames=${trimStartFrames} frames_trimmed=${result.frames_trimmed} frames_collected_total=${result.frames_collected_total} frames_exported_total=${result.frames_exported_total} error=${scrub(result.error).slice(0, 500)}`,
@@ -7777,6 +8771,27 @@ async function runExportPhase(
     manifestPath: canonicalPath(args.manifest),
   });
   await mkdir(outDir, { recursive: true });
+  // Live recording audio (`--audio`): export captures nothing. Before
+  // creating scratch dirs or launching the (silent) export client,
+  // require the matching whole-record sidecar + manifest clock sync
+  // and fail clearly here rather than after a long export.
+  const audioOptions = validateAudioExportOptions({
+    audioEnabled: audioEnabledOf(args),
+    audioSource: args.audioSource,
+    audioBitrate: args.audioBitrate,
+    exportCamera: exportCameraModeOf(args),
+    recorder: recorderModeOf(args),
+    skipRecord: Boolean(args.skipRecord),
+  });
+  const liveAudio = audioOptions.enabled
+    ? await assertRecordingAudioSidecarForExport({
+        outDir,
+        manifestPath: canonicalPath(args.manifest),
+        mcprPath: mcprCanonical,
+        manifest,
+      })
+    : null;
+  const audioPulseServer = liveAudio ? resolvePulseServer({ env: process.env }) : undefined;
   const scratchRoot = await mkdtemp(path.join(outDir, ".native-scratch-"));
   const gameDir = path.join(scratchRoot, "game");
   const homeDir = path.join(scratchRoot, "home");
@@ -7789,21 +8804,6 @@ async function runExportPhase(
     socketPath = path.join(shortRoot, "c.sock");
   }
 
-  // Opt-in audio (`--audio`, pose export only): resolve the source
-  // (`pactl get-default-source`, fallback `devin_output.monitor`) and
-  // the PulseAudio server socket before launching the export client,
-  // so a bad source/server fails here rather than after a long export.
-  const audioOptions = validateAudioExportOptions({
-    audioEnabled: audioEnabledOf(args),
-    audioSource: args.audioSource,
-    audioBitrate: args.audioBitrate,
-    exportCamera: exportCameraModeOf(args),
-  });
-  const audioSource = audioOptions.enabled
-    ? await resolveAudioSource({ audioSource: args.audioSource, runner })
-    : undefined;
-  const audioPulseServer = audioOptions.enabled ? resolvePulseServer({ env: process.env }) : undefined;
-
   const launch = buildNativeClientCommand({
     binary: canonicalPath(args.horizonClient),
     gameDir,
@@ -7811,8 +8811,9 @@ async function runExportPhase(
     resourcesDir: canonicalPath(args.horizonResources),
     socketPath,
     extraArgs: args.horizonArgs,
-    audio: audioOptions.enabled,
-    pulseServer: audioPulseServer,
+    // Export playback is silent: game audio exists only in the live
+    // recording sidecar trimmed below.
+    audio: false,
   });
   const proc = new NativeClientProcess(launch.cmd, launch.cwd, launch.env);
   console.error(`started ${proc.label} (pid ${proc.pid})`);
@@ -7919,19 +8920,6 @@ async function runExportPhase(
           vantage: scene.vantage,
           playerName: args.name,
           replaySpeed: Number(shot.replay_speed ?? shotDefaults.replay_speed ?? 1),
-          // Opt-in audio: raw captures land in <out-dir>/audio/ as
-          // segment-NNN-<scene>.raw (see exportSceneSegment); the
-          // default PulseAudio recorder is used here (injectable via
-          // exportSceneSegment deps for tests).
-          ...(audioOptions.enabled
-            ? {
-                audio: true,
-                ffmpegPath: args.ffmpegPath,
-                audioSource,
-                audioDir,
-                pulseServer: audioPulseServer,
-              }
-            : {}),
         },
         {
           sleepFn,
@@ -7969,40 +8957,55 @@ async function runExportPhase(
       throw new HarnessError(`native export produced no frames for any segment (${failed.map((s) => `${s.scene_id}: ${s.error}`).join("; ")})`);
     }
 
-    // Opt-in audio: validate every segment's capture, trim/tempo each
-    // raw file to its kept frames, and concatenate in scene order.
-    // Any missing/empty/failed capture fails the export here — the
-    // MP4 is never silently encoded without the requested audio.
+    // Live recording audio: trim the whole-record sidecar at each
+    // segment's kept-frame recording interval (warmup never shifts
+    // production audio; `trim_start_ms` does, via its frame count),
+    // pad only an exact-duration tail if the capture ends short,
+    // concatenate, and mux AAC below. No audio is captured during
+    // export and nothing is tempo-adjusted; any trim failure aborts
+    // the encode instead of silently omitting the requested track.
     let audioOutcome: AudioOutcome | null = null;
-    if (audioOptions.enabled) {
+    if (audioOptions.enabled && liveAudio) {
       const processingInputs: AudioSegmentProcessingInput[] = [];
       for (let segmentIndex = 0; segmentIndex < segmentResults.length; segmentIndex += 1) {
         const segResult = segmentResults[segmentIndex] as ExportSegmentResult;
-        const segAudio = segResult.audio;
-        if (!segAudio || segAudio.error || !segAudio.raw_path || (segAudio.bytes ?? 0) <= 0 || !segAudio.alignment) {
+        const manifestSegment = manifest.segments[segmentIndex] as RecordingSegment;
+        const artifactName = segmentArtifactName(segResult.scene_id, segmentIndex);
+        let trim: LiveRecordingAudioTrim;
+        try {
+          trim = computeLiveRecordingAudioTrim({
+            segmentStartMs: Number(manifestSegment.start_ms),
+            trimStartFrames: segResult.trim_start_frames,
+            framesFound: segResult.frame_files.length,
+            fps: resolved.fps,
+            recordingAudio: liveAudio.metadata,
+            captureBytes: liveAudio.bytes,
+          });
+        } catch (error) {
           throw new HarnessError(
-            `audio capture failed for scene ${reprValue(segResult.scene_id)} segment ${segmentIndex}: ` +
-              `${segAudio?.error ?? "missing audio capture metadata"}; --audio was requested, so the export fails ` +
-              `instead of silently omitting the audio track`,
+            `live recording audio trim failed for scene ${reprValue(segResult.scene_id)} segment ${segmentIndex}: ${scrub(error)}; ` +
+              `--audio was requested, so the export fails instead of silently omitting the audio track`,
           );
         }
-        const artifactName = segmentArtifactName(segResult.scene_id, segmentIndex);
         processingInputs.push({
           sceneId: segResult.scene_id,
           segmentIndex,
           artifactName,
-          source: segAudio.source,
-          rawPath: segAudio.raw_path,
+          source: liveAudio.metadata.source,
+          rawPath: liveAudio.sidecarPath,
           processedPath: path.join(audioDir, `segment-${artifactName}.wav`),
-          captureStartedAtMs: segAudio.capture_started_at_ms,
-          captureStoppedAtMs: segAudio.capture_stopped_at_ms,
-          bytes: segAudio.bytes,
-          alignment: segAudio.alignment,
+          captureStartedAtMs: liveAudio.metadata.capture_started_at_ms,
+          captureStoppedAtMs: liveAudio.metadata.capture_stopped_at_ms,
+          bytes: liveAudio.bytes,
+          trim,
         });
+        logExport(
+          `[export] scene ${segResult.scene_id} live audio trim recording_ms=${Math.round(trim.recordingStartMs)}..${Math.round(trim.recordingEndMs)} capture_s=${trim.trimStartSec.toFixed(3)}..${trim.trimEndSec.toFixed(3)} target_s=${trim.targetDurationSec.toFixed(3)} padded_s=${trim.paddedSec.toFixed(3)}`,
+        );
       }
       const combinedPath = path.join(audioDir, "combined.wav");
       logExport(
-        `[export] audio processing start source=${audioSource} bitrate=${audioOptions.bitrate} segments=${processingInputs.length} combined_path=${combinedPath}`,
+        `[export] audio processing start capture_mode=${LIVE_RECORDING_AUDIO_CAPTURE_MODE} source=${liveAudio.metadata.source} bitrate=${audioOptions.bitrate} segments=${processingInputs.length} sidecar=${liveAudio.sidecarPath} combined_path=${combinedPath}`,
       );
       audioOutcome = await processAudioSegments(runner, {
         ffmpegPath: args.ffmpegPath,
@@ -8010,6 +9013,8 @@ async function runExportPhase(
         combinedPath,
         bitrate: audioOptions.bitrate,
         pulseServer: audioPulseServer ?? null,
+        clockSync: liveAudio.metadata.clock_sync,
+        recordingAudio: liveAudio.metadata,
       });
       for (const warning of audioOutcome.warnings) {
         logExport(`[export] audio warning ${warning}`);
@@ -8131,9 +9136,10 @@ export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
   if (skipRecord && recordOnly) throw new UsageError("--skip-record and --record-only cannot be combined");
   const recorder = parseRecorderMode(optString(parsed, "recorder"));
   const exportCamera = parseExportCameraMode(optString(parsed, "export-camera"));
-  // Opt-in audio (default off): `--audio`/`--no-audio` conflict, the
-  // source/bitrate options require `--audio`, and capture requires
-  // pose-mode export (never `--record-only`, never replay mode).
+  // Opt-in live audio (default off): `--audio`/`--no-audio` conflict,
+  // the source/bitrate options require `--audio`, and a fresh browser
+  // recording is rejected (native recorder only; `--skip-record`
+  // reusing a native sidecar and `--record-only` are both allowed).
   const audioFlag = optBool(parsed, "audio");
   const noAudioFlag = optBool(parsed, "no-audio");
   if (audioFlag && noAudioFlag) throw new UsageError("--audio and --no-audio cannot be combined");
@@ -8151,6 +9157,8 @@ export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
     audioBitrate: audioBitrateRaw,
     exportCamera,
     recordOnly,
+    recorder,
+    skipRecord,
   });
   // Discarded warmup head (default 2000ms, cap 10000ms): parsed as a
   // float first so `abc` is a clear usage error, then validated as a
@@ -8244,6 +9252,7 @@ export async function run(
     skip_record: Boolean(args.skipRecord),
     record_only: Boolean(args.recordOnly),
     audio_enabled: audioEnabledOf(args),
+    audio_capture_mode: audioEnabledOf(args) ? LIVE_RECORDING_AUDIO_CAPTURE_MODE : null,
     audio_source: args.audioSource ?? null,
     audio_bitrate: (() => {
       try {
@@ -8254,6 +9263,7 @@ export async function run(
     })(),
     audio: {
       enabled: audioEnabledOf(args),
+      capture_mode: audioEnabledOf(args) ? LIVE_RECORDING_AUDIO_CAPTURE_MODE : null,
       source: args.audioSource ?? null,
       bitrate: (() => {
         try {
@@ -8262,6 +9272,11 @@ export async function run(
           return DEFAULT_AUDIO_BITRATE;
         }
       })(),
+      sample_rate: DEFAULT_AUDIO_SAMPLE_RATE,
+      channels: DEFAULT_AUDIO_CHANNELS,
+      recording_audio_path: audioEnabledOf(args) ? path.join(outDir, RECORDING_AUDIO_FILENAME) : null,
+      sidecar_path: audioEnabledOf(args) ? path.join(outDir, RECORDING_AUDIO_FILENAME) : null,
+      clock_sync: null,
       segments: [] as unknown[],
       files: [] as string[],
       warnings: [] as string[],
@@ -8274,13 +9289,15 @@ export async function run(
   try {
     await mkdir(outDir, { recursive: true });
     // Manual (non-CLI) callers get the same early audio validation as
-    // parseCinematicVideoArgs: pose-mode export only, never record-only.
+    // parseCinematicVideoArgs: native live recording only.
     validateAudioExportOptions({
       audioEnabled: audioEnabledOf(args),
       audioSource: args.audioSource,
       audioBitrate: args.audioBitrate,
       exportCamera: exportCameraModeOf(args),
       recordOnly: Boolean(args.recordOnly),
+      recorder: recorderModeOf(args),
+      skipRecord: Boolean(args.skipRecord),
     });
     if (!args.skipRecord && !args.server.includes(":")) {
       throw new HarnessError(`--server must be HOST:PORT, got ${reprValue(args.server)}`);
@@ -8347,7 +9364,9 @@ export async function run(
       const outcome =
         recorderModeOf(args) === "browser"
           ? await runBrowserRecordingPhase(args, sceneConfig.scenes, shots, resolved.fps, signal)
-          : await runNativeRecordingPhase(args, sceneConfig.scenes, shots, resolved.fps, signal);
+          : await runNativeRecordingPhase(args, sceneConfig.scenes, shots, resolved.fps, signal, {
+              commandRunner: runner,
+            });
       manifest = outcome.manifest;
       summary["recording"] = {
         mcpr_path: outcome.mcprPath,
@@ -8356,7 +9375,29 @@ export async function run(
         segments: outcome.segments,
         scene_logs: outcome.sceneLogs,
         cleanup_errors: outcome.cleanupErrors,
+        recording_audio: outcome.audio,
+        recording_audio_path: outcome.recordingAudioPath,
       };
+      if (outcome.audio) {
+        // Live sidecar evidence (also the final audio summary shape
+        // for --record-only runs, which never reach export).
+        summary["audio"] = {
+          enabled: true,
+          capture_mode: outcome.audio.capture_mode,
+          source: outcome.audio.source,
+          bitrate: audioBitrateOf(args),
+          sample_rate: outcome.audio.sample_rate,
+          channels: outcome.audio.channels,
+          recording_audio_path: outcome.recordingAudioPath,
+          sidecar_path: outcome.recordingAudioPath,
+          clock_sync: outcome.audio.clock_sync,
+          recording_audio: outcome.audio,
+          segments: [] as unknown[],
+          files: outcome.recordingAudioPath ? [outcome.recordingAudioPath] : [],
+          warnings: [] as string[],
+        };
+        summary["audio_source"] = outcome.audio.source;
+      }
       summary["manifest_path"] = outcome.manifestPath;
       summary["mcpr_path"] = outcome.mcprPath;
     } else {
@@ -8378,12 +9419,47 @@ export async function run(
       const mcprBytes = await readFile(mcprPath);
       await validateMcpr(mcprBytes);
       manifest = { ...manifest, mcpr_path: mcprPath };
+      // `--skip-record --audio` reuses a recording only when its
+      // matching live sidecar + clock-sync metadata are present;
+      // otherwise fail here clearly (re-record with --audio) instead
+      // of falling back to the removed export-stepped capture.
+      let skippedAudioPath: string | null = null;
+      if (audioEnabledOf(args)) {
+        const liveAudio = await assertRecordingAudioSidecarForExport({
+          outDir,
+          manifestPath,
+          mcprPath,
+          manifest,
+        });
+        skippedAudioPath = liveAudio.sidecarPath;
+        // Propagate the recomputed (interval-intersection) metadata
+        // so summary/export use it instead of any stale stored offset.
+        manifest = { ...manifest, recording_audio: liveAudio.metadata };
+        summary["audio"] = {
+          enabled: true,
+          capture_mode: liveAudio.metadata.capture_mode,
+          source: liveAudio.metadata.source,
+          bitrate: audioBitrateOf(args),
+          sample_rate: liveAudio.metadata.sample_rate,
+          channels: liveAudio.metadata.channels,
+          recording_audio_path: skippedAudioPath,
+          sidecar_path: skippedAudioPath,
+          clock_sync: liveAudio.metadata.clock_sync,
+          recording_audio: liveAudio.metadata,
+          segments: [] as unknown[],
+          files: [skippedAudioPath],
+          warnings: [] as string[],
+        };
+        summary["audio_source"] = liveAudio.metadata.source;
+      }
       summary["recording"] = {
         skipped: true,
         mcpr_path: mcprPath,
         mcpr_bytes: mcprBytes.length,
         manifest_path: manifestPath,
         segments: manifest.segments,
+        recording_audio: manifest.recording_audio ?? null,
+        recording_audio_path: skippedAudioPath,
       };
       summary["manifest_path"] = manifestPath;
       summary["mcpr_path"] = mcprPath;
@@ -8418,12 +9494,14 @@ export async function run(
         cleanup_errors: exportOutcome.cleanupErrors,
         audio: exportOutcome.audio,
         audio_enabled: exportOutcome.audioEnabled,
+        audio_capture_mode: exportOutcome.audio?.capture_mode ?? null,
         audio_path: exportOutcome.audioPath,
         audio_duration_sec: exportOutcome.audioDurationSec,
         audio_warnings: exportOutcome.audioWarnings,
       };
       summary["audio"] = exportOutcome.audio ?? {
         enabled: false,
+        capture_mode: null,
         source: args.audioSource ?? null,
         bitrate: audioBitrateOf(args),
         segments: [],
@@ -8431,6 +9509,7 @@ export async function run(
         warnings: [],
       };
       summary["audio_enabled"] = exportOutcome.audioEnabled;
+      summary["audio_capture_mode"] = exportOutcome.audio?.capture_mode ?? null;
       summary["audio_source"] = exportOutcome.audio?.source ?? args.audioSource ?? null;
       summary["audio_bitrate"] = exportOutcome.audio?.bitrate ?? audioBitrateOf(args);
       summary["audio_path"] = exportOutcome.audioPath;

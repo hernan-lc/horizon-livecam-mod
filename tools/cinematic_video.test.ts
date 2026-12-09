@@ -26,7 +26,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as cp from "./cinematic_video.ts";
 import { validateSceneConfig, yawPitchTowards, type Scene } from "./cinematic_probe.ts";
-import { answerIsError, HarnessError } from "./validate_browser_recording.ts";
+import { answerIsError, HarnessError, InterruptError } from "./validate_browser_recording.ts";
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -196,14 +196,15 @@ describe("server camera path generation & tick-rate compensation", () => {
     // 4s shot at the default 250ms interval: 0,250,...,4000ms = 17 points.
     const points = cp.generateServerCameraPath(baseShot(), CENTER);
     expect(points).toHaveLength(17);
-    // Angle 0: (10, 80, 0) aiming at center -> yaw 90, pitch 45.
-    expect(points[0]).toEqual([10, 80, 0, 90, 45]);
-    // Angle 90: (0, 80, 10) -> yaw 180, pitch 45.
-    expect(points[16]).toEqual([0, 80, 10, 180, 45]);
+    // Angle 0: eye (10, 80, 0) aiming at center -> yaw 90, pitch 45.
+    // Server points are body/feet positions: eye Y 80 - 1.62 = 78.38.
+    expect(points[0]).toEqual([10, 78.38, 0, 90, 45]);
+    // Angle 90: eye (0, 80, 10) -> yaw 180, pitch 45 (body Y 78.38).
+    expect(points[16]).toEqual([0, 78.38, 10, 180, 45]);
     // Midpoint t=0.5 (2000ms): angle 45, radius/height still 10.
     const mid = points[8] as cp.ServerCameraPathPoint;
     expect(mid[0]).toBeCloseTo(7.07, 2);
-    expect(mid[1]).toBe(80);
+    expect(mid[1]).toBe(78.38);
     expect(mid[2]).toBeCloseTo(7.07, 2);
     expect(mid[3]).toBe(135);
     expect(mid[4]).toBe(45);
@@ -225,18 +226,19 @@ describe("server camera path generation & tick-rate compensation", () => {
     const ragged = cp.generateServerCameraPath(baseShot({ record_seconds: 4.1 }), CENTER);
     expect(ragged).toHaveLength(18);
     const finalPose = cp.computeOrbitPose(baseShot({ record_seconds: 4.1 }), CENTER, 1);
-    expect(ragged[17]).toEqual([finalPose.x, finalPose.y, finalPose.z, finalPose.yaw, finalPose.pitch]);
+    // Server point is the eye pose converted to body/feet (Y - 1.62).
+    expect(ragged[17]).toEqual([finalPose.x, finalPose.y - cp.PLAYER_EYE_HEIGHT, finalPose.z, finalPose.yaw, finalPose.pitch]);
     // 100ms is shorter than one interval: start + exact endpoint only.
     const tiny = cp.generateServerCameraPath(baseShot({ record_seconds: 0.1 }), CENTER);
     expect(tiny).toHaveLength(2);
-    expect(tiny[0]).toEqual([10, 80, 0, 90, 45]);
+    expect(tiny[0]).toEqual([10, 78.38, 0, 90, 45]);
   });
 
   test("very long shots are capped at the 1024-point server limit with the endpoint kept", () => {
     const points = cp.generateServerCameraPath(baseShot({ record_seconds: 600 }), CENTER);
     expect(points).toHaveLength(1024);
-    expect(points[0]).toEqual([10, 80, 0, 90, 45]);
-    expect(points[1023]).toEqual([0, 80, 10, 180, 45]);
+    expect(points[0]).toEqual([10, 78.38, 0, 90, 45]);
+    expect(points[1023]).toEqual([0, 78.38, 10, 180, 45]);
   });
 
   test("roll/fov are not baked into server points, and a bad interval is rejected", () => {
@@ -268,8 +270,9 @@ describe("server camera path generation & tick-rate compensation", () => {
     expect(points).toHaveLength(29); // 7000/250 + 1
     // Village tick-rate math is unchanged by the pre-roll: a 7000ms
     // wall shot at tick rate 80 is still sent as 28000ms, and the
-    // sent points still start at the t=0 orbit pose.
-    expect(points[0]).toEqual([10, 80, 0, 90, 45]);
+    // sent points still start at the t=0 orbit pose — converted from
+    // eye (10, 80, 0) to body/feet (10, 78.38, 0).
+    expect(points[0]).toEqual([10, 78.38, 0, 90, 45]);
     const poseAtPreroll = cp.orbitPoseAtTimeMs(shot, CENTER, cp.CAMERA_PATH_PREROLL_MS);
     expect(metadata).toEqual({
       wall_duration_ms: 7000,
@@ -278,7 +281,8 @@ describe("server camera path generation & tick-rate compensation", () => {
       sample_interval_ms: 250,
       point_count: 29,
       preroll_ms: cp.CAMERA_PATH_PREROLL_MS,
-      start_pose: [poseAtPreroll.x, poseAtPreroll.y, poseAtPreroll.z, poseAtPreroll.yaw, poseAtPreroll.pitch],
+      start_pose: [poseAtPreroll.x, poseAtPreroll.y - cp.PLAYER_EYE_HEIGHT, poseAtPreroll.z, poseAtPreroll.yaw, poseAtPreroll.pitch],
+      player_eye_height: cp.PLAYER_EYE_HEIGHT,
     });
     // start_pose is the pose at the pre-roll time, not the t=0 point:
     // the orbit has already moved by 200ms of the 90-degree sweep.
@@ -297,11 +301,11 @@ describe("server camera path generation & tick-rate compensation", () => {
     const { points, metadata } = cp.buildServerCameraPath(shot, CENTER);
     // 200ms into a 4s shot: t=0.05, angle = 90deg * 0.05 = 4.5deg,
     // radius/height still 10 -> x = 10*cos(4.5deg), z = 10*sin(4.5deg),
-    // y = 80, yaw = 90 + 4.5 = 94.5 (aimed at center), pitch 45.
+    // eye y = 80 so body start_pose y = 78.38, yaw = 94.5, pitch 45.
     const angleRad = (4.5 * Math.PI) / 180;
     expect(metadata.preroll_ms).toBe(200);
     expect(metadata.start_pose[0]).toBeCloseTo(10 * Math.cos(angleRad), 2);
-    expect(metadata.start_pose[1]).toBe(80);
+    expect(metadata.start_pose[1]).toBe(78.38);
     expect(metadata.start_pose[2]).toBeCloseTo(10 * Math.sin(angleRad), 2);
     expect(metadata.start_pose[3]).toBeCloseTo(94.5, 1);
     expect(metadata.start_pose[4]).toBe(45);
@@ -338,6 +342,31 @@ describe("server camera path generation & tick-rate compensation", () => {
     expect(cp.buildServerCameraPath(barely, CENTER).metadata.preroll_ms).toBe(200);
     expect(cp.shotHoldMsAfterPreroll(barely)).toBe(50);
     expect(() => cp.validateShotConfig({ shots: [barely] })).not.toThrow();
+  });
+
+  test("eye height converts server path points to body/feet, never export poses or sound cues", () => {
+    expect(cp.PLAYER_EYE_HEIGHT).toBe(1.62);
+    expect(cp.eyePositionToPlayerBodyPosition([10, 80, 0])).toEqual([10, 78.38, 0]);
+    expect(cp.cameraEyeToPlayerBodyPoint([10, 80, 0, 90, 45])).toEqual([10, 78.38, 0, 90, 45]);
+    expect(cp.eyeYToPlayerBodyY(80)).toBe(78.38);
+    expect(() => cp.eyePositionToPlayerBodyPosition([10, Number.NaN, 0])).toThrow(/eye position/);
+    const shot = baseShot();
+    // Server path: body/feet (orbit eye Y 80 -> 78.38 on every point).
+    const { points, metadata } = cp.buildServerCameraPath(shot, CENTER);
+    for (const point of points) expect(point[1]).toBe(78.38);
+    expect(metadata.start_pose[1]).toBe(78.38);
+    expect(metadata.player_eye_height).toBe(1.62);
+    // Export camera poses stay at eye/camera positions (unchanged).
+    const exportPoses = cp.generateShotFramePoses(shot, CENTER, 3, 8);
+    expect(exportPoses[0]).toMatchObject({ x: 10, y: 80, z: 0, yaw: 90, pitch: 45 });
+    expect(cp.computeOrbitPose(shot, CENTER, 0).y).toBe(80);
+    // Sound cue positions are world positions: never eye-converted.
+    const cue = cp.buildPlaysoundCommand(
+      { sound: "minecraft:entity.wolf.ambient", source: "master", target: "CameraBot", pos: [1, 80, 3], volume: 1 },
+      {},
+    );
+    expect(cue).toContain(" 1 80 3 1 ");
+    expect(cue).not.toContain("78.38");
   });
 });
 
@@ -4825,9 +4854,11 @@ describe("native recording scene sequencing (fake clients)", () => {
       sample_interval_ms: 250,
       point_count: 21,
       preroll_ms: cp.CAMERA_PATH_PREROLL_MS,
-      start_pose: [poseAtPreroll.x, poseAtPreroll.y, poseAtPreroll.z, poseAtPreroll.yaw, poseAtPreroll.pitch],
+      // Body/feet start pose: eye Y minus PLAYER_EYE_HEIGHT (1.62).
+      start_pose: [poseAtPreroll.x, poseAtPreroll.y - cp.PLAYER_EYE_HEIGHT, poseAtPreroll.z, poseAtPreroll.yaw, poseAtPreroll.pitch],
+      player_eye_height: cp.PLAYER_EYE_HEIGHT,
     });
-    expect(result.segments[0]?.camera_path?.start_pose).not.toEqual([10, 80, 0, 90, 45]);
+    expect(result.segments[0]?.camera_path?.start_pose).not.toEqual([10, 78.38, 0, 90, 45]);
     expect(result.sceneLogs[0]?.["loaded"]).toEqual({ passed: true });
     expect(result.cleanupErrors).toEqual([]);
 
@@ -4858,10 +4889,10 @@ describe("native recording scene sequencing (fake clients)", () => {
     expect(pathBody.player).toBe("CameraBot");
     expect(pathBody.duration_ms).toBe(20000); // 5000ms wall * tick_rate 80 / 20
     expect(pathBody.points).toHaveLength(21);
-    // Sent points still start at t=0: only the segment-start capture
-    // is delayed by the pre-roll, the path itself is unchanged.
-    expect(pathBody.points[0]).toEqual([10, 80, 0, 90, 45]);
-    expect(pathBody.points[20]).toEqual([0, 80, 10, 180, 45]);
+    // Sent points still start at t=0 (as body/feet: eye Y 80 - 1.62):
+    // only the segment-start capture is delayed by the pre-roll.
+    expect(pathBody.points[0]).toEqual([10, 78.38, 0, 90, 45]);
+    expect(pathBody.points[20]).toEqual([0, 78.38, 10, 180, 45]);
     for (const point of pathBody.points) {
       expect(point).toHaveLength(5);
       expect(point[4]).toBeGreaterThanOrEqual(-90);
@@ -5283,18 +5314,25 @@ describe("opt-in audio: CLI parsing & validation", () => {
     expect(() => cp.validateAudioSource("has space")).toThrow(/--audio-source/);
   });
 
-  test("--audio is rejected in replay mode (default and explicit) and with --record-only", () => {
-    // Default export camera is replay, so bare --audio must fail clearly.
-    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio"]))
-      .toThrow(/--audio requires --export-camera pose.*replay-mode audio capture is unsupported/s);
-    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "replay"]))
-      .toThrow(/--audio requires --export-camera pose/);
-    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "pose", "--record-only"]))
-      .toThrow(/--audio cannot be combined with --record-only/);
-    expect(() => cp.validateAudioExportOptions({ audioEnabled: true, exportCamera: "replay" }))
-      .toThrow(/--export-camera pose/);
-    expect(cp.validateAudioExportOptions({ audioEnabled: true, exportCamera: "pose" }))
+  test("--audio is live recording audio: any export camera and --record-only are fine, browser recording is not", () => {
+    // Audio no longer depends on export mode (export only trims the
+    // sidecar), so bare --audio (default replay export) is allowed.
+    expect(cp.parseCinematicVideoArgs([...FULL, "--audio"]).audioEnabled).toBe(true);
+    expect(cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "replay"]).audioEnabled).toBe(true);
+    // --record-only records the live sidecar + manifest for later export.
+    expect(cp.parseCinematicVideoArgs([...FULL, "--audio", "--record-only"]).audioEnabled).toBe(true);
+    // A fresh browser recording cannot supply native live player audio.
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--recorder", "browser"]))
+      .toThrow(/--audio requires --recorder native.*browser recording is unsupported/s);
+    expect(() => cp.validateAudioExportOptions({ audioEnabled: true, recorder: "browser" }))
+      .toThrow(/--recorder native/);
+    expect(cp.validateAudioExportOptions({ audioEnabled: true, exportCamera: "replay" }))
       .toEqual({ enabled: true, source: undefined, bitrate: "160k" });
+    expect(cp.validateAudioExportOptions({ audioEnabled: true, exportCamera: "pose", recordOnly: true }))
+      .toEqual({ enabled: true, source: undefined, bitrate: "160k" });
+    expect(cp.validateAudioExportOptions({ audioEnabled: true, recorder: "native" }).enabled).toBe(true);
+    // --skip-record with the browser flag still reuses a native sidecar.
+    expect(cp.validateAudioExportOptions({ audioEnabled: true, recorder: "browser", skipRecord: true }).enabled).toBe(true);
   });
 });
 
@@ -5443,148 +5481,584 @@ describe("opt-in audio: native client launch env", () => {
     const explicit = cp.buildNativeClientCommand({ ...base, audio: false, baseEnv: { HOME: "/real/home" } });
     expect(explicit.env["HORIZON_NO_AUDIO"]).toBe("1");
   });
+
+  test("recording-shaped launch with --audio plays game audio; export-shaped launch stays silent", () => {
+    // The shape runNativeRecordingPhase builds: server join + name +
+    // render distance. With --audio the recording client must receive
+    // HORIZON_AUDIO=1 (its listener follows the body/eye) — this is
+    // the launch the live sidecar is captured from.
+    const recording = cp.buildNativeClientCommand({
+      ...base,
+      server: "HOST:25565",
+      name: "CameraBot",
+      renderDistance: 6,
+      width: 640,
+      height: 360,
+      audioEnabled: true,
+      baseEnv: { HOME: "/real/home", HORIZON_NO_AUDIO: "1", PULSE_SERVER: "/tmp/pulse/native" },
+    });
+    expect(recording.env["HORIZON_AUDIO"]).toBe("1");
+    expect(recording.env["HORIZON_NO_AUDIO"]).toBeUndefined();
+    expect(recording.env["PULSE_SERVER"]).toBe("/tmp/pulse/native");
+    expect(recording.cmd).toContain("--server");
+    expect(recording.cmd).toContain("HOST:25565");
+    // Same recording shape without --audio keeps the legacy silent env.
+    const silentRecording = cp.buildNativeClientCommand({
+      ...base,
+      server: "HOST:25565",
+      name: "CameraBot",
+      renderDistance: 6,
+      baseEnv: { HOME: "/real/home", HORIZON_AUDIO: "1" },
+    });
+    expect(silentRecording.env["HORIZON_AUDIO"]).toBeUndefined();
+    expect(silentRecording.env["HORIZON_NO_AUDIO"]).toBe("1");
+  });
 });
 
-describe("opt-in audio: tempo/alignment math (pure)", () => {
-  test("atempo chains stay within [0.5, 2] per filter and multiply to the tempo", () => {
-    expect(cp.atempoChainForTempo(1)).toEqual(["atempo=1"]);
-    expect(cp.atempoChainForTempo(1.05)).toEqual(["atempo=1.05"]);
-    expect(cp.atempoChainForTempo(0.5)).toEqual(["atempo=0.5"]);
-    expect(cp.atempoChainForTempo(2)).toEqual(["atempo=2"]);
-    expect(cp.atempoChainForTempo(4)).toEqual(["atempo=2", "atempo=2"]);
-    expect(cp.atempoChainForTempo(0.25)).toEqual(["atempo=0.5", "atempo=0.5"]);
-    expect(cp.atempoChainForTempo(0.4)).toEqual(["atempo=0.5", "atempo=0.8"]);
-    for (const tempo of [0.03, 0.37, 1.5, 3.7, 12.5, 99]) {
-      const chain = cp.atempoChainForTempo(tempo);
-      const product = chain.reduce((acc, entry) => acc * Number(entry.replace("atempo=", "")), 1);
-      expect(product).toBeCloseTo(tempo, 4);
-      for (const entry of chain) {
-        const factor = Number(entry.replace("atempo=", ""));
-        expect(factor).toBeGreaterThanOrEqual(0.5);
-        expect(factor).toBeLessThanOrEqual(2);
-      }
-    }
-    expect(cp.buildAtempoFilter(4)).toBe("atempo=2,atempo=2");
-    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(() => cp.atempoChainForTempo(bad)).toThrow(/tempo/);
-    }
-    expect(() => cp.atempoChainForTempo(1000)).toThrow(/tempo.*outside/);
-    expect(cp.atempoFiltersForTempo).toBe(cp.atempoChainForTempo);
+describe("live recording audio: clock-sync math (pure)", () => {
+  function liveSync(captureStartedAtMs: number, captureStoppedAtMs: number): cp.RecordingAudioClockSync {
+    return cp.buildRecordingAudioClockSync({
+      captureStartedAtMs,
+      captureStoppedAtMs,
+      samples: [{ elapsed_ms: 0, wall_before_ms: captureStartedAtMs, wall_after_ms: captureStartedAtMs }],
+    });
+  }
+
+  function liveMeta(bytes: number): cp.RecordingAudioMetadata {
+    return {
+      capture_mode: cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+      source: "devin_output.monitor",
+      sample_rate: cp.DEFAULT_AUDIO_SAMPLE_RATE,
+      channels: cp.DEFAULT_AUDIO_CHANNELS,
+      file: cp.RECORDING_AUDIO_FILENAME,
+      raw_path: "/recordings/recording-audio.raw",
+      bytes,
+      capture_started_at_ms: 50000,
+      capture_stopped_at_ms: 80000,
+      clock_sync: cp.buildRecordingAudioClockSync({
+        captureStartedAtMs: 50000,
+        captureStoppedAtMs: 80000,
+        samples: [{ elapsed_ms: 2000, wall_before_ms: 52000, wall_after_ms: 52010 }],
+      }),
+    };
+  }
+
+  test("recording-zero intersects per-sample zero intervals; inconsistent input falls back to the clamped median", () => {
+    const estimate = cp.estimateRecordingZeroWallMs([
+      // zero interval [99000, 99010]; midpoint zero 99005 (audit only)
+      { elapsed_ms: 1000, wall_before_ms: 100000, wall_after_ms: 100010 },
+      // zero interval [99000, 99004]; midpoint zero 99002
+      { elapsed_ms: 1100, wall_before_ms: 100100, wall_after_ms: 100104 },
+      // outlier interval [99700, 99900] makes the intersection empty (gap 696):
+      // fallback is the median midpoint-zero (99005), uncertainty covers the gap.
+      { elapsed_ms: 1200, wall_before_ms: 100900, wall_after_ms: 101100 },
+    ]);
+    expect(estimate.recording_zero_wall_ms).toBe(99005);
+    expect(estimate.offset_uncertainty_ms).toBe(348);
+    expect(estimate.interval_consistent).toBe(false);
+    expect(estimate.samples).toHaveLength(3);
+    expect(estimate.samples[0]).toMatchObject({
+      wall_midpoint_ms: 100005,
+      roundtrip_ms: 10,
+      estimated_zero_wall_ms: 99005,
+      zero_interval_low_ms: 99000,
+      zero_interval_high_ms: 99010,
+    });
+    // Consistent pair: intersection [99000, 99004], midpoint 99002, half-width 2.
+    const consistent = cp.estimateRecordingZeroWallMs([
+      { elapsed_ms: 1000, wall_before_ms: 100000, wall_after_ms: 100010 },
+      { elapsed_ms: 1100, wall_before_ms: 100100, wall_after_ms: 100104 },
+    ]);
+    expect(consistent).toMatchObject({
+      recording_zero_wall_ms: 99002,
+      offset_uncertainty_ms: 2,
+      zero_interval_low_ms: 99000,
+      zero_interval_high_ms: 99004,
+      interval_consistent: true,
+    });
+    // Single sample: interval midpoint estimate, half-roundtrip uncertainty.
+    const single = cp.estimateRecordingZeroWallMs([{ elapsed_ms: 500, wall_before_ms: 10000, wall_after_ms: 10020 }]);
+    expect(single.recording_zero_wall_ms).toBe(9510);
+    expect(single.offset_uncertainty_ms).toBe(10);
+    // Even count, degenerate disjoint points: median fallback (mean of the
+    // two middle midpoint-zeros), uncertainty covers the 100ms gap.
+    const even = cp.estimateRecordingZeroWallMs([
+      { elapsed_ms: 0, wall_before_ms: 9000, wall_after_ms: 9000 },
+      { elapsed_ms: 0, wall_before_ms: 9100, wall_after_ms: 9100 },
+    ]);
+    expect(even.recording_zero_wall_ms).toBe(9050);
+    expect(even.offset_uncertainty_ms).toBe(50);
+    expect(even.interval_consistent).toBe(false);
+    expect(() => cp.estimateRecordingZeroWallMs([])).toThrow(/at least one studio record status sample/);
+    expect(() => cp.estimateRecordingZeroWallMs([{ elapsed_ms: -1, wall_before_ms: 0, wall_after_ms: 0 }])).toThrow(/elapsed_ms/);
+    expect(() => cp.estimateRecordingZeroWallMs([{ elapsed_ms: 0, wall_before_ms: 10, wall_after_ms: 9 }])).toThrow(/wall-clock bracket/);
   });
 
-  test("alignment trims from the first kept step to the last kept step and tempos to frames/fps", () => {
-    const steps = Array.from({ length: 6 }, (_, i) => ({
-      index: i,
-      beforeMs: 1000 + i * 200,
-      afterMs: 1000 + i * 200 + 50,
-    }));
-    // warmup 2 + trim 1 -> first kept is step 3 (before 1600ms);
-    // 2 kept frames -> last is step 4 (after 1850ms). Capture start
-    // 1000ms, so the window is 0.6s..0.85s = 0.25s == 2 frames at 8fps.
-    const aligned = cp.computeAudioAlignment({
-      captureStartedAtMs: 1000,
-      stepTimestamps: steps,
-      warmupFrames: 2,
-      trimStartFrames: 1,
-      framesFound: 2,
-      fps: 8,
+  test("real run samples: interval intersection gives a physically possible zero after capture start", () => {
+    // Captured live: capture stream start 1796826287189. Per-sample zero
+    // intervals are [..7205,..7231], [..7131,..7232], [..7126,..7231];
+    // intersection [1796826287205, 1796826287231], midpoint ..7218.
+    // (The old median-of-midpoints estimate ..7182 was before capture start.)
+    const samples = [
+      { elapsed_ms: 641, wall_before_ms: 1796826287846, wall_after_ms: 1796826287872 },
+      { elapsed_ms: 741, wall_before_ms: 1796826287872, wall_after_ms: 1796826287973 },
+      { elapsed_ms: 847, wall_before_ms: 1796826287973, wall_after_ms: 1796826288078 },
+    ];
+    const estimate = cp.estimateRecordingZeroWallMs(samples);
+    expect(estimate).toMatchObject({
+      recording_zero_wall_ms: 1796826287218,
+      offset_uncertainty_ms: 13,
+      zero_interval_low_ms: 1796826287205,
+      zero_interval_high_ms: 1796826287231,
+      interval_consistent: true,
     });
-    expect(aligned.firstKeptFrameIndex).toBe(3);
-    expect(aligned.first_kept_frame_index).toBe(3);
-    expect(aligned.lastFrameIndex).toBe(4);
-    expect(aligned.trimStartSec).toBeCloseTo(0.6, 9);
-    expect(aligned.trimEndSec).toBeCloseTo(0.85, 9);
-    expect(aligned.capturedDurationSec).toBeCloseTo(0.25, 9);
-    expect(aligned.targetDurationSec).toBeCloseTo(0.25, 9);
-    expect(aligned.videoDurationSec).toBeCloseTo(0.25, 9);
-    expect(aligned.tempo).toBeCloseTo(1, 9);
-    expect(aligned.atempoChain).toEqual(["atempo=1"]);
-
-    // 4 kept frames would need step index 6, but only 6 steps
-    // (indices 0..5) were recorded: alignment fails clearly.
-    expect(() =>
-      cp.computeAudioAlignment({
-        captureStartedAtMs: 1000,
-        stepTimestamps: steps,
-        warmupFrames: 2,
-        trimStartFrames: 1,
-        framesFound: 4,
-        fps: 8,
-      }),
-    ).toThrow(/needs step timestamps/);
+    const sync = cp.buildRecordingAudioClockSync({
+      captureStartedAtMs: 1796826287189,
+      captureStoppedAtMs: 1796826287189 + 30000,
+      samples,
+    });
+    expect(sync).toMatchObject({
+      recording_zero_wall_ms: 1796826287218,
+      capture_offset_ms: 29,
+      offset_uncertainty_ms: 13,
+      method: "studio_record_status_interval_intersection",
+      interval_consistent: true,
+    });
+    // The record-start bracket tightens the same intersection.
+    const bracketed = cp.buildRecordingAudioClockSync({
+      captureStartedAtMs: 1796826287189,
+      captureStoppedAtMs: 1796826287189 + 30000,
+      samples,
+      recordStartBracket: { wall_before_ms: 1796826287210, wall_after_ms: 1796826287226 },
+    });
+    expect(bracketed).toMatchObject({
+      recording_zero_wall_ms: 1796826287218,
+      capture_offset_ms: 29,
+      offset_uncertainty_ms: 8,
+      zero_interval_low_ms: 1796826287210,
+      zero_interval_high_ms: 1796826287226,
+      record_start_bracket: { wall_before_ms: 1796826287210, wall_after_ms: 1796826287226 },
+    });
   });
 
-  test("alignment tempo reflects captured-vs-video duration and fails clearly on bad inputs", () => {
-    const steps = Array.from({ length: 6 }, (_, i) => ({
-      index: i,
-      beforeMs: 1000 + i * 300,
-      afterMs: 1000 + i * 300 + 60,
-    }));
-    // First kept step 3 at 1900ms (trim 0.9s), last kept (3 frames)
-    // step 5 after 2560ms (trim end 1.56s): captured 0.66s onto
-    // 3/8=0.375s of video -> tempo 1.76.
-    const aligned = cp.computeAudioAlignment({
-      captureStartedAtMs: 1000,
-      stepTimestamps: steps,
-      warmupFrames: 2,
-      trimStartFrames: 1,
-      framesFound: 3,
-      fps: 8,
+  test("capture-start lower bound and tolerance rescue never produce a pre-capture zero", () => {
+    // Intersection entirely before the lower bound: median fallback is
+    // clamped up to the bound instead of reporting the impossible zero.
+    const clamped = cp.estimateRecordingZeroWallMs([{ elapsed_ms: 500, wall_before_ms: 10000, wall_after_ms: 10020 }], {
+      lowerBoundWallMs: 9600,
     });
-    expect(aligned.capturedDurationSec).toBeCloseTo(0.66, 9);
-    expect(aligned.targetDurationSec).toBeCloseTo(0.375, 9);
-    expect(aligned.tempo).toBeCloseTo(1.76, 9);
-    expect(aligned.atempoFilter).toBe("atempo=1.76");
+    expect(clamped.recording_zero_wall_ms).toBe(9600);
+    expect(clamped.interval_consistent).toBe(false);
+    // Lower bound inside the intersection trims its low end.
+    const trimmed = cp.estimateRecordingZeroWallMs([{ elapsed_ms: 500, wall_before_ms: 10000, wall_after_ms: 10020 }], {
+      lowerBoundWallMs: 9510,
+    });
+    expect(trimmed).toMatchObject({ recording_zero_wall_ms: 9515, offset_uncertainty_ms: 5, interval_consistent: true });
+    // Near-miss empty intersection (gap 3ms ≤ 2×2ms tolerance): rescued at
+    // the gap midpoint with uncertainty gap/2 + tolerance.
+    const rescued = cp.estimateRecordingZeroWallMs([
+      { elapsed_ms: 0, wall_before_ms: 1000, wall_after_ms: 1000 },
+      { elapsed_ms: 0, wall_before_ms: 1003, wall_after_ms: 1003 },
+    ]);
+    expect(rescued.recording_zero_wall_ms).toBe(1002);
+    expect(rescued.interval_consistent).toBe(true);
+    expect(Number(rescued.offset_uncertainty_ms)).toBeGreaterThanOrEqual(2);
+    // Near-miss against the lower bound itself: clamped up to the bound.
+    const boundRescued = cp.estimateRecordingZeroWallMs([{ elapsed_ms: 0, wall_before_ms: 1000, wall_after_ms: 1000 }], {
+      lowerBoundWallMs: 1003,
+    });
+    expect(boundRescued.recording_zero_wall_ms).toBe(1003);
+  });
+
+  test("recomputeRecordingAudioClockSync upgrades legacy midpoint metadata from raw samples", () => {
+    // Legacy sync as persisted by the old median estimator for the real
+    // run above: zero 1796826287182 (pre-capture), offset -7ms.
+    const legacy = {
+      capture_mode: cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+      method: "studio_record_status_midpoint_median",
+      authoritative_elapsed_source: "studio_record_status",
+      capture_started_at_ms: 1796826287189,
+      capture_stopped_at_ms: 1796826287189 + 30000,
+      recording_zero_wall_ms: 1796826287182,
+      capture_offset_ms: -7,
+      offset_uncertainty_ms: 53,
+      samples: [
+        { elapsed_ms: 641, wall_before_ms: 1796826287846, wall_after_ms: 1796826287872 },
+        { elapsed_ms: 741, wall_before_ms: 1796826287872, wall_after_ms: 1796826287973 },
+        { elapsed_ms: 847, wall_before_ms: 1796826287973, wall_after_ms: 1796826288078 },
+      ],
+    } as unknown as cp.RecordingAudioClockSync;
+    // Legacy shape still validates (so --skip-record can load it)...
+    expect(cp.validateRecordingAudioClockSync(structuredClone(legacy))).toMatchObject({ capture_offset_ms: -7 });
+    // ...but recompute replaces the stored offset with the interval estimate.
+    const recomputed = cp.recomputeRecordingAudioClockSync(structuredClone(legacy));
+    expect(recomputed).toMatchObject({
+      recording_zero_wall_ms: 1796826287218,
+      capture_offset_ms: 29,
+      offset_uncertainty_ms: 13,
+      method: "studio_record_status_interval_intersection",
+      interval_consistent: true,
+    });
+    // Idempotent for already-current metadata.
+    expect(cp.recomputeRecordingAudioClockSync(structuredClone(recomputed))).toEqual(recomputed);
+    // Trimming directly with a legacy sync uses the recomputed offset (+29ms).
+    const trim = cp.computeLiveRecordingAudioTrim({ segmentStartMs: 0, framesFound: 8, fps: 8, clockSync: structuredClone(legacy) });
+    expect(trim.capture_offset_ms).toBe(29);
+    expect(trim.trimStartSec).toBeCloseTo(0.029, 9);
+  });
+
+  test("buildRecordingAudioClockSync: capture_offset_ms maps recording elapsed onto capture time", () => {
+    const sync = cp.buildRecordingAudioClockSync({
+      captureStartedAtMs: 50000,
+      captureStoppedAtMs: 80000,
+      samples: [{ elapsed_ms: 2000, wall_before_ms: 52000, wall_after_ms: 52010 }],
+    });
+    // zero interval [50000, 50010] (midpoint-elapsed 50005); offset = 50005 - 50000 = 5ms.
+    expect(sync).toMatchObject({
+      capture_mode: "live_recording_player_audio",
+      method: "studio_record_status_interval_intersection",
+      authoritative_elapsed_source: "studio_record_status",
+      recording_zero_wall_ms: 50005,
+      capture_offset_ms: 5,
+      offset_uncertainty_ms: 5,
+    });
+    // Recording elapsed 10000ms lands at capture (5 + 10000)/1000 = 10.005s exactly.
+    const trim = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 10000,
+      framesFound: 8,
+      fps: 8,
+      clockSync: sync,
+    });
+    expect(trim.trimStartSec).toBeCloseTo(10.005, 9);
+    expect(trim.trimEndSec).toBeCloseTo(11.005, 9);
+    expect(trim.targetDurationSec).toBe(1);
     expect(() =>
-      cp.computeAudioAlignment({
-        captureStartedAtMs: 1000, stepTimestamps: steps, warmupFrames: 2, trimStartFrames: 1, framesFound: 4, fps: 8,
-      }),
-    ).toThrow(/needs step timestamps/);
+      cp.buildRecordingAudioClockSync({ captureStartedAtMs: 10, captureStoppedAtMs: 9, samples: [{ elapsed_ms: 0, wall_before_ms: 0, wall_after_ms: 0 }] }),
+    ).toThrow(/stop >= start/);
+  });
+
+  test("sampleRecordingClockSync brackets status replies, skips unusable ones, propagates interrupts", async () => {
+    let now = 100000;
+    const answers: unknown[] = [{ active: true }, { elapsed_ms: 1000, error: null }, { elapsed_ms: 1100 }];
+    const control = {
+      control: async (line: string) => {
+        expect(line).toBe("studio record status");
+        now += 6; // simulate a 6ms roundtrip inside the bracket
+        return answers.shift();
+      },
+      close: () => {},
+    };
+    const samples = await cp.sampleRecordingClockSync(control as unknown as Parameters<typeof cp.sampleRecordingClockSync>[0], {
+      count: 3,
+      nowFn: () => now,
+    });
+    // First reply carried no elapsed_ms and was skipped; brackets are 6ms.
+    expect(samples).toEqual([
+      { elapsed_ms: 1000, wall_before_ms: 100006, wall_after_ms: 100012 },
+      { elapsed_ms: 1100, wall_before_ms: 100012, wall_after_ms: 100018 },
+    ]);
+    const interrupting = {
+      control: async () => {
+        throw new InterruptError();
+      },
+      close: () => {},
+    };
+    await expect(
+      cp.sampleRecordingClockSync(interrupting as unknown as Parameters<typeof cp.sampleRecordingClockSync>[0], { count: 1, nowFn: () => now }),
+    ).rejects.toThrow(/interrupted/i);
+    // Default poll count is 5 (interval intersection tightens with samples).
+    let polls = 0;
+    const always = {
+      control: async () => {
+        polls += 1;
+        now += 1;
+        return { elapsed_ms: 1000 };
+      },
+      close: () => {},
+    };
+    const defaulted = await cp.sampleRecordingClockSync(always as unknown as Parameters<typeof cp.sampleRecordingClockSync>[0], {
+      nowFn: () => now,
+    });
+    expect(polls).toBe(5);
+    expect(defaulted).toHaveLength(5);
+  });
+
+  test("manifest recording_audio metadata validates; inconsistent sync is rejected", () => {
+    const meta = liveMeta(176400);
+    const manifest = {
+      version: 1,
+      segments: [{ scene_id: "a", start_ms: 0, end_ms: 5000 }],
+      recording_audio: structuredClone(meta),
+    };
+    const validated = cp.validateRecordingManifest(manifest);
+    expect(validated.recording_audio?.capture_mode).toBe("live_recording_player_audio");
+    expect(validated.recording_audio?.clock_sync.capture_offset_ms).toBe(5);
+    const badOffset = structuredClone(manifest);
+    (badOffset.recording_audio.clock_sync as unknown as Record<string, unknown>)["capture_offset_ms"] = 999;
+    expect(() => cp.validateRecordingManifest(badOffset)).toThrow(/capture_offset_ms/);
+    const badMode = structuredClone(manifest);
+    (badMode.recording_audio as unknown as Record<string, unknown>)["capture_mode"] = "export_stepped_atempo";
+    expect(() => cp.validateRecordingManifest(badMode)).toThrow(/capture_mode.*live_recording_player_audio/);
+    const badBytes = structuredClone(manifest);
+    (badBytes.recording_audio as unknown as Record<string, unknown>)["bytes"] = 0;
+    expect(() => cp.validateRecordingManifest(badBytes)).toThrow(/bytes/);
+    expect(cp.validateRecordingAudioMetadata(structuredClone(meta))).toMatchObject({ bytes: 176400, sample_rate: 44100, channels: 2 });
+    expect(liveSync(0, 1000).capture_offset_ms).toBe(0);
+  });
+});
+
+describe("live recording audio: sidecar trim math (pure)", () => {
+  test("trim window is the kept-frame recording interval incl. trim_start_ms; warmup never shifts it", () => {
+    // Village-shaped trim: trim_start_ms 1700 at 12fps -> 21 frames.
+    // Segment start 5000ms, capture began 250ms before recording-zero,
+    // 24 kept frames (2s): kept interval recording 6750..8750ms.
+    const trim = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 5000,
+      trimStartMs: 1700,
+      framesFound: 24,
+      fps: 12,
+      captureOffsetMs: 250,
+    });
+    expect(trim.trimStartFrames).toBe(21);
+    expect(trim.recordingStartMs).toBe(6750);
+    expect(trim.recordingEndMs).toBe(8750);
+    expect(trim.trimStartSec).toBeCloseTo(7, 9);
+    expect(trim.trimEndSec).toBeCloseTo(9, 9);
+    expect(trim.targetDurationSec).toBe(2);
+    expect(trim.capturedDurationSec).toBe(2);
+    expect(trim.paddedSec).toBe(0);
+    // Explicit frame count (what export passes) agrees exactly.
+    const byFrames = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 5000,
+      trimStartFrames: 21,
+      framesFound: 24,
+      fps: 12,
+      captureOffsetMs: 250,
+    });
+    expect(byFrames).toEqual(trim);
+    // The export warmup head is export-only: it is not an input here,
+    // so recomputing for the same kept interval is always identical.
+    expect(
+      cp.computeLiveRecordingAudioTrim({ segmentStartMs: 5000, trimStartFrames: 21, framesFound: 24, fps: 12, captureOffsetMs: 250 }),
+    ).toEqual(trim);
+    expect(cp.computeLiveAudioTrim).toBe(cp.computeLiveRecordingAudioTrim);
+  });
+
+  test("a short sidecar reports exact padding shortfall (no tempo warp is invented)", () => {
+    // 1.5s of stereo s16le at 44100Hz = 44100 * 1.5 * 4 bytes.
+    const bytes_1_5s = 44100 * 1.5 * 4;
+    const trim = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 0,
+      framesFound: 24,
+      fps: 12,
+      captureOffsetMs: 0,
+      captureBytes: bytes_1_5s,
+    });
+    expect(trim.availableDurationSec).toBeCloseTo(1.5, 9);
+    expect(trim.shortfallSec).toBeCloseTo(0.5, 9);
+    expect(trim.paddedSec).toBeCloseTo(0.5, 9);
+    expect(trim.targetDurationSec).toBe(2);
+  });
+
+  test("windows before the capture and bad inputs fail clearly; the old tempo API is removed", () => {
     expect(() =>
-      cp.computeAudioAlignment({
-        captureStartedAtMs: 1000, stepTimestamps: steps, warmupFrames: 0, trimStartFrames: 0, framesFound: 0, fps: 8,
-      }),
-    ).toThrow(/framesFound/);
-    expect(() =>
-      cp.computeAudioAlignment({
-        captureStartedAtMs: 1000, stepTimestamps: steps, warmupFrames: 0, trimStartFrames: 0, framesFound: 1, fps: 0,
-      }),
-    ).toThrow(/fps/);
-    expect(cp.computeAudioTrim).toBe(cp.computeAudioAlignment);
+      cp.computeLiveRecordingAudioTrim({ segmentStartMs: 0, framesFound: 8, fps: 8, captureOffsetMs: -10000 }),
+    ).toThrow(/before the whole-record capture started/);
+    expect(() => cp.computeLiveRecordingAudioTrim({ segmentStartMs: 0, framesFound: 0, fps: 8, captureOffsetMs: 0 })).toThrow(/framesFound/);
+    expect(() => cp.computeLiveRecordingAudioTrim({ segmentStartMs: 0, framesFound: 1, fps: 0, captureOffsetMs: 0 })).toThrow(/fps/);
+    expect(() => cp.computeLiveRecordingAudioTrim({ segmentStartMs: 0, framesFound: 1, fps: 8 })).toThrow(/clock-sync/);
+    const ns = cp as unknown as Record<string, unknown>;
+    expect(ns["atempoChainForTempo"]).toBeUndefined();
+    expect(ns["buildAtempoFilter"]).toBeUndefined();
+    expect(ns["computeAudioAlignment"]).toBeUndefined();
+    expect(ns["ATEMPO_MIN"]).toBeUndefined();
+    expect(cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE).toBe("live_recording_player_audio");
+    expect(cp.RECORDING_AUDIO_FILENAME).toBe("recording-audio.raw");
+  });
+});
+
+describe("live recording audio: sidecar resolution for --skip-record", () => {
+  function manifestWithMeta(bytes: number): cp.RecordingManifest {
+    return {
+      version: 1,
+      recording_name: "multibiome",
+      mcpr_path: "/x/multibiome.mcpr",
+      generated_at: "2026-01-01T00:00:00.000Z",
+      segments: [{ scene_id: "a", start_ms: 0, end_ms: 5000 } as cp.RecordingSegment],
+      recording_audio: {
+        capture_mode: cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+        source: "devin_output.monitor",
+        sample_rate: 44100,
+        channels: 2,
+        file: cp.RECORDING_AUDIO_FILENAME,
+        raw_path: "/recordings/recording-audio.raw",
+        bytes,
+        capture_started_at_ms: 50000,
+        capture_stopped_at_ms: 80000,
+        clock_sync: cp.buildRecordingAudioClockSync({
+          captureStartedAtMs: 50000,
+          captureStoppedAtMs: 80000,
+          samples: [{ elapsed_ms: 2000, wall_before_ms: 52000, wall_after_ms: 52010 }],
+        }),
+      },
+    };
+  }
+
+  test("missing metadata, missing sidecar, and byte mismatch all fail with re-record instructions", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-sidecar-"));
+    try {
+      const outDir = path.join(dir, "out");
+      mkdirSync(outDir, { recursive: true });
+      const manifestPath = path.join(dir, "recording-manifest.json");
+      const mcprPath = path.join(dir, "multibiome.mcpr");
+      // No recording_audio at all (video-only / legacy recording).
+      const bare = { ...manifestWithMeta(400), recording_audio: undefined } as cp.RecordingManifest;
+      delete bare.recording_audio;
+      await expect(cp.assertRecordingAudioSidecarForExport({ outDir, manifestPath, mcprPath, manifest: bare })).rejects.toThrow(
+        /no live recording-audio metadata.*Re-record with --audio/s,
+      );
+      // Metadata present but the sidecar file is nowhere to be found.
+      const withMeta = manifestWithMeta(400);
+      expect(cp.resolveRecordingAudioSidecarPath({ outDir, manifestPath, mcprPath, manifest: withMeta })).toBeNull();
+      await expect(cp.assertRecordingAudioSidecarForExport({ outDir, manifestPath, mcprPath, manifest: withMeta })).rejects.toThrow(
+        /sidecar recording-audio\.raw was not found.*Re-record with --audio/s,
+      );
+      // Sidecar present but wrong size: not the recorded capture.
+      writeFileSync(path.join(outDir, cp.RECORDING_AUDIO_FILENAME), Buffer.alloc(200));
+      await expect(cp.assertRecordingAudioSidecarForExport({ outDir, manifestPath, mcprPath, manifest: withMeta })).rejects.toThrow(/does not match the manifest/);
+      // Exact-size sidecar in --out-dir resolves and passes.
+      writeFileSync(path.join(outDir, cp.RECORDING_AUDIO_FILENAME), Buffer.alloc(400));
+      const ok = await cp.assertRecordingAudioSidecarForExport({ outDir, manifestPath, mcprPath, manifest: withMeta });
+      expect(ok.sidecarPath).toBe(path.join(outDir, cp.RECORDING_AUDIO_FILENAME));
+      expect(ok.bytes).toBe(400);
+      expect(ok.metadata.source).toBe("devin_output.monitor");
+      expect(ok.metadata.clock_sync.capture_offset_ms).toBe(5);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a relocated sidecar alongside the manifest is found from a different --out-dir", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-sidecar-reloc-"));
+    try {
+      const manifestDir = path.join(dir, "take");
+      const otherOut = path.join(dir, "elsewhere");
+      mkdirSync(manifestDir, { recursive: true });
+      mkdirSync(otherOut, { recursive: true });
+      writeFileSync(path.join(manifestDir, cp.RECORDING_AUDIO_FILENAME), Buffer.alloc(1234));
+      const manifest = manifestWithMeta(1234);
+      const resolved = cp.resolveRecordingAudioSidecarPath({
+        outDir: otherOut,
+        manifestPath: path.join(manifestDir, "recording-manifest.json"),
+        mcprPath: path.join(manifestDir, "multibiome.mcpr"),
+        manifest,
+      });
+      expect(resolved).toBe(path.join(manifestDir, cp.RECORDING_AUDIO_FILENAME));
+      const ok = await cp.assertRecordingAudioSidecarForExport({
+        outDir: otherOut,
+        manifestPath: path.join(manifestDir, "recording-manifest.json"),
+        mcprPath: path.join(manifestDir, "multibiome.mcpr"),
+        manifest,
+      });
+      expect(ok.bytes).toBe(1234);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("--skip-record export recomputes a legacy midpoint sync from its raw samples", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-sidecar-legacy-"));
+    try {
+      const outDir = path.join(dir, "out");
+      mkdirSync(outDir, { recursive: true });
+      const manifestPath = path.join(dir, "recording-manifest.json");
+      const mcprPath = path.join(dir, "multibiome.mcpr");
+      writeFileSync(path.join(outDir, cp.RECORDING_AUDIO_FILENAME), Buffer.alloc(400));
+      const manifest = manifestWithMeta(400);
+      // Legacy midpoint-era sync for the real run (pre-capture zero, -7ms).
+      manifest.recording_audio = {
+        ...(manifest.recording_audio as cp.RecordingAudioMetadata),
+        capture_started_at_ms: 1796826287189,
+        capture_stopped_at_ms: 1796826287189 + 30000,
+        clock_sync: {
+          capture_mode: cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+          method: "studio_record_status_midpoint_median",
+          authoritative_elapsed_source: "studio_record_status",
+          capture_started_at_ms: 1796826287189,
+          capture_stopped_at_ms: 1796826287189 + 30000,
+          recording_zero_wall_ms: 1796826287182,
+          capture_offset_ms: -7,
+          offset_uncertainty_ms: 53,
+          samples: [
+            { elapsed_ms: 641, wall_before_ms: 1796826287846, wall_after_ms: 1796826287872 },
+            { elapsed_ms: 741, wall_before_ms: 1796826287872, wall_after_ms: 1796826287973 },
+            { elapsed_ms: 847, wall_before_ms: 1796826287973, wall_after_ms: 1796826288078 },
+          ],
+        } as unknown as cp.RecordingAudioClockSync,
+      };
+      const ok = await cp.assertRecordingAudioSidecarForExport({ outDir, manifestPath, mcprPath, manifest });
+      expect(ok.metadata.clock_sync).toMatchObject({
+        recording_zero_wall_ms: 1796826287218,
+        capture_offset_ms: 29,
+        offset_uncertainty_ms: 13,
+        method: "studio_record_status_interval_intersection",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
 describe("opt-in audio: ffmpeg argv construction", () => {
-  test("capture args are raw s16le PulseAudio, spawned argv (no shell)", () => {
-    expect(
-      cp.buildAudioCaptureArgs({ ffmpegPath: "ffmpeg", source: "devin_output.monitor", rawPath: "/out/audio/segment-000-village.raw" }),
-    ).toEqual([
-      "ffmpeg", "-y", "-f", "pulse", "-i", "devin_output.monitor",
-      "-f", "s16le", "-ac", "2", "-ar", "44100", "/out/audio/segment-000-village.raw",
+  test("capture args are raw s16le PulseAudio for the whole-record sidecar (no shell)", () => {
+    const argv = cp.buildAudioCaptureArgs({ ffmpegPath: "ffmpeg", source: "devin_output.monitor", rawPath: "/out/recording-audio.raw" });
+    expect(argv).toEqual([
+      "ffmpeg", "-y", "-f", "pulse", "-wallclock", "1", "-fragment_size", "4096", "-frame_size", "1024",
+      "-i", "devin_output.monitor",
+      "-f", "s16le", "-ac", "2", "-ar", "44100", "/out/recording-audio.raw",
     ]);
+    // The low-latency/wallclock Pulse input options must precede `-i`
+    // (input options), while the output stays plain raw s16le.
+    const inputAt = argv.indexOf("-i");
+    expect(argv.slice(0, inputAt)).toContain("-wallclock");
+    expect(argv.slice(0, inputAt)).toContain("-fragment_size");
+    expect(argv.slice(0, inputAt)).toContain("-frame_size");
+    expect(argv.indexOf("-wallclock")).toBeLessThan(inputAt);
+    expect(argv.indexOf("-fragment_size")).toBeLessThan(inputAt);
+    expect(argv.indexOf("-frame_size")).toBeLessThan(inputAt);
     expect(() => cp.buildAudioCaptureArgs({ ffmpegPath: "ffmpeg", source: "bad source", rawPath: "/x.raw" }))
       .toThrow(/--audio-source/);
     expect(cp.buildPulseAudioCaptureArgs).toBe(cp.buildAudioCaptureArgs);
   });
 
-  test("segment processing args trim/tempo/resample to wav", () => {
+  test("segment processing args trim the sidecar, pad to exact duration, and never tempo-adjust", () => {
     const argv = cp.buildAudioSegmentProcessingArgs({
       ffmpegPath: "ffmpeg",
-      rawPath: "/out/audio/segment-000-village.raw",
+      rawPath: "/out/recording-audio.raw",
       outPath: "/out/audio/segment-000-village.wav",
-      alignment: { trimStartSec: 0.6, trimEndSec: 0.85, tempo: 1 },
+      trim: { trimStartSec: 0.6, trimEndSec: 0.85, targetDurationSec: 0.25 },
     });
     expect(argv).toEqual([
       "ffmpeg", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2",
-      "-i", "/out/audio/segment-000-village.raw",
-      "-af", "atrim=start=0.6:end=0.85,asetpts=PTS-STARTPTS,aresample=44100,atempo=1,aresample=44100",
+      "-i", "/out/recording-audio.raw",
+      "-af", "atrim=start=0.6:end=0.85,asetpts=PTS-STARTPTS,apad,atrim=end=0.25,asetpts=PTS-STARTPTS,aresample=44100",
       "-c:a", "pcm_s16le", "/out/audio/segment-000-village.wav",
     ]);
-    const fast = cp.buildAudioSegmentProcessingArgs({
+    // No tempo filter anywhere in the normal processing chain.
+    expect(argv.join(" ")).not.toContain("atempo");
+    const long = cp.buildAudioSegmentProcessingArgs({
       ffmpegPath: "ffmpeg", rawPath: "/r.raw", outPath: "/o.wav",
-      alignment: { trimStartSec: 0, trimEndSec: 4, tempo: 4 },
+      trim: { trimStartSec: 7, trimEndSec: 9, targetDurationSec: 2 },
     });
-    expect(fast).toContain("atrim=start=0:end=4,asetpts=PTS-STARTPTS,aresample=44100,atempo=2,atempo=2,aresample=44100");
+    expect(long).toContain("atrim=start=7:end=9,asetpts=PTS-STARTPTS,apad,atrim=end=2,asetpts=PTS-STARTPTS,aresample=44100");
+    expect(long.join(" ")).not.toContain("atempo");
+    // A trim window that disagrees with the exact target duration is rejected.
+    expect(() =>
+      cp.buildAudioSegmentProcessingArgs({
+        ffmpegPath: "ffmpeg", rawPath: "/r.raw", outPath: "/o.wav",
+        trim: { trimStartSec: 0, trimEndSec: 4, targetDurationSec: 1 },
+      }),
+    ).toThrow(/exact kept-frame target duration/);
   });
 
   test("concat args chain per-segment wavs in order", () => {
@@ -5645,27 +6119,29 @@ describe("opt-in audio: ffmpeg argv construction", () => {
   });
 });
 
-describe("opt-in audio: segment processing with a fake runner", () => {
+describe("live recording audio: segment processing with a fake runner", () => {
   function pcmBuffer(values: number[]): Buffer {
     const buffer = Buffer.alloc(values.length * 2);
     values.forEach((value, i) => buffer.writeInt16LE(value, i * 2));
     return buffer;
   }
 
-  test("processAudioSegments trims, measures peaks (silent segment warns), and concatenates", async () => {
+  test("processAudioSegments trims the whole-record sidecar per segment, warns on silence, never tempo warps", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-proc-"));
     try {
-      const rawA = path.join(dir, "segment-000-a.raw");
-      const rawB = path.join(dir, "segment-001-b.raw");
-      writeFileSync(rawA, pcmBuffer([0, 12000, -12000, 6000]));
-      writeFileSync(rawB, pcmBuffer([0, 0, 0, 0]));
-      const steps = [
-        { index: 0, beforeMs: 0, afterMs: 250 },
-        { index: 1, beforeMs: 250, afterMs: 500 },
-      ];
-      const alignment = cp.computeAudioAlignment({
-        captureStartedAtMs: 0, stepTimestamps: steps, warmupFrames: 0, trimStartFrames: 0, framesFound: 2, fps: 8,
+      // One sidecar, mono 8kHz for a compact fixture: 1s loud + 1s silent.
+      const sidecar = path.join(dir, cp.RECORDING_AUDIO_FILENAME);
+      const loud = Buffer.alloc(8000 * 2);
+      for (let i = 0; i < 8000; i += 1) loud.writeInt16LE(12000, i * 2);
+      writeFileSync(sidecar, Buffer.concat([loud, Buffer.alloc(8000 * 2)]));
+      const trimA = cp.computeLiveRecordingAudioTrim({
+        segmentStartMs: 0, framesFound: 8, fps: 8, captureOffsetMs: 0, sampleRate: 8000, channels: 1, captureBytes: 32000,
       });
+      const trimB = cp.computeLiveRecordingAudioTrim({
+        segmentStartMs: 1000, framesFound: 8, fps: 8, captureOffsetMs: 0, sampleRate: 8000, channels: 1, captureBytes: 32000,
+      });
+      expect(trimA.trimStartSec).toBe(0);
+      expect(trimB.trimStartSec).toBe(1);
       const calls: string[][] = [];
       const runner: cp.CommandRunnerFn = async (cmd) => {
         calls.push([...cmd]);
@@ -5675,51 +6151,65 @@ describe("opt-in audio: segment processing with a fake runner", () => {
       const combined = path.join(dir, "combined.wav");
       const outcome = await cp.processAudioSegments(runner, {
         ffmpegPath: "ffmpeg",
+        sampleRate: 8000,
+        channels: 1,
         segments: [
           {
             sceneId: "a", segmentIndex: 0, source: "devin_output.monitor",
-            rawPath: rawA, processedPath: path.join(dir, "segment-000-a.wav"), alignment,
+            rawPath: sidecar, processedPath: path.join(dir, "segment-000-a.wav"), trim: trimA,
           },
           {
             sceneId: "b", segmentIndex: 1, source: "devin_output.monitor",
-            rawPath: rawB, processedPath: path.join(dir, "segment-001-b.wav"), alignment,
+            rawPath: sidecar, processedPath: path.join(dir, "segment-001-b.wav"), trim: trimB,
           },
         ],
         combinedPath: combined,
       });
       expect(calls).toHaveLength(3);
       expect((calls[2] ?? []).join(" ")).toContain("concat=n=2:v=0:a=1[aout]");
+      // The normal chain contains no tempo filter anywhere.
+      for (const call of calls) expect(call.join(" ")).not.toContain("atempo");
       expect(outcome.enabled).toBe(true);
+      expect(outcome.capture_mode).toBe("live_recording_player_audio");
       expect(outcome.source).toBe("devin_output.monitor");
       expect(outcome.bitrate).toBe("160k");
+      expect(outcome.recording_audio_path).toBe(sidecar);
       expect(outcome.combined_path).toBe(combined);
       expect(outcome.final_audio_path).toBe(combined);
-      expect(outcome.duration_sec).toBeCloseTo(0.5, 9);
+      expect(outcome.duration_sec).toBeCloseTo(2, 9);
       expect(outcome.segments[0]?.peak).toBeGreaterThan(0);
+      expect(outcome.segments[0]?.trim_start_sec).toBe(0);
       expect(outcome.segments[1]?.peak).toBe(0);
-      expect(outcome.segments[1]?.warnings.join(" ")).toMatch(/silent audio.*horizon-prepare sounds/s);
+      expect(outcome.segments[1]?.trim_start_sec).toBe(1);
+      expect(outcome.segments[1]?.recording_start_ms).toBe(1000);
+      // Silent recorded audio warns (with re-record remedy) but never fails.
+      expect(outcome.segments[1]?.warnings.join(" ")).toMatch(/silent audio.*re-record with --audio/s);
       expect(outcome.warnings.join(" ")).toMatch(/silent/);
-      expect(outcome.raw_files).toEqual([rawA, rawB]);
+      // Both segments trim the ONE whole-record sidecar; no tempo metadata exists.
+      expect(outcome.raw_files).toEqual([sidecar]);
+      for (const seg of outcome.segments) {
+        expect("tempo" in seg).toBe(false);
+        expect("atempo_filter" in seg).toBe(false);
+        expect(seg.capture_mode).toBe("live_recording_player_audio");
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("processAudioSegments fails clearly on ffmpeg errors and missing alignment", async () => {
+  test("processAudioSegments fails clearly on ffmpeg errors and missing trims", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-proc-"));
     try {
-      const raw = path.join(dir, "segment-000-a.raw");
+      const raw = path.join(dir, cp.RECORDING_AUDIO_FILENAME);
       writeFileSync(raw, pcmBuffer([100, 200]));
-      const alignment = cp.computeAudioAlignment({
-        captureStartedAtMs: 0,
-        stepTimestamps: [{ index: 0, beforeMs: 0, afterMs: 125 }],
-        warmupFrames: 0, trimStartFrames: 0, framesFound: 1, fps: 8,
+      const trim = cp.computeLiveRecordingAudioTrim({
+        segmentStartMs: 0, framesFound: 1, fps: 8, captureOffsetMs: 0, sampleRate: 8000, channels: 1,
       });
       const badRunner: cp.CommandRunnerFn = async () => ({ code: 2, stdout: "", stderr: "boom processing" });
       await expect(
         cp.processAudioSegments(badRunner, {
           ffmpegPath: "ffmpeg",
-          segments: [{ sceneId: "a", segmentIndex: 0, source: "s.monitor", rawPath: raw, processedPath: path.join(dir, "a.wav"), alignment }],
+          segments: [{ sceneId: "a", segmentIndex: 0, source: "s.monitor", rawPath: raw, processedPath: path.join(dir, "a.wav"), trim }],
           combinedPath: path.join(dir, "combined.wav"),
         }),
       ).rejects.toThrow(/audio processing failed.*boom processing/s);
@@ -5729,14 +6219,14 @@ describe("opt-in audio: segment processing with a fake runner", () => {
           segments: [{
             sceneId: "a", segmentIndex: 0, source: "s.monitor", rawPath: raw,
             processedPath: path.join(dir, "a.wav"),
-            alignment: undefined as unknown as cp.AudioAlignment,
+            trim: undefined as unknown as cp.LiveRecordingAudioTrim,
           }],
           combinedPath: path.join(dir, "combined.wav"),
         }),
-      ).rejects.toThrow(/alignment is missing/);
+      ).rejects.toThrow(/trim is missing/);
       await expect(
         cp.processAudioSegments(badRunner, { ffmpegPath: "ffmpeg", segments: [], combinedPath: path.join(dir, "c.wav") }),
-      ).rejects.toThrow(/at least one captured segment/);
+      ).rejects.toThrow(/at least one live recording segment trim/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -5744,6 +6234,14 @@ describe("opt-in audio: segment processing with a fake runner", () => {
 });
 
 describe("opt-in audio: PulseAudioCapture wrapper (fake spawn)", () => {
+  // ffmpeg reports the Pulse input origin in its stderr header under
+  // `-wallclock 1`: start 50.005s => 50005 epoch ms, deliberately
+  // distinct from the fake process-spawn times below (49000).
+  const HEADER_50005 =
+    "Input #0, pulse, from 'devin_output.monitor':\n" +
+    "  Duration: N/A, start: 50.005, bitrate: 1411 kb/s\n" +
+    "    Stream #0:0: Audio: pcm_s16le, 44100 Hz, stereo, s16, 1411 kb/s\n";
+
   function fakeProc(onKill?: (proc: EventEmitter) => void) {
     const proc = new EventEmitter() as EventEmitter & {
       pid: number;
@@ -5764,7 +6262,39 @@ describe("opt-in audio: PulseAudioCapture wrapper (fake spawn)", () => {
     return proc;
   }
 
-  test("stop() terminates, reports bytes from the raw file, and never uses a shell", async () => {
+  function emitSoon(proc: ReturnType<typeof fakeProc>, text: string): void {
+    setTimeout(() => proc.stderr.emit("data", Buffer.from(text)), 0);
+  }
+
+  function sequenceNow(values: number[]): () => number {
+    let index = 0;
+    return () => values[Math.min(index++, values.length - 1)] as number;
+  }
+
+  type FakeProc = ReturnType<typeof fakeProc>;
+  function asSpawnFn(proc: FakeProc): NonNullable<cp.AudioCaptureStartOptions["spawnFn"]> {
+    return (() => proc) as unknown as NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>;
+  }
+
+  test("ffmpeg Pulse input header start: parses to epoch ms; missing/malformed parses to null", () => {
+    expect(
+      cp.parseFfmpegPulseStreamStartMs(
+        "Input #0, pulse, from 'devin_output.monitor':\n  Duration: N/A, start: 1796825786.353872, bitrate: 1411 kb/s\n",
+      ),
+    ).toBe(1796825786354);
+    expect(cp.parseFfmpegPulseStreamStartMs("  Duration: 00:00:02.00, start: 1796825786, bitrate: 1411 kb/s")).toBe(1796825786000);
+    expect(cp.parseFfmpegPulseStreamStartMs(HEADER_50005)).toBe(50005);
+    expect(cp.parseFfmpegPulseStreamStartMs("Connection refused")).toBeNull();
+    expect(cp.parseFfmpegPulseStreamStartMs("")).toBeNull();
+    expect(cp.parseFfmpegPulseStreamStartMs("  Duration: N/A, start: N/A, bitrate: 0 kb/s")).toBeNull();
+    expect(cp.parseFfmpegPulseStreamStartMs("  Duration: N/A, start: -1.5, bitrate: 0 kb/s")).toBeNull();
+    expect(cp.parseFfmpegPulseStreamStartMs("  Duration: N/A, start: 0, bitrate: 0 kb/s")).toBeNull();
+    expect(cp.parsePulseAudioStreamStartMs).toBe(cp.parseFfmpegPulseStreamStartMs);
+    expect(cp.parseAudioCaptureStreamStartMs).toBe(cp.parseFfmpegPulseStreamStartMs);
+    expect(cp.parseFfmpegStreamStartMs).toBe(cp.parseFfmpegPulseStreamStartMs);
+  });
+
+  test("stop() terminates, reports bytes, uses the parsed stream-start (not spawn), and feeds clock-sync/trim", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
     try {
       const rawPath = path.join(dir, "segment-000-a.raw");
@@ -5775,28 +6305,75 @@ describe("opt-in audio: PulseAudioCapture wrapper (fake spawn)", () => {
         ffmpegPath: "ffmpeg",
         source: "devin_output.monitor",
         rawPath,
-        startupGraceMs: 0,
-        nowFn: () => 5000,
+        streamStartTimeoutMs: 1000,
+        // 49000 at spawn (constructor), then 80000 at stop: the parsed
+        // 50005 origin must be used, never either spawn/stop read.
+        nowFn: sequenceNow([49000, 80000]),
         spawnFn: (cmd) => {
           seenCmd = [...cmd];
+          emitSoon(proc, HEADER_50005);
           return proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>;
         },
       });
       expect(seenCmd).toEqual([
-        "ffmpeg", "-y", "-f", "pulse", "-i", "devin_output.monitor",
+        "ffmpeg", "-y", "-f", "pulse", "-wallclock", "1", "-fragment_size", "4096", "-frame_size", "1024",
+        "-i", "devin_output.monitor",
         "-f", "s16le", "-ac", "2", "-ar", "44100", rawPath,
       ]);
-      expect(capture.startedAtMs).toBe(5000);
+      // Process spawn stays distinct from the parsed stream origin.
+      expect(capture.processSpawnedAtMs).toBe(49000);
+      expect(capture.process_spawned_at_ms).toBe(49000);
+      expect(capture.startedAtMs).toBe(50005);
+      expect(capture.streamStartedAtMs).toBe(50005);
+      expect(capture.stream_started_at_ms).toBe(50005);
       const stopped = await capture.stop();
       expect(proc.killedWith).toBe("SIGTERM");
       expect(stopped.bytes).toBe(1764);
       expect(stopped.rawPath).toBe(rawPath);
+      expect(stopped.startedAtMs).toBe(50005);
+      expect(stopped.started_at_ms).toBe(50005);
+      expect(stopped.streamStartedAtMs).toBe(50005);
+      expect(stopped.stream_started_at_ms).toBe(50005);
+      expect(stopped.processSpawnedAtMs).toBe(49000);
+      expect(stopped.process_spawned_at_ms).toBe(49000);
+      expect(stopped.stoppedAtMs).toBe(80000);
+      // Clock-sync/trim is anchored on the parsed 50005 origin: the
+      // sample's zero interval is [52000, 52010] at elapsed 2000ms, so
+      // recording-zero is its midpoint 52005 and capture_offset_ms is
+      // 52005 - 50005 = 2000ms. A
+      // spawn-time origin (49000) would wrongly give 3005ms / 3.005s.
+      const sync = cp.buildRecordingAudioClockSync({
+        captureStartedAtMs: stopped.startedAtMs,
+        captureStoppedAtMs: stopped.stoppedAtMs,
+        samples: [{ elapsed_ms: 2000, wall_before_ms: 54000, wall_after_ms: 54010 }],
+      });
+      expect(sync).toMatchObject({ capture_started_at_ms: 50005, recording_zero_wall_ms: 52005, capture_offset_ms: 2000 });
+      const trim = cp.computeLiveRecordingAudioTrim({ segmentStartMs: 0, framesFound: 8, fps: 8, clockSync: sync });
+      expect(trim.trimStartSec).toBeCloseTo(2, 9);
+      expect(trim.captureOffsetMs).toBe(2000);
+      // The persisted metadata carries the parsed origin, with spawn kept separate.
+      const meta = cp.validateRecordingAudioMetadata({
+        capture_mode: cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+        source: "devin_output.monitor",
+        sample_rate: 44100,
+        channels: 2,
+        file: cp.RECORDING_AUDIO_FILENAME,
+        raw_path: rawPath,
+        bytes: stopped.bytes,
+        capture_started_at_ms: stopped.startedAtMs,
+        capture_stopped_at_ms: stopped.stoppedAtMs,
+        process_spawned_at_ms: stopped.process_spawned_at_ms,
+        clock_sync: sync,
+      });
+      expect(meta.capture_started_at_ms).toBe(50005);
+      expect(meta.process_spawned_at_ms).toBe(49000);
+      expect(meta.clock_sync.capture_started_at_ms).toBe(50005);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("stop() fails clearly when the capture produced no bytes", async () => {
+  test("stop() fails clearly when the capture produced no bytes (valid header present)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
     try {
       const rawPath = path.join(dir, "segment-000-a.raw");
@@ -5805,28 +6382,101 @@ describe("opt-in audio: PulseAudioCapture wrapper (fake spawn)", () => {
         ffmpegPath: "ffmpeg",
         source: "devin_output.monitor",
         rawPath,
-        nowFn: () => 1000,
-        spawnFn: () =>
-          proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>,
+        nowFn: sequenceNow([49000, 80000]),
+        spawnFn: () => {
+          emitSoon(proc, HEADER_50005);
+          return proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>;
+        },
       });
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      expect(capture.startedAtMs).toBe(50005);
       await expect(capture.stop()).rejects.toThrow(/produced no bytes.*devin_output\.monitor/s);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("startup failure (ffmpeg exits during the grace window) fails the start", async () => {
+  test("start fails (bounded) when no stream-start header arrives, rather than falling back to spawn", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
     try {
       const proc = fakeProc();
-      proc.stderr.emit("data", Buffer.from("Connection refused"));
       await expect(
         cp.startPulseAudioCapture({
           ffmpegPath: "ffmpeg",
           source: "devin_output.monitor",
           rawPath: path.join(dir, "x.raw"),
-          startupGraceMs: 30,
+          streamStartTimeoutMs: 60,
+          nowFn: () => 49000,
+          spawnFn: asSpawnFn(proc),
+        }),
+      ).rejects.toThrow(
+        /stream-start timed out after 60ms: missing ffmpeg Pulse input header.*process_spawned_at_ms=49000.*refusing to fall back to process spawn time/s,
+      );
+      // The failed start terminates the recorder instead of leaving it running.
+      expect(proc.killedWith).toBe("SIGKILL");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("start fails clearly on a malformed stream-start header, rather than falling back to spawn", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
+    try {
+      const proc = fakeProc();
+      await expect(
+        cp.startPulseAudioCapture({
+          ffmpegPath: "ffmpeg",
+          source: "devin_output.monitor",
+          rawPath: path.join(dir, "x.raw"),
+          streamStartTimeoutMs: 1000,
+          nowFn: () => 49000,
           spawnFn: () => {
+            emitSoon(proc, "  Duration: N/A, start: N/A, bitrate: 0 kb/s\n");
+            return proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>;
+          },
+        }),
+      ).rejects.toThrow(/malformed ffmpeg Pulse input stream-start header.*N\/A.*refusing to fall back to process spawn time/s);
+      expect(proc.killedWith).toBe("SIGKILL");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("stop() with bytes but no stream-start header fails rather than using spawn time", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
+    try {
+      const rawPath = path.join(dir, "segment-000-a.raw");
+      writeFileSync(rawPath, Buffer.alloc(1764));
+      const proc = fakeProc();
+      const capture = new cp.PulseAudioCapture({
+        ffmpegPath: "ffmpeg",
+        source: "devin_output.monitor",
+        rawPath,
+        nowFn: sequenceNow([49000, 80000]),
+        spawnFn: asSpawnFn(proc),
+      });
+      expect(capture.processSpawnedAtMs).toBe(49000);
+      expect(capture.streamStartedAtMs).toBeNull();
+      await expect(capture.stop()).rejects.toThrow(
+        /missing ffmpeg Pulse input stream-start header.*process_spawned_at_ms=49000.*refusing to fall back to process spawn time/s,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("start fails when ffmpeg exits during startup even after a valid header arrived", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
+    try {
+      const proc = fakeProc();
+      await expect(
+        cp.startPulseAudioCapture({
+          ffmpegPath: "ffmpeg",
+          source: "devin_output.monitor",
+          rawPath: path.join(dir, "x.raw"),
+          streamStartTimeoutMs: 1000,
+          spawnFn: () => {
+            emitSoon(proc, HEADER_50005);
             setTimeout(() => proc.emit("exit", 1), 0);
             return proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>;
           },
@@ -5836,10 +6486,36 @@ describe("opt-in audio: PulseAudioCapture wrapper (fake spawn)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("startup failure (ffmpeg exits before the header during the wait) fails the start", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
+    try {
+      const proc = fakeProc();
+      await expect(
+        cp.startPulseAudioCapture({
+          ffmpegPath: "ffmpeg",
+          source: "devin_output.monitor",
+          rawPath: path.join(dir, "x.raw"),
+          startupGraceMs: 1000,
+          spawnFn: () => {
+            emitSoon(proc, "Connection refused\n");
+            setTimeout(() => proc.emit("exit", 1), 0);
+            return proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>;
+          },
+        }),
+      ).rejects.toThrow(/exited during startup.*missing ffmpeg Pulse input stream-start header/s);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
-describe("opt-in audio: exportSceneSegment capture integration (fake native client)", () => {
-  function audioSegmentInput(overrides: Partial<cp.ExportSegmentInput> = {}): cp.ExportSegmentInput {
+describe("exportSceneSegment: no audio capture during export (fake native client)", () => {
+  // Export never captures game audio anymore: live recording audio
+  // is captured during native recording and only trimmed (by the
+  // export phase, after all segments) from the whole-record sidecar.
+  // The old per-step capture/timestamp/alignment path is removed.
+  function segmentInput(): cp.ExportSegmentInput {
     return {
       exportCamera: "pose",
       warmupMs: 0,
@@ -5856,15 +6532,13 @@ describe("opt-in audio: exportSceneSegment capture integration (fake native clie
       shotDefaults: { fov: 55, roll: 0 },
       expectedPlayerPosition: [10, 80, 0],
       replaySpeed: 1,
-      ...overrides,
     };
   }
 
-  function poseAudioClient(totalFrames: number, opts: { failExportStart?: boolean } = {}) {
+  function poseClient(totalFrames: number) {
     const state = { started: false, stepped: 0, polls: 0 };
     const client = new FakeNativeControl(async (line) => {
       if (line.startsWith("export start")) {
-        if (opts.failExportStart) throw new Error("export start boom");
         state.started = true;
         state.stepped = 0;
         state.polls = 0;
@@ -5895,184 +6569,10 @@ describe("opt-in audio: exportSceneSegment capture integration (fake native clie
     return { client, state };
   }
 
-  function fakeAudioFactory(behavior: { bytes?: number; failStart?: boolean } = {}) {
-    const calls: Array<cp.AudioCaptureStartOptions & { ffmpegPath: string }> = [];
-    let stopCalls = 0;
-    const factory: cp.AudioCaptureFactory = async (opts) => {
-      calls.push(opts);
-      if (behavior.failStart) throw new Error("pulse boom");
-      const startedAtMs = opts.nowFn?.() ?? 0;
-      return {
-        rawPath: opts.rawPath,
-        source: opts.source,
-        startedAtMs,
-        stop: async () => {
-          stopCalls += 1;
-          const stoppedAtMs = opts.nowFn?.() ?? startedAtMs;
-          return {
-            rawPath: opts.rawPath,
-            raw_path: opts.rawPath,
-            source: opts.source,
-            startedAtMs,
-            started_at_ms: startedAtMs,
-            stoppedAtMs,
-            stopped_at_ms: stoppedAtMs,
-            bytes: behavior.bytes ?? 4096,
-          };
-        },
-      };
-    };
-    return { factory, calls, stopCalls: () => stopCalls };
-  }
-
-  test("pose mode captures around export start, timestamps each step, stops after drain, and aligns", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
-    try {
-      const clock = fakeClock();
-      const { client } = poseAudioClient(2);
-      const fake = fakeAudioFactory();
-      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
-        sleepFn: clock.sleepFn,
-        nowFn: clock.nowFn,
-        minWaitMs: 0,
-        pollMs: 10,
-        timeoutMs: 5000,
-        snapshotFrames: async () => new Set<string>(),
-        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
-        audio: true,
-        audioSource: "devin_output.monitor",
-        audioDir: dir,
-        ffmpegPath: "ffmpeg-custom",
-        pulseServer: "/tmp/pulse-test/native",
-        audioCaptureFactory: fake.factory,
-      });
-      expect(result.passed).toBe(true);
-      expect(result.error).toBeNull();
-      expect(fake.calls).toHaveLength(1);
-      expect(fake.stopCalls()).toBe(1);
-      const started = fake.calls[0] as cp.AudioCaptureStartOptions;
-      expect(started.ffmpegPath).toBe("ffmpeg-custom");
-      expect(started.source).toBe("devin_output.monitor");
-      expect(started.env?.["PULSE_SERVER"]).toBe("/tmp/pulse-test/native");
-      expect(started.env?.["HORIZON_NO_AUDIO"]).toBeUndefined();
-      expect(result.audio?.enabled).toBe(true);
-      expect(result.audio?.source).toBe("devin_output.monitor");
-      expect(result.audio?.raw_path).toBe(path.join(dir, "segment-000-test_scene.raw"));
-      expect(result.audio?.bytes).toBe(4096);
-      expect(result.audio?.step_timestamps).toHaveLength(2);
-      expect(result.audio?.step_timestamps.map((s) => s.index)).toEqual([0, 1]);
-      for (const step of result.audio?.step_timestamps ?? []) {
-        expect(step.afterMs).toBeGreaterThanOrEqual(step.beforeMs);
-      }
-      expect(result.audio?.alignment).toBeTruthy();
-      expect(result.audio?.alignment?.firstKeptFrameIndex).toBe(0);
-      expect(result.audio?.alignment?.framesFound).toBe(2);
-      expect(result.audio?.trim_start_sec).toBeCloseTo(result.audio?.alignment?.trimStartSec ?? -1, 9);
-      expect(result.audio?.tempo).toBeCloseTo(
-        (result.audio?.captured_duration_sec ?? 0) / (result.audio?.target_duration_sec ?? 1),
-        9,
-      );
-      expect(result.audio?.error).toBeNull();
-      // Recorder started before `export start` was sent.
-      const exportStartIndex = result.commands.findIndex((line) => line.startsWith("export start"));
-      expect(exportStartIndex).toBeGreaterThan(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("step timestamps use completion time (after the held/idle wait), including the final drained frame", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-ts-"));
-    try {
-      const clock = fakeClock();
-      const stepReturnTimes: number[] = [];
-      const completionTimes: number[] = [];
-      const state = { started: false, stepped: 0, polls: 0 };
-      const client = new FakeNativeControl(async (line) => {
-        if (line.startsWith("export start")) {
-          state.started = true;
-          state.stepped = 0;
-          state.polls = 0;
-          return { state: "held", held: true, queued: false };
-        }
-        if (line.startsWith("camera pose")) return { ok: true };
-        if (line === "export step 1") {
-          state.stepped += 1;
-          state.polls = 0;
-          // The step command returns as soon as the frame is queued.
-          stepReturnTimes.push(clock.nowFn());
-          return { ok: true };
-        }
-        if (line === "export status") {
-          if (!state.started) return { state: "idle" };
-          if (state.stepped === 0) return { state: "held", held: true, queued: false };
-          state.polls += 1;
-          if (state.polls === 1) {
-            // Frame rendering time passes while the harness waits:
-            // the clock jumps well past the step-return time before
-            // the next poll reports completion.
-            clock.advance(777);
-            return { state: "queued", queued: true, held: false, frames_done: state.stepped, frames_total: 2 };
-          }
-          if (state.polls === 2) completionTimes.push(clock.nowFn());
-          if (state.stepped >= 2) {
-            return { state: "idle", held: false, queued: false, frames_done: state.stepped, frames_total: 2 };
-          }
-          return { state: "held", held: true, queued: false, frames_done: state.stepped, frames_total: 2 };
-        }
-        if (line === "studio replay status") return { position_ms: 5000 };
-        if (line === "status") return WORLD_READY;
-        return { ok: true };
-      });
-      const fake = fakeAudioFactory();
-      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
-        sleepFn: clock.sleepFn,
-        nowFn: clock.nowFn,
-        minWaitMs: 0,
-        pollMs: 10,
-        timeoutMs: 5000,
-        snapshotFrames: async () => new Set<string>(),
-        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
-        audio: true,
-        audioSource: "devin_output.monitor",
-        audioDir: dir,
-        audioCaptureFactory: fake.factory,
-      });
-      expect(result.passed).toBe(true);
-      expect(stepReturnTimes).toHaveLength(2);
-      expect(completionTimes).toHaveLength(2);
-      const steps = result.audio?.step_timestamps ?? [];
-      expect(steps.map((s) => s.index)).toEqual([0, 1]);
-      for (let i = 0; i < steps.length; i += 1) {
-        const step = steps[i] as cp.AudioStepTimestamp;
-        // beforeMs is the step-issue time; afterMs is completion
-        // (held/idle poll after the 777ms render jump + poll sleep),
-        // strictly later than when `export step 1` merely queued.
-        expect(step.beforeMs).toBe(stepReturnTimes[i]);
-        expect(step.afterMs).toBeGreaterThan(stepReturnTimes[i] as number);
-        expect(step.afterMs).toBe(completionTimes[i]);
-      }
-      // The final drained frame is timestamped too (its afterMs is
-      // the idle-completion time, and alignment uses it as trim end).
-      expect(steps[1]?.afterMs).toBe(completionTimes[1]);
-      expect(result.audio?.trim_end_sec).toBeCloseTo(
-        ((completionTimes[1] as number) - (result.audio?.capture_started_at_ms ?? 0)) / 1000,
-        9,
-      );
-      // Poses/steps were still issued in order before each wait.
-      const poseCount = result.commands.filter((line) => line.startsWith("camera pose")).length;
-      expect(poseCount).toBe(2);
-      expect(result.commands.filter((line) => line === "export step 1")).toHaveLength(2);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("default (no --audio) never starts a capture and leaves result.audio absent", async () => {
+  test("pose export completes with no audio field and no capture side effects", async () => {
     const clock = fakeClock();
-    const { client } = poseAudioClient(2);
-    const fake = fakeAudioFactory();
-    const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
+    const { client } = poseClient(2);
+    const result = await cp.exportSceneSegment(client, segmentInput(), {
       sleepFn: clock.sleepFn,
       nowFn: clock.nowFn,
       minWaitMs: 0,
@@ -6080,141 +6580,12 @@ describe("opt-in audio: exportSceneSegment capture integration (fake native clie
       timeoutMs: 5000,
       snapshotFrames: async () => new Set<string>(),
       collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
-      audioCaptureFactory: fake.factory,
     });
     expect(result.passed).toBe(true);
-    expect(fake.calls).toHaveLength(0);
-    expect(result.audio).toBeUndefined();
-  });
-
-  test("audio in replay mode is rejected in the segment before any export command", async () => {
-    const clock = fakeClock();
-    const { client } = poseAudioClient(2);
-    const fake = fakeAudioFactory();
-    const result = await cp.exportSceneSegment(
-      client,
-      audioSegmentInput({ exportCamera: "replay", shot: undefined, center: undefined }),
-      {
-        sleepFn: clock.sleepFn,
-        nowFn: clock.nowFn,
-        minWaitMs: 0,
-        pollMs: 10,
-        audioEnabled: true,
-        audioCaptureFactory: fake.factory,
-      },
-    );
-    expect(result.passed).toBe(false);
-    expect(result.error).toMatch(/audio capture requires --export-camera pose.*replay-mode audio capture is unsupported/s);
-    expect(result.commands).toHaveLength(0);
-    expect(fake.calls).toHaveLength(0);
-    expect(result.audio?.error).toMatch(/requires --export-camera pose/);
-  });
-
-  test("capture start failure fails the segment clearly and sends no export start", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
-    try {
-      const clock = fakeClock();
-      const { client } = poseAudioClient(2);
-      const fake = fakeAudioFactory({ failStart: true });
-      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
-        sleepFn: clock.sleepFn,
-        nowFn: clock.nowFn,
-        minWaitMs: 0,
-        pollMs: 10,
-        timeoutMs: 5000,
-        snapshotFrames: async () => new Set<string>(),
-        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
-        audio: true,
-        audioDir: dir,
-        audioCaptureFactory: fake.factory,
-      });
-      expect(result.passed).toBe(false);
-      expect(result.error).toMatch(/audio capture failed to start.*pulse boom/s);
-      expect(result.commands.some((line) => line.startsWith("export start"))).toBe(false);
-      expect(fake.stopCalls()).toBe(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("zero-byte capture fails the segment instead of silently dropping audio", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
-    try {
-      const clock = fakeClock();
-      const { client } = poseAudioClient(2);
-      const fake = fakeAudioFactory({ bytes: 0 });
-      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
-        sleepFn: clock.sleepFn,
-        nowFn: clock.nowFn,
-        minWaitMs: 0,
-        pollMs: 10,
-        timeoutMs: 5000,
-        snapshotFrames: async () => new Set<string>(),
-        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
-        audio: true,
-        audioDir: dir,
-        audioCaptureFactory: fake.factory,
-      });
-      expect(result.passed).toBe(false);
-      expect(result.error).toMatch(/produced no bytes/);
-      expect(fake.stopCalls()).toBe(1);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("a failing export still stops the recorder (no process left running)", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
-    try {
-      const clock = fakeClock();
-      const { client } = poseAudioClient(2, { failExportStart: true });
-      const fake = fakeAudioFactory();
-      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
-        sleepFn: clock.sleepFn,
-        nowFn: clock.nowFn,
-        minWaitMs: 0,
-        pollMs: 10,
-        timeoutMs: 5000,
-        snapshotFrames: async () => new Set<string>(),
-        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
-        audio: true,
-        audioDir: dir,
-        audioCaptureFactory: fake.factory,
-      });
-      expect(result.passed).toBe(false);
-      expect(result.error).toMatch(/export start boom/);
-      expect(fake.stopCalls()).toBe(1);
-      expect(result.audio?.bytes).toBe(4096);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("colliding scene ids still get unique raw paths via the segment index", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
-    try {
-      const clock = fakeClock();
-      const { client } = poseAudioClient(2);
-      const fake = fakeAudioFactory();
-      const result = await cp.exportSceneSegment(
-        client,
-        audioSegmentInput({ sceneId: "a/b", segmentIndex: 7 }),
-        {
-          sleepFn: clock.sleepFn,
-          nowFn: clock.nowFn,
-          minWaitMs: 0,
-          pollMs: 10,
-          timeoutMs: 5000,
-          audio: true,
-          audioDir: dir,
-          audioCaptureFactory: fake.factory,
-        },
-      );
-      expect(result.audio?.raw_path).toBe(path.join(dir, "segment-007-a_b.raw"));
-      expect(fake.calls[0]?.rawPath).toBe(path.join(dir, "segment-007-a_b.raw"));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    expect(result.error).toBeNull();
+    expect("audio" in result).toBe(false);
+    expect(result.commands.filter((line) => line.startsWith("camera pose"))).toHaveLength(2);
+    expect(result.commands.filter((line) => line === "export step 1")).toHaveLength(2);
   });
 });
 {}

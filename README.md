@@ -342,6 +342,13 @@ nominal 20 TPS; the manifest segment records it as `camera_path`
 (wall/server durations, tick rate, sample interval, point count,
 `preroll_ms`, and a `start_pose` sampled at the pre-roll time, not
 the path's first t=0 point).
+Orbit poses are camera/eye positions, but the server path teleports
+the player entity origin (feet), so dense server points (and
+`start_pose`) subtract the 1.62-block player eye height from Y
+(`PLAYER_EYE_HEIGHT`) — the recording player's eye, and its audio
+listener, then land exactly on the intended orbit. Export camera
+poses stay at eye positions; sound-cue positions are world
+positions and are never converted.
 Roll/fov are not supported by the server API, so they are not baked.
 Export scene-aware readiness expects the baked `start_pose` (falling
 back to the scene vantage for old recordings) and verifies only the
@@ -434,27 +441,59 @@ Prerequisites: a running server with this mod (`$LIVECAM_TOKEN` or
 resources, and `ffmpeg` on `PATH` (or `--ffmpeg-path`; the harness
 fails clearly if it is absent).
 
-**Opt-in audio (`--audio`, pose export only).** Add `--audio` (with
-`--export-camera pose`; replay mode and `--record-only` reject it) to
-capture real game audio during native playback and mux it as an AAC
-track (`--audio-bitrate`, default `160k`). Requirements: a PulseAudio
-server with a monitor source (`pactl` is probed via
-`pactl get-default-source`, falling back to `devin_output.monitor`;
-override with `--audio-source SOURCE`). The export client is launched
-with `HORIZON_AUDIO=1` and no `HORIZON_NO_AUDIO`; when `PULSE_SERVER`
-is unset the harness resolves it from the caller's
-`~/.config/pulse/*-runtime` symlinks (the client's isolated
-`XDG_CONFIG_HOME` is not used for discovery). Each segment records raw
-s16le PCM (`44100Hz`, stereo) into `audio/segment-NNN-<scene>.raw`
-just before `export start`, and per-`export step 1` wall-clock
-timestamps — recorded at frame *completion* (after the held/idle wait
-returns, not when the step merely queues the frame) — trim/tempo-adjust
-it to the kept frames before the AAC
-mux; a capture that cannot start or produces no bytes fails the
-export instead of silently omitting audio. Sound assets must be
-prepared first (`horizon-prepare sounds`) — without them the track is
-still a valid (silent/quiet) AAC track, reported via `peak`/
-warnings in the `audio` section of `summary.json`:
+**Opt-in live recording audio (`--audio`, native recorder).** Add
+`--audio` to record the game audio a real player receives, exactly
+as received, and mux it as an AAC track (`--audio-bitrate`, default
+`160k`). The *recording* client — not the export client — is launched
+with `HORIZON_AUDIO=1` and no `HORIZON_NO_AUDIO`, and PulseAudio is
+captured for the whole live recording: started just before
+`studio record start`, stopped after `studio record stop`, into
+`recording-audio.raw` (raw s16le, `44100Hz`, stereo) in `--out-dir`.
+Positional attenuation/panning therefore follows the recording
+player's eye (the game sets its audio listener from the render
+camera every frame), and its timing is recording time, 1:1 with a
+verification player following the same body path. The manifest's
+`recording_audio.clock_sync` maps recording elapsed ms onto capture
+time (recording-zero estimated by intersecting the zero intervals
+of bracketed `studio record status` replies with the
+`studio record start` bracket and capture-start lower bound;
+`studio_record_status` stays the authoritative elapsed source — see
+`docs/cinematic-production.md` for the exact semantics and
+tolerance). The capture origin
+`capture_started_at_ms` is the Pulse input stream's wallclock
+initial PTS parsed from ffmpeg's input header
+(`Duration: ..., start: <epoch seconds>`, with `-wallclock 1
+-fragment_size 4096 -frame_size 1024` passed before `-i`) — not the
+ffmpeg process spawn time, which precedes Pulse initialization and
+is kept only as diagnostic `process_spawned_at_ms`. Startup waits a
+bounded time for that header and fails clearly if it is missing or
+malformed rather than falling back to spawn time. This is
+control-plane synchronization with residual uncertainty in tens of
+ms under CPU load, not sample-accurate hardware timestamps (and
+`--skip-record` recomputes the estimate from the stored raw
+samples, so older takes benefit). Export launches silently
+and only trims the sidecar at each segment's kept-frame recording
+interval (accounting for `trim_start_ms`; the export warmup head
+never shifts production audio), pads an exact-duration tail only if
+the capture ends short, concatenates, and muxes AAC — nothing is
+tempo-adjusted, and the old frame-stepped export capture is gone.
+A capture that cannot start, whose ffmpeg Pulse stream-start
+header is missing/malformed, that produces no bytes, or that cannot
+be clock-synced fails clearly; `--skip-record --audio` requires the
+matching sidecar + metadata and otherwise instructs a re-record
+with `--audio`. Requirements: a PulseAudio server with a monitor
+source (`pactl` is probed via `pactl get-default-source`, falling
+back to `devin_output.monitor`; override with `--audio-source
+SOURCE`); when `PULSE_SERVER` is unset the harness resolves it from
+the caller's `~/.config/pulse/*-runtime` symlinks (the client's
+isolated `XDG_CONFIG_HOME` is not used for discovery). Browser
+recording rejects `--audio` (native only); `--record-only --audio`
+records the sidecar for a later export. Sound assets must be
+prepared before recording (`horizon-prepare sounds`) — without them
+the track is still the valid recorded audio (silent/quiet), reported
+via `peak`/warnings in the `audio` section of `summary.json`;
+silent/quiet windows (sparse Minecraft music included) warn but
+never fail:
 
 ```bash
 LIVECAM_TOKEN=... bun run tools/cinematic_video.ts \
@@ -529,9 +568,104 @@ uses this for every scene: biome music at 0 ms (volume 1,
 `min_volume` 0.35, `music`) and one accent at 900 ms (volume 1,
 `min_volume` 0.7, `master` — village bell, forest
 wolf, ice rabbit, cherry bee loop, mountain goat, desert camel),
-relying on the center-pos and recording-player defaults; re-exporting
-with `--audio --export-camera pose` then captures those recorded cues
-aligned to the kept frames.
+relying on the center-pos and recording-player defaults; with
+`--audio` those cues are heard live by the recording player and
+land in the whole-record sidecar, so export only trims them onto
+the kept frames (re-exporting without a sidecar cannot recover
+them — re-record with `--audio` instead).
+
+**Verifying live-audio parity (`tools/verify_audio_parity.ts`).** The
+production claim is that cinematic `--audio` captures the *recording*
+player's live audio — exactly what a real player receives at the
+recording pose. This harness checks that claim with a second real
+player: it runs the camera role (`CameraBot`) and a verification role
+(`VerifyBot`) as **sequential** native-client passes on the same server
+(they must not run simultaneously, or both would mix into the same
+PulseAudio monitor), teleports each pass's player to the exact same
+body pose, primes the cue sound (see below), then fires one identical
+deterministic cue matrix through the server admin API and compares
+the two PulseAudio captures (`camera.raw` / `verification.raw`) plus a
+report (`audio-parity-report.json`) in `--out-dir`:
+
+```bash
+LIVECAM_TOKEN=... bun run tools/verify_audio_parity.ts \
+  --server HOST:PORT --server-api SERVER_DIR/.horizon/api.json \
+  --horizon-client /path/to/horizon-client --horizon-resources /path/to/horizon-client/26.3 \
+  --out-dir /tmp/audio-parity
+```
+
+The default pose is a high empty-sky body pose for seed 1234
+(`x=0 y=180 z=0 yaw=0 pitch=0`; override with `--x/--y/--z/--yaw/--pitch`);
+sound positions are derived from the eye height `bodyY + 1.62`, so the
+center cue sits at the player's eye exactly as a real player hears it.
+Every matrix cue is the same fixed single-file sound
+(`minecraft:block.note_block.bell`, volume 2, pitch 1, `master`,
+targeted only at the active pass player) — center, +8x, −8x, +12y,
++16z, +24z — under deterministic clear-weather/day conditions with any
+music bed stopped first. Volume 2 (not 1) is deliberate: in
+Horizon/vanilla semantics `playsound` volume above 1 extends the
+attenuation range (≈16×volume blocks, so 32 here) instead of
+amplifying, putting every matrix cue inside the falloff (vanilla-style
+gains ≈1, 0.75, 0.75, 0.625, 0.5, 0.25) with no `min_volume` floor
+masking the positional attenuation; the old volume-1 matrix sat the
++16z cue exactly on the zero-gain boundary and floored the far cue
+with `min_volume 0.5`, testing neither. Each pass also **primes** the
+exact bell sound twice — *early*, immediately after the join/world-ready
+wait and before gamemode/teleport, at the controlled eye coordinates
+with a prime-only `min_volume` of exactly 0.01 (`PRIME_MIN_VOLUME`;
+matrix cues carry no `min_volume` at all and are unchanged — without
+a positive `minVolume`, Horizon/vanilla suppresses a positional sound
+for a target outside the 32-block range, and a fresh player joining
+at the world surface can be far outside that range from the sky eye
+pose before teleport, so a no-`minVolume` prime might never reach the
+client and the decode cache would not be warmed; priming is not
+positionally meaningful and may be repositioned/attenuated by vanilla
+`minVolume` semantics from the stale pre-teleport listener — it exists
+only to force delivery/decode-cache warming before teleport) — then
+teleports, waits for the pose under
+explicit tight tolerances (0.1 blocks horizontal rather than the
+shared helper's loose 5-block default; the observed
+position/yaw/pitch from the native `status` reply is gated and
+recorded per pass in the report as `observed_pose`), stops
+music/master sounds, and waits a fixed long slack (8s, ≳11s from the
+first prime to the capture) before capturing: Horizon's engine
+decodes static sounds asynchronously, so a fresh client's first play
+can attach seconds late under load, skewing the first onset
+intervals — or, worst case, leaking a prime panned from the stale
+pre-teleport pose into the capture to mask the center cue, including
+when both passes are contaminated identically. Time, not `stopsound`
+(stop-before-attach is unproven), is the guarantee, backed by a
+pre-matrix guard: the window before the earliest legitimate center
+onset is measured (`pre_cue` in the report) and any cue group
+beginning materially before its scheduled time hard-fails instead of
+counting as a matrix cue. Priming runs per pass (the cache is per
+client) and outside the capture, which then starts immediately before
+the matrix and holds exactly the six cues. Detection uses a −45dB RMS
+absolute floor above observed low-level Pulse/client noise (~0.003
+RMS) while still passing the quietest real cues. The passes are
+compared by cue onset spacing (≤150ms between passes), peak/RMS
+(≤3dB), and stereo balance sign/shape (±x cues opposite-signed, far
+quieter than center are hard checks; center/above/ahead cues landing
+off-center in *both* passes is a reported warning, since the harness
+validates equivalence of two real clients rather than idealized
+vanilla pan correctness — while any pass-vs-pass disagreement stays a
+hard failure; read a both-passes-off-center warning alongside the
+passes' `observed_pose`/`pre_cue` report evidence before accepting
+the shared-pan explanation, since a delayed-prime leak or stale pose
+can make both passes agree on the same wrong balance); samples are
+never required to be bit-identical, since
+two live client/CPAL/Pulse sessions jitter. A PASS proves a
+sequential controlled fixed-cue comparison of two real player clients
+at the same body/eye pose validating positional
+attenuation/panning/timing equivalence within those tolerances — not
+every random ambient/music variant (which is exactly why the cues are
+fixed). Exit code 0 means parity passed; nonzero means parity failed
+or setup failed, with per-cue measurements and failure reasons in the
+report. Prerequisites: a running server with this mod plus its admin
+API file, the mod token (`--mod-token`/`$LIVECAM_TOKEN`), prepared
+sound resources (`horizon-prepare sounds` — without them the bell cues
+are silent and the count check fails), PulseAudio with a monitor
+source, and `ffmpeg` (`--ffmpeg-path`).
 
 Recording defaults to `--recorder native`: the `horizon-client` joins
 the server directly (no web root/resources, relay, browser, or OPFS)
@@ -558,10 +692,14 @@ LIVECAM_TOKEN=... bun run tools/cinematic_video.ts \
 Artifacts in `--out-dir`: `cinematic.mp4` (the deliverable; with
 `--audio` it carries the muxed AAC track),
 `multibiome.mcpr` + `recording-manifest.json` (reusable recording and
-its per-scene timing), `audio/` (with `--audio`: per-segment raw
-`.raw` captures, trimmed `.wav` files, and `combined.wav` behind the
-mux; `summary.json`'s `audio` section reports the source, files,
-per-segment trim/tempo/duration/peak, and warnings), `summary.json`
+its per-scene timing; with `--audio` the manifest also carries
+`recording_audio` clock-sync metadata), `recording-audio.raw` (with
+`--audio`: the whole-record live-audio sidecar export trims),
+`audio/` (with `--audio`: per-segment trimmed `.wav` files and
+`combined.wav` behind the mux; `summary.json`'s `audio` section
+reports `capture_mode` (`live_recording_player_audio`), the source,
+sidecar/clock-sync, per-segment recording-interval trims/durations/
+peak, and warnings), `summary.json`
 (full run evidence), `frames/`
 (per-scene exported frames), `frames-sequence/` (the renumbered
 sequence fed to ffmpeg), `proof/` (first/last frame of every segment),
@@ -570,7 +708,10 @@ native-client game/home/XDG dirs; the caller's `HOME` is preserved for
 X/EGL and isolation uses the `--home` flag plus `HORIZON_HOME`/XDG).
 `--skip-record` reuses an existing `.mcpr` + manifest (`--mcpr` /
 `--manifest`, defaulting to the files above) and runs only the export
-phase; `--record-only` stops after the manifest.
+phase (with `--audio`, only when the matching `recording-audio.raw`
+sidecar + manifest clock-sync metadata are present — otherwise it
+fails instructing a re-record with `--audio`); `--record-only` stops
+after the manifest (and the sidecar, with `--audio`).
 
 ## Documentation map
 
