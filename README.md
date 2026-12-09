@@ -369,6 +369,18 @@ header token field per session (kept only in page memory — never
   tick-rate fields the core actions do not need (timelapse start uses
   that tick rate); the rail may scroll for those, but not for the core
   manual/automatic actions.
+- **Responsive editor modes:** the shell classifies width *and* aspect
+  ratio into three modes. Compact/mobile (narrow or portrait) keeps a
+  vertically scrolling preview-first page with touch-sized icon-first
+  controls. Intermediate/square (tablet, medium windows, or near-1:1
+  aspect ratios such as 900×900) keeps the preview dominant across the
+  top and puts the scene library/inspector side-by-side beneath it.
+  Wide/desktop landscape keeps the three-column Replay-style editor with
+  collapsible/resizable rails and timeline. Resize handles are desktop
+  wide-mode only; compact/square modes never depend on desktop rail
+  chrome. Reusable `web/src/components/ui/` primitives (`FormField`,
+  `StatusPill`, `EmptyState`, `ActionGroup`) keep labels, empty states,
+  verification chips, and wrapped action rows consistent across modes.
 - **Feedback & help:** the UI is minimalist — essential labels and
   chips only, with explanations in hover/focus tooltips (inline SVG
   icon buttons, no external assets) plus `title`/`aria-label`. Every

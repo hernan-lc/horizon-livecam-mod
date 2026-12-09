@@ -55,6 +55,30 @@ export const DEFAULT_LAYOUT: EditorLayout = {
 
 export type PaneId = "left" | "right" | "timeline";
 
+/** Responsive shell modes. `square` is the intermediate/tablet mode,
+ * intentionally including near-1:1 viewport aspect ratios even when the
+ * pixel width would otherwise look desktop-sized. */
+export type ViewportMode = "compact" | "square" | "wide";
+
+export const COMPACT_WIDTH_MAX = 767;
+export const WIDE_WIDTH_MIN = 1280;
+export const PORTRAIT_RATIO_MAX = 0.85;
+export const SQUARE_RATIO_MAX = 1.45;
+
+/** Classify a viewport into the cockpit's three layout modes. Width alone
+ * is not enough: a 1000×1000 editor window is closer to a tablet/square
+ * workspace than to a wide three-column video editor. Invalid inputs fall
+ * back to the least-surprising compact mode. */
+export function viewportModeForSize(width: unknown, height: unknown): ViewportMode {
+  const w = typeof width === "number" ? width : Number(width);
+  const h = typeof height === "number" ? height : Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return "compact";
+  const ratio = w / h;
+  if (w <= COMPACT_WIDTH_MAX || ratio < PORTRAIT_RATIO_MAX) return "compact";
+  if (w < WIDE_WIDTH_MIN || ratio <= SQUARE_RATIO_MAX) return "square";
+  return "wide";
+}
+
 const PANE_BOUNDS: Record<PaneId, { min: number; max: number; fallback: number }> = {
   left: { min: LEFT_RAIL_MIN, max: LEFT_RAIL_MAX, fallback: LEFT_RAIL_DEFAULT },
   right: { min: RIGHT_RAIL_MIN, max: RIGHT_RAIL_MAX, fallback: RIGHT_RAIL_DEFAULT },

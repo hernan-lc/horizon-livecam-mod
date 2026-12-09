@@ -5,6 +5,9 @@ import { startEditorGuide } from "../lib/guide";
 import { ICON_PATHS } from "../lib/icons";
 import IconButton from "./IconButton.vue";
 import StickyStatus from "./StickyStatus.vue";
+import ActionGroup from "./ui/ActionGroup.vue";
+import FormField from "./ui/FormField.vue";
+import StatusPill from "./ui/StatusPill.vue";
 
 const cockpit = useCockpitContext();
 const { token, player, statusData } = cockpit;
@@ -58,69 +61,74 @@ const serverPill = computed(() => {
         </div>
       </div>
 
-      <span
-        class="ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium"
-        :class="
-          serverPill.ok
-            ? 'border-emerald-800 bg-emerald-950 text-emerald-300'
-            : 'border-zinc-700 bg-zinc-900 text-zinc-400'
-        "
+      <StatusPill
+        class="ml-auto"
+        :label="serverPill.text"
+        :tone="serverPill.ok ? 'ok' : 'muted'"
         :title="serverPill.title"
-        role="status"
-      >
-        <span class="h-1.5 w-1.5 rounded-full" :class="serverPill.ok ? 'bg-emerald-400' : 'bg-zinc-500'"></span>
-        {{ serverPill.text }}
-      </span>
+      />
 
-      <div class="flex flex-wrap items-center gap-2">
-        <label class="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
-          Token
+      <div class="order-3 grid w-full min-w-0 grid-cols-2 gap-2 sm:order-none sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+        <FormField
+          inline
+          label="Token"
+          for-id="token"
+          class="min-w-0 sm:w-auto"
+          hint="Bearer token for this session only. It lives in this field and request headers — never stored, never exported."
+        >
           <input
             id="token"
             v-model="token"
             type="password"
             autocomplete="off"
-            placeholder="per-session bearer token"
+            placeholder="token"
             title="Bearer token for this session only. It lives in this field and request headers — never stored, never exported."
             aria-label="Bearer token (session only, never stored)"
-            class="w-44 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:w-52"
+            class="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:w-44 sm:py-1.5"
           />
-        </label>
-        <label class="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
-          Player
+        </FormField>
+        <FormField
+          inline
+          label="Player"
+          for-id="player"
+          class="min-w-0 sm:w-auto"
+          hint="Camera player name. Leave blank to use the server-configured camera_player."
+        >
           <input
             id="player"
             v-model="player"
             placeholder="server default"
             title="Camera player name. Leave blank to use the server-configured camera_player."
             aria-label="Camera player name (blank uses the server default)"
-            class="w-32 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:w-36"
+            class="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-2 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:w-32 sm:py-1.5"
           />
-        </label>
-        <IconButton
-          icon="refresh"
-          label="Refresh"
-          size="sm"
-          title="Refresh server status and the player list"
-          @click="cockpit.refreshLive"
-        />
-        <IconButton
-          id="help-open"
-          icon="book"
-          label="Help"
-          size="sm"
-          variant="ghost"
-          title="Help center: Minecraft render checklist, preview autoplay URL builder, viewer compatibility, troubleshooting, and guided tours"
-          @click="cockpit.openHelp"
-        />
-        <IconButton
-          icon="help"
-          label="Guide"
-          size="sm"
-          variant="ghost"
-          title="Guide: short general tour of the editor (hidden until requested)"
-          @click="startEditorGuide"
-        />
+        </FormField>
+        <ActionGroup class="col-span-2 sm:col-span-1" compact label="Header actions">
+          <IconButton
+            icon="refresh"
+            label="Refresh"
+            size="sm"
+            title="Refresh server status and the player list"
+            @click="cockpit.refreshLive"
+          />
+          <IconButton
+            id="help-open"
+            icon="book"
+            label="Help"
+            size="sm"
+            variant="ghost"
+            title="Help center: Minecraft render checklist, preview autoplay URL builder, viewer compatibility, troubleshooting, and guided tours"
+            @click="cockpit.openHelp"
+          />
+          <IconButton
+            icon="help"
+            label="Guide"
+            size="sm"
+            variant="ghost"
+            title="Guide: short general tour of the editor (hidden until requested)"
+            @click="startEditorGuide"
+          />
+        </ActionGroup>
       </div>
     </div>
     <StickyStatus />

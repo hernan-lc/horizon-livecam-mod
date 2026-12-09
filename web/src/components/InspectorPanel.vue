@@ -5,6 +5,8 @@ import { formatCompactPose, formatDurationLabel, keyCountLabel, keyframeLabel, p
 import IconButton from "./IconButton.vue";
 import PanelSection from "./PanelSection.vue";
 import PoseFields from "./PoseFields.vue";
+import FormField from "./ui/FormField.vue";
+import StatusPill from "./ui/StatusPill.vue";
 
 const cockpit = useCockpitContext();
 const { pose, chunkRadius, tickRate, bookmarkName, keyframes, pathDuration, canPlayPath, selectedKeyframe, effectiveSelectedKeyframeIndex } =
@@ -74,17 +76,17 @@ const readinessLabel = computed(() => {
       hint="Path/timelapse from timeline keys; manual stays available above."
     >
       <p class="mb-2 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
-        <span class="rounded-full bg-zinc-800 px-2 py-0.5 font-mono">{{ keyCountLabel(keyframes.length) }}</span>
-        <span class="rounded-full bg-zinc-800 px-2 py-0.5 font-mono">{{ formatDurationLabel(pathDuration) }}</span>
-        <span class="rounded-full px-2 py-0.5 font-semibold" :class="canPlayPath ? 'bg-emerald-950 text-emerald-300' : 'bg-amber-950 text-amber-300'">
-          {{ readinessLabel }}
-        </span>
+        <StatusPill :label="keyCountLabel(keyframes.length)" tone="muted" :dot="false" />
+        <StatusPill :label="formatDurationLabel(pathDuration)" tone="muted" :dot="false" />
+        <StatusPill :label="readinessLabel" :tone="canPlayPath ? 'ok' : 'warn'" :dot="false" />
       </p>
 
-      <label class="mb-2 block">
-        <span class="mb-1 block text-[10px] font-semibold tracking-widest text-zinc-500 uppercase">
-          Key / bookmark name
-        </span>
+      <FormField
+        label="Key / bookmark name"
+        for-id="key-name"
+        class="mb-2"
+        hint="Optional name stamped on the next camera key you add. Same name field as the bookmark name in the scene library."
+      >
         <input
           id="key-name"
           v-model="bookmarkName"
@@ -92,9 +94,9 @@ const readinessLabel = computed(() => {
           placeholder="Optional name for the next key (e.g. dawn wide)"
           title="Optional name stamped on the next camera key you add. Same name field as the bookmark name in the scene library."
           aria-label="Optional name for the next camera keyframe or bookmark"
-          class="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+          class="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:py-1.5"
         />
-      </label>
+      </FormField>
 
       <div class="flex flex-wrap gap-1.5">
         <IconButton

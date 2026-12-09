@@ -8,6 +8,33 @@ import { describe, expect, test } from "bun:test";
 import { memoryStorage } from "./panelLogic.ts";
 import * as E from "./editorLayout.ts";
 
+describe("responsive viewport modes", () => {
+  test("uses compact for narrow or portrait viewports", () => {
+    expect(E.viewportModeForSize(390, 844)).toBe("compact");
+    expect(E.viewportModeForSize(767, 900)).toBe("compact");
+    expect(E.viewportModeForSize(768, 1024)).toBe("compact");
+  });
+
+  test("uses square/intermediate for tablets, medium widths, and near 1:1 aspect ratios", () => {
+    expect(E.viewportModeForSize(900, 900)).toBe("square");
+    expect(E.viewportModeForSize(1024, 768)).toBe("square");
+    expect(E.viewportModeForSize(1279, 900)).toBe("square");
+    expect(E.viewportModeForSize(1400, 1000)).toBe("square");
+  });
+
+  test("uses wide only for wide desktop landscape", () => {
+    expect(E.viewportModeForSize(1440, 900)).toBe("wide");
+    expect(E.viewportModeForSize(1920, 1080)).toBe("wide");
+  });
+
+  test("invalid sizes safely fall back to compact", () => {
+    expect(E.viewportModeForSize(0, 900)).toBe("compact");
+    expect(E.viewportModeForSize(900, 0)).toBe("compact");
+    expect(E.viewportModeForSize(Number.NaN, 900)).toBe("compact");
+    expect(E.viewportModeForSize("900", "900")).toBe("square");
+  });
+});
+
 describe("pane sizing", () => {
   test("clamps widths/heights to pane bounds and falls back on junk", () => {
     expect(E.clampPaneSize("left", 10)).toBe(E.LEFT_RAIL_MIN);

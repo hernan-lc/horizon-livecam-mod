@@ -15,62 +15,176 @@ body {
 }
 
 /*
- * Desktop editor layout: pane sizes come from CSS variables set on the
- * app root by Vue (CSSOM inline styles, which `style-src 'self'`
- * allows — parser-inserted style attributes remain blocked, and the
- * panel CSP is unchanged). Below lg the rails stack and these rules
- * (and the resize handles) do not apply, so the mobile layout is
- * untouched.
+ * Responsive editor shell. Width alone is not enough for a video editor:
+ * square/1:1 windows need a tablet-like two-row layout even when they are
+ * physically wide. `useCockpit` therefore classifies width + aspect ratio
+ * and App exposes `.lc-mode-compact/.lc-mode-square/.lc-mode-wide`.
+ * Pane sizes still arrive as CSS variables through Vue's CSSOM style
+ * assignment, which `style-src 'self'` permits; parser-inserted inline
+ * style attributes remain blocked and CSP is unchanged.
  */
-@media (min-width: 1024px) {
-  .editor-shell-grid {
-    grid-template-columns: var(--lc-left-w, 290px) minmax(0, 1fr) var(--lc-right-w, 330px);
-  }
 
-  .editor-timeline {
-    display: flex;
-    flex-direction: column;
-    height: var(--lc-timeline-h, 190px);
-  }
-
-  .timeline-scroll {
-    flex: 1 1 auto;
-    min-height: 0;
-    overflow-y: auto;
-  }
-
-  .resize-handle-left {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: var(--lc-left-w, 290px);
-    transform: translateX(-50%);
-    width: 14px;
-    z-index: 40;
-  }
-
-  .resize-handle-right {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: calc(100% - var(--lc-right-w, 330px));
-    transform: translateX(-50%);
-    width: 14px;
-    z-index: 40;
-  }
-
-  /* Collapsed rails: body hidden, icon strip shown (desktop only). */
-  .rail-is-collapsed .rail-body {
-    display: none;
-  }
-
-  .rail-is-collapsed .rail-collapsed-strip {
-    display: flex;
-  }
+.editor-shell-grid {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .rail-collapsed-strip {
   display: none;
+}
+
+/* Compact/mobile: natural page scroll, preview first, no fixed viewport
+ * trapping and no desktop rail chrome. */
+.lc-mode-compact .editor-shell-grid {
+  display: grid;
+  min-height: 0;
+}
+
+.lc-mode-compact .library-panel,
+.lc-mode-compact .inspector-panel {
+  min-width: 0;
+}
+
+/* Intermediate/tablet/square: keep the preview dominant across the top
+ * and use the remaining row as two efficient control columns. */
+.lc-mode-square {
+  height: 100vh;
+  overflow: hidden;
+}
+
+.lc-mode-square .editor-shell-grid {
+  min-height: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1.2fr) minmax(0, 0.8fr);
+}
+
+.lc-mode-square .preview-panel {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  min-height: 0;
+  order: 0;
+}
+
+.lc-mode-square .library-panel {
+  grid-column: 1;
+  grid-row: 2;
+  min-height: 0;
+  overflow-y: auto;
+  order: 0;
+  border-top: 0;
+  border-right: 1px solid var(--color-zinc-800);
+}
+
+.lc-mode-square .inspector-panel {
+  grid-column: 2;
+  grid-row: 2;
+  min-height: 0;
+  overflow-y: auto;
+  order: 0;
+  border-top: 0;
+  border-left: 1px solid var(--color-zinc-800);
+}
+
+/* Timeline stays compact outside the wide editor: horizontally scrubbed
+ * key cards, but vertically bounded so it cannot push the preview away. */
+.lc-mode-compact .editor-timeline {
+  display: flex;
+  flex-direction: column;
+  max-height: 42vh;
+}
+
+.lc-mode-compact .timeline-scroll {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lc-mode-square .editor-timeline {
+  display: flex;
+  flex-direction: column;
+  height: 144px;
+}
+
+.lc-mode-square .timeline-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* Wide desktop: Replay/Flashback-style three-column editor. */
+.lc-mode-wide {
+  height: 100vh;
+  overflow: hidden;
+}
+
+.lc-mode-wide .editor-shell-grid {
+  min-height: 0;
+  grid-template-columns: var(--lc-left-w, 290px) minmax(0, 1fr) var(--lc-right-w, 330px);
+}
+
+.lc-mode-wide .library-panel {
+  order: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: 0;
+  border-right: 1px solid var(--color-zinc-800);
+}
+
+.lc-mode-wide .preview-panel {
+  order: 2;
+  min-height: 0;
+}
+
+.lc-mode-wide .inspector-panel {
+  order: 3;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: 0;
+  border-left: 1px solid var(--color-zinc-800);
+}
+
+.lc-mode-wide .editor-timeline {
+  display: flex;
+  flex-direction: column;
+  height: var(--lc-timeline-h, 190px);
+}
+
+.lc-mode-wide .timeline-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.lc-mode-wide .resize-handle-left {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--lc-left-w, 290px);
+  transform: translateX(-50%);
+  width: 14px;
+  z-index: 40;
+}
+
+.lc-mode-wide .resize-handle-right {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(100% - var(--lc-right-w, 330px));
+  transform: translateX(-50%);
+  width: 14px;
+  z-index: 40;
+}
+
+.lc-mode-wide .rail-collapse-control {
+  display: flex;
+}
+
+/* Collapsed rails are a desktop optimization only. In compact/square the
+   panels remain visible as responsive content rather than icon strips. */
+.lc-mode-wide .rail-is-collapsed .rail-body {
+  display: none;
+}
+
+.lc-mode-wide .rail-is-collapsed .rail-collapsed-strip {
+  display: flex;
 }
 
 /*

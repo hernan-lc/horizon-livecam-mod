@@ -68,6 +68,23 @@ export function useCockpit() {
   // release); collapse toggles persist immediately.
   const layout = ref<EditorLayout>(EL.loadLayout(storage));
 
+  // Responsive shell mode. This is reactive rather than a pure CSS media
+  // query because the intermediate mode depends on both width and aspect
+  // ratio: square/1:1 windows should not use the wide three-rail editor.
+  const viewportMode = ref<EL.ViewportMode>(
+    typeof window === "undefined"
+      ? "compact"
+      : EL.viewportModeForSize(window.innerWidth, window.innerHeight),
+  );
+  function updateViewportMode(): void {
+    if (typeof window === "undefined") return;
+    viewportMode.value = EL.viewportModeForSize(window.innerWidth, window.innerHeight);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", updateViewportMode, { passive: true });
+    onUnmounted(() => window.removeEventListener("resize", updateViewportMode));
+  }
+
   function persistLayout(): void {
     EL.saveLayout(storage, layout.value);
   }
@@ -708,6 +725,7 @@ export function useCockpit() {
     selectedKeyframe,
     playerRows,
     layout,
+    viewportMode,
     persistLayout,
     setPaneSize,
     setRailCollapsed,

@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
 import { ICON_PATHS, type IconName } from "../lib/icons";
+import { tooltipStyleForAnchor } from "../lib/tooltipPosition";
 
 const props = withDefaults(
   defineProps<{
@@ -18,8 +19,26 @@ const props = withDefaults(
   { variant: "subtle", size: "md", tooltipSide: "top", disabled: false },
 );
 
+const buttonRef = ref<HTMLButtonElement | null>(null);
+const tooltipVisible = ref(false);
+const tooltipStyle = ref<Record<string, string>>({});
 const tooltipText = computed(() => props.title ?? props.label ?? "");
 const accessibleName = computed(() => props.ariaLabel ?? props.title ?? props.label ?? "");
+
+function showTooltip(): void {
+  if (!tooltipText.value || !buttonRef.value || typeof window === "undefined") return;
+  const rect = buttonRef.value.getBoundingClientRect();
+  tooltipStyle.value = tooltipStyleForAnchor(
+    { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+    window.innerWidth,
+    props.tooltipSide,
+  );
+  tooltipVisible.value = true;
+}
+
+function hideTooltip(): void {
+  tooltipVisible.value = false;
+}
 
 const variantClass = computed(() => {
   switch (props.variant) {
@@ -34,20 +53,15 @@ const variantClass = computed(() => {
   }
 });
 const sizeClass = computed(() =>
-  props.size === "sm" ? "px-2 py-1 text-xs gap-1.5" : "px-2.5 py-1.5 text-sm gap-2",
-);
-// The tooltip span below uses `w-max` (+ min/max width): its containing
-// block is the small button and it is anchored at `left-1/2`, so plain
-// shrink-to-fit sizing collapses it to a one-word-wide vertical strip.
-const tooltipClass = computed(() =>
-  props.tooltipSide === "bottom"
-    ? "top-full left-1/2 mt-2 -translate-x-1/2"
-    : "bottom-full left-1/2 mb-2 -translate-x-1/2",
+  props.size === "sm"
+    ? "min-h-10 min-w-10 px-2 py-1 text-xs gap-1.5 sm:min-h-8 sm:min-w-8"
+    : "min-h-10 min-w-10 px-2.5 py-1.5 text-sm gap-2 sm:min-h-9 sm:min-w-9",
 );
 </script>
 
 <template>
   <button
+    ref="buttonRef"
     type="button"
     :title="tooltipText || undefined"
     :aria-label="accessibleName || undefined"
@@ -59,6 +73,10 @@ const tooltipClass = computed(() =>
       variantClass,
       sizeClass,
     ]"
+    @mouseenter="showTooltip"
+    @mouseleave="hideTooltip"
+    @focus="showTooltip"
+    @blur="hideTooltip"
   >
     <svg
       class="h-4 w-4 shrink-0"
@@ -73,14 +91,12 @@ const tooltipClass = computed(() =>
     >
       <path v-for="(d, i) in ICON_PATHS[icon]" :key="i" :d="d" />
     </svg>
-    <span v-if="label" class="whitespace-nowrap">{{ label }}</span>
+    <span v-if="label" class="whitespace-nowrap max-sm:hidden">{{ label }}</span>
     <span
-      v-if="tooltipText"
+      v-if="tooltipVisible && tooltipText"
       aria-hidden="true"
-      :class="[
-        'pointer-events-none absolute z-50 w-max min-w-40 max-w-[min(18rem,calc(100vw_-_2rem))] rounded-md border border-zinc-600 bg-zinc-900 px-2 py-1 text-center text-xs font-normal whitespace-normal text-zinc-100 opacity-0 shadow-xl transition-opacity duration-100 group-hover:opacity-100 group-focus-within:opacity-100',
-        tooltipClass,
-      ]"
+      class="pointer-events-none fixed z-50 rounded-md border border-zinc-600 bg-zinc-900 px-2 py-1 text-center text-xs font-normal whitespace-normal text-zinc-100 opacity-100 shadow-xl"
+      :style="tooltipStyle"
       >{{ tooltipText }}</span
     >
   </button>

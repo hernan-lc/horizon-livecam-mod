@@ -3,6 +3,9 @@ import { useCockpitContext } from "../composables/useCockpit";
 import { formatCompactPose, playerModeLabel } from "../lib/panelLogic";
 import IconButton from "./IconButton.vue";
 import PanelSection from "./PanelSection.vue";
+import ActionGroup from "./ui/ActionGroup.vue";
+import EmptyState from "./ui/EmptyState.vue";
+import FormField from "./ui/FormField.vue";
 
 const cockpit = useCockpitContext();
 const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playerRows } = cockpit;
@@ -16,7 +19,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
       section-id="players"
       hint="Live players from /v1/status. Load, bookmark, or add a pose to the timeline."
     >
-      <div class="flex flex-wrap items-center gap-1.5">
+      <ActionGroup compact label="Live scene refresh controls">
         <IconButton
           id="players"
           icon="refresh"
@@ -50,14 +53,19 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
           />
           s
         </label>
-      </div>
+      </ActionGroup>
       <p id="status-summary" class="mt-2 wrap-anywhere font-mono text-[11px] leading-relaxed text-zinc-400" :title="statusSummary">
         {{ statusSummary }}
       </p>
 
       <ul id="players-body" class="mt-2 space-y-1.5" aria-label="Players in the scene">
-        <li v-if="playerRows.length === 0" class="rounded-md border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-500">
-          No players yet — Refresh (camera body must be online).
+        <li v-if="playerRows.length === 0">
+          <EmptyState
+            compact
+            icon="user"
+            title="No players yet"
+            description="Refresh after the camera body joins the server."
+          />
         </li>
         <li
           v-for="(row, index) in playerRows"
@@ -106,8 +114,12 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
       section-id="bookmarks"
       hint="Non-secret poses kept only in this browser. Saving with an existing name overwrites it (that is Edit)."
     >
-      <label class="mb-2 block">
-        <span class="mb-1 block text-[10px] font-semibold tracking-widest text-zinc-500 uppercase">Bookmark name</span>
+      <FormField
+        label="Bookmark name"
+        for-id="bookmark-name"
+        class="mb-2"
+        hint="Name for the bookmark you are about to save (same field as the key name in the inspector)"
+      >
         <input
           id="bookmark-name"
           v-model="bookmarkName"
@@ -115,9 +127,9 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
           placeholder="e.g. village dawn wide"
           title="Name for the bookmark you are about to save (same field as the key name in the inspector)"
           aria-label="Bookmark name"
-          class="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+          class="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:py-1.5"
         />
-      </label>
+      </FormField>
       <IconButton
         id="bookmark-save"
         icon="save"
@@ -128,8 +140,8 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
       />
 
       <ul id="bookmarks-list" class="mt-2.5 space-y-1.5" aria-label="Saved bookmarks">
-        <li v-if="bookmarks.length === 0" class="rounded-md border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-500">
-          No bookmarks yet.
+        <li v-if="bookmarks.length === 0">
+          <EmptyState compact icon="bookmark" title="No bookmarks yet" description="Save a camera pose to reuse it in scenes." />
         </li>
         <li
           v-for="bookmark in bookmarks"

@@ -2,6 +2,7 @@
 import { useCockpitContext } from "../composables/useCockpit";
 import IconButton from "./IconButton.vue";
 import PanelSection from "./PanelSection.vue";
+import ActionGroup from "./ui/ActionGroup.vue";
 
 const cockpit = useCockpitContext();
 const { exportText, importText } = cockpit;
@@ -17,7 +18,7 @@ const areaClass =
     default-collapsed
     hint="Scouting JSON (bookmarks, keys, path points). Never includes a token; import never imports one."
   >
-    <div class="flex flex-wrap gap-1.5">
+    <ActionGroup compact label="Export actions">
       <IconButton
         id="export-generate"
         icon="layers"
@@ -42,7 +43,7 @@ const areaClass =
         title="Download the scout export as livecam-scouting.json"
         @click="cockpit.downloadExport"
       />
-    </div>
+    </ActionGroup>
     <textarea
       id="export-out"
       v-model="exportText"

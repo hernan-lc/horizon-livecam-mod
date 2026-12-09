@@ -4,6 +4,7 @@ import { useCockpitContext } from "../composables/useCockpit";
 import { isCameraOnline, verificationChips, viewerEmbedState } from "../lib/editorLayout";
 import { ICON_PATHS } from "../lib/icons";
 import IconButton from "./IconButton.vue";
+import StatusPill from "./ui/StatusPill.vue";
 
 const cockpit = useCockpitContext();
 const {
@@ -48,17 +49,6 @@ const chips = computed(() =>
   }),
 );
 
-const chipClass: Record<string, string> = {
-  ok: "border-emerald-800 bg-emerald-950 text-emerald-300",
-  warn: "border-amber-800 bg-amber-950 text-amber-300",
-  muted: "border-zinc-700 bg-zinc-900 text-zinc-400",
-};
-const dotClass: Record<string, string> = {
-  ok: "bg-emerald-400",
-  warn: "bg-amber-400",
-  muted: "bg-zinc-500",
-};
-
 /** Verification = re-read /v1/status + reload the embedded frame. The
  * power icon is an indicator/refresh control only: the mod cannot
  * power its host server on from inside itself. */
@@ -88,31 +78,15 @@ function verify(): void {
         </svg>
         Preview
       </span>
-      <span class="flex flex-wrap items-center gap-1.5" role="status" aria-label="Server, camera, and viewer verification">
-        <span
+      <span class="flex min-w-0 flex-wrap items-center gap-1.5" aria-label="Server, camera, and viewer verification">
+        <StatusPill
           v-for="chip in chips"
           :key="chip.id"
-          class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
-          :class="chipClass[chip.tone]"
+          :label="chip.label"
+          :tone="chip.tone"
           :title="chip.title"
-        >
-          <svg
-            v-if="chip.id === 'server'"
-            class="h-3 w-3 shrink-0"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            focusable="false"
-          >
-            <path v-for="(d, i) in ICON_PATHS.power" :key="i" :d="d" />
-          </svg>
-          <span class="h-1.5 w-1.5 rounded-full" :class="dotClass[chip.tone]"></span>
-          {{ chip.label }}
-        </span>
+          :icon="chip.id === 'server' ? 'power' : undefined"
+        />
       </span>
       <IconButton
         id="preview-verify"
@@ -180,7 +154,7 @@ function verify(): void {
           placeholder="Viewer URL (optional, non-secret)"
           title="External Horizon Web/native viewer URL, saved locally (non-secret). If the viewer refuses framing, use Open instead. Rendering is external — this page does not render video."
           aria-label="External viewer URL (non-secret, saved locally)"
-          class="min-w-48 flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+          class="min-w-48 flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 max-sm:basis-full sm:py-1.5"
           @change="persistViewerUrlFromInput"
         />
         <IconButton

@@ -24,7 +24,7 @@ import {
 
 const cockpit = useCockpit();
 provide(CockpitKey, cockpit);
-const { layout } = cockpit;
+const { layout, viewportMode } = cockpit;
 
 // Pane sizes reach the stylesheet as CSS custom properties (set via
 // the CSSOM by Vue — allowed under `style-src 'self'`; no inline
@@ -39,7 +39,9 @@ const layoutStyle = computed<StyleValue>(() => ({
 
 <template>
   <div
-    class="flex min-h-screen flex-col bg-zinc-950 text-zinc-100 lg:h-screen lg:overflow-hidden"
+    class="app-shell flex min-h-screen flex-col bg-zinc-950 text-zinc-100"
+    :class="`lc-mode-${viewportMode}`"
+    :data-viewport-mode="viewportMode"
     :style="layoutStyle"
   >
     <HeaderBar />
@@ -48,7 +50,7 @@ const layoutStyle = computed<StyleValue>(() => ({
       <!-- Scene library: players + bookmarks + share/export (left rail) -->
       <aside
         id="library-rail"
-        class="order-3 border-t border-zinc-800 bg-zinc-950 lg:order-1 lg:min-h-0 lg:overflow-y-auto lg:border-t-0 lg:border-r"
+        class="library-panel order-3 border-t border-zinc-800 bg-zinc-950 lg:order-1 lg:min-h-0 lg:overflow-y-auto lg:border-t-0 lg:border-r"
         :class="layout.leftCollapsed ? 'rail-is-collapsed' : undefined"
         aria-label="Scene library"
       >
@@ -62,7 +64,7 @@ const layoutStyle = computed<StyleValue>(() => ({
           />
         </div>
         <div class="rail-body">
-          <div class="hidden justify-end px-2 pt-1.5 lg:flex">
+          <div class="rail-collapse-control hidden justify-end px-2 pt-1.5">
             <IconButton
               icon="chevronLeft"
               size="sm"
@@ -78,7 +80,7 @@ const layoutStyle = computed<StyleValue>(() => ({
       </aside>
 
       <!-- Preview first, always: stage + transport (center) -->
-      <section class="order-1 flex min-w-0 flex-col lg:order-2 lg:min-h-0" aria-label="Preview and transport">
+      <section class="preview-panel order-1 flex min-w-0 flex-col lg:order-2 lg:min-h-0" aria-label="Preview and transport">
         <PreviewStage class="min-h-0 flex-1" />
         <TransportBar />
       </section>
@@ -86,7 +88,7 @@ const layoutStyle = computed<StyleValue>(() => ({
       <!-- Inspector: manual pose + automatic path/timelapse, both always visible (right rail) -->
       <aside
         id="inspector-rail"
-        class="order-2 border-t border-zinc-800 bg-zinc-950 lg:order-3 lg:min-h-0 lg:overflow-y-auto lg:border-t-0 lg:border-l"
+        class="inspector-panel order-2 border-t border-zinc-800 bg-zinc-950 lg:order-3 lg:min-h-0 lg:overflow-y-auto lg:border-t-0 lg:border-l"
         :class="layout.rightCollapsed ? 'rail-is-collapsed' : undefined"
         aria-label="Camera inspector"
       >
@@ -100,7 +102,7 @@ const layoutStyle = computed<StyleValue>(() => ({
           />
         </div>
         <div class="rail-body">
-          <div class="hidden justify-end px-2 pt-1.5 lg:flex">
+          <div class="rail-collapse-control hidden justify-end px-2 pt-1.5">
             <IconButton
               icon="chevronRight"
               size="sm"
@@ -115,11 +117,11 @@ const layoutStyle = computed<StyleValue>(() => ({
       </aside>
 
       <ResizeHandle
-        v-if="!layout.leftCollapsed"
+        v-if="viewportMode === 'wide' && !layout.leftCollapsed"
         id="resize-left-rail"
         orientation="vertical"
         label="Resize scene library"
-        class="resize-handle-left hidden lg:flex"
+        class="resize-handle-left flex"
         :value="layout.leftWidth"
         :min="LEFT_RAIL_MIN"
         :max="LEFT_RAIL_MAX"
@@ -127,12 +129,12 @@ const layoutStyle = computed<StyleValue>(() => ({
         @end="cockpit.persistLayout"
       />
       <ResizeHandle
-        v-if="!layout.rightCollapsed"
+        v-if="viewportMode === 'wide' && !layout.rightCollapsed"
         id="resize-right-rail"
         orientation="vertical"
         label="Resize camera inspector"
         invert
-        class="resize-handle-right hidden lg:flex"
+        class="resize-handle-right flex"
         :value="layout.rightWidth"
         :min="RIGHT_RAIL_MIN"
         :max="RIGHT_RAIL_MAX"
@@ -142,11 +144,12 @@ const layoutStyle = computed<StyleValue>(() => ({
     </div>
 
     <ResizeHandle
+      v-if="viewportMode === 'wide'"
       id="resize-timeline"
       orientation="horizontal"
       label="Resize timeline"
       invert
-      class="relative z-40 -my-1 hidden h-2.5 w-full lg:flex"
+      class="relative z-40 -my-1 flex h-2.5 w-full"
       :value="layout.timelineHeight"
       :min="TIMELINE_MIN"
       :max="TIMELINE_MAX"

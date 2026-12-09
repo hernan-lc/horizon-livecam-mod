@@ -4,6 +4,7 @@ import { useCockpitContext } from "../composables/useCockpit";
 import { formatCompactPose, formatDurationLabel, keyCountLabel, keyframeLabel, pathPlayBlockerLabel } from "../lib/panelLogic";
 import { ICON_PATHS } from "../lib/icons";
 import IconButton from "./IconButton.vue";
+import EmptyState from "./ui/EmptyState.vue";
 
 const cockpit = useCockpitContext();
 const { keyframes, pathDuration, canPlayPath, effectiveSelectedKeyframeIndex } = cockpit;
@@ -103,10 +104,13 @@ function yawPitch(keyframe: (typeof keyframes.value)[number]): string {
 
     <div class="timeline-scroll overflow-x-auto px-3 pt-2.5 pb-2">
       <ol id="keyframes-list" class="flex min-w-max items-stretch gap-2" aria-label="Camera keyframes in playback order">
-        <li v-if="keyframes.length === 0" class="w-full">
-          <p class="rounded-lg border border-dashed border-zinc-700 bg-zinc-950/60 px-4 py-3 text-center text-xs text-zinc-400">
-            No keys yet — frame a pose, then <strong class="text-zinc-200">Add camera key</strong>.
-          </p>
+        <li v-if="keyframes.length === 0" class="w-full min-w-64">
+          <EmptyState
+            compact
+            icon="diamond"
+            title="No camera keys yet"
+            description="Frame a pose, then add a camera key."
+          />
         </li>
         <template v-for="(keyframe, index) in keyframes" :key="index">
           <li

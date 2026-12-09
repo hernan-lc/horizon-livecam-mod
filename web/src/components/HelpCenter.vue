@@ -20,6 +20,7 @@ import {
 import { startGuide } from "../lib/guide";
 import { openViewerInNewTab, safeStorage } from "../lib/panelLogic";
 import IconButton from "./IconButton.vue";
+import StatusPill from "./ui/StatusPill.vue";
 
 const cockpit = useCockpitContext();
 const {
@@ -108,11 +109,11 @@ const STATUS_LABEL: Record<RenderChecklistStatus, string> = {
   unknown: "Unknown",
   manual: "Check in viewer",
 };
-const STATUS_CLASS: Record<RenderChecklistStatus, string> = {
-  pass: "bg-emerald-950 text-emerald-300",
-  fail: "bg-amber-950 text-amber-300",
-  unknown: "bg-zinc-800 text-zinc-300",
-  manual: "bg-sky-950 text-sky-300",
+const STATUS_TONE: Record<RenderChecklistStatus, "ok" | "warn" | "muted" | "info"> = {
+  pass: "ok",
+  fail: "warn",
+  unknown: "muted",
+  manual: "info",
 };
 
 function persistSettings(): void {
@@ -192,8 +193,9 @@ const labelClass = "mb-1 block text-[10px] font-semibold tracking-widest text-zi
     <div class="absolute inset-0 bg-black/60" aria-hidden="true" @click="cockpit.closeHelp()"></div>
     <aside
       id="help-center"
-      class="absolute inset-y-0 right-0 flex w-full max-w-md flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl"
+      class="absolute inset-x-0 bottom-0 flex h-[86dvh] w-full flex-col rounded-t-2xl border-t border-zinc-800 bg-zinc-950 shadow-2xl sm:top-0 sm:right-0 sm:left-auto sm:h-auto sm:max-w-md sm:rounded-none sm:border-t-0 sm:border-l"
     >
+      <div class="mx-auto mt-2 h-1 w-10 shrink-0 rounded-full bg-zinc-700 sm:hidden" aria-hidden="true"></div>
       <div class="flex shrink-0 items-start justify-between gap-3 border-b border-zinc-800 px-4 py-3">
         <div class="min-w-0">
           <h2 id="help-center-title" class="text-sm font-bold tracking-tight text-zinc-50">Help center</h2>
@@ -228,12 +230,12 @@ const labelClass = "mb-1 block text-[10px] font-semibold tracking-widest text-zi
             >
               <div class="flex items-center gap-2">
                 <span class="min-w-0 flex-1 truncate text-xs font-semibold text-zinc-100">{{ item.label }}</span>
-                <span
-                  class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                  :class="STATUS_CLASS[item.status]"
-                >
-                  {{ STATUS_LABEL[item.status] }}
-                </span>
+                <StatusPill
+                  class="shrink-0"
+                  :label="STATUS_LABEL[item.status]"
+                  :tone="STATUS_TONE[item.status]"
+                  :dot="false"
+                />
               </div>
               <p class="mt-0.5 text-xs text-zinc-400">{{ item.detail }}</p>
             </li>
