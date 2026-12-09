@@ -11,11 +11,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// Total budget for reading one whole request (request line, headers, and
+/// body). Unlike a per-read/socket inactivity timeout, this deadline does
+/// not restart when a byte arrives, so a client trickling bytes cannot hold
+/// a connection slot beyond it.
+pub const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of connections handled concurrently. Connections opened
 /// while this many handlers are already running are closed immediately,
 /// before authentication or any request handling, without spawning a thread.
@@ -125,6 +130,7 @@ fn reason_phrase(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        408 => "Request Timeout",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
@@ -831,32 +837,147 @@ pub fn stop_listener() {
 // Connection handling
 // ---------------------------------------------------------------------------
 
-fn read_line_bounded(
-    reader: &mut BufReader<TcpStream>,
-    total: &mut usize,
-) -> Result<Option<String>, u16> {
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) => Ok(None),
-        Ok(_) => {
-            *total += line.len();
-            if *total > MAX_HEADER_BYTES {
-                return Err(431);
-            }
-            Ok(Some(line))
-        }
-        Err(_) => Err(400),
+/// Remaining time before `deadline`, or 408 once it has passed. Every read
+/// step of a request checks this against the same deadline.
+fn remaining_until(deadline: Instant) -> Result<Duration, u16> {
+    let now = Instant::now();
+    if now >= deadline {
+        Err(408)
+    } else {
+        Ok(deadline - now)
     }
 }
 
-fn handle_conn(mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+/// Socket reader that re-arms the socket timeout to the time left until the
+/// total request deadline before every blocking read. A trickling client
+/// therefore wakes the handler at the deadline instead of extending the
+/// per-read timeout indefinitely.
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = remaining_until(self.deadline).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "total request read deadline exceeded",
+            )
+        })?;
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
+}
+
+fn request_read_error_message(status: u16) -> &'static str {
+    match status {
+        408 => "request timed out",
+        413 => "request body too large",
+        431 => "request header too large",
+        _ => "bad request",
+    }
+}
+
+/// Read one header line without ever accumulating more than
+/// `MAX_HEADER_BYTES` in total. Bytes are moved from the reader's buffer in
+/// bounded chunks and the limit is checked *before* each chunk is appended,
+/// so an unterminated overlong line is rejected with 431 as soon as the
+/// limit is crossed rather than after a newline (or EOF) finally arrives.
+/// The shared `deadline` is also checked before every fill.
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    total: &mut usize,
+    deadline: Instant,
+) -> Result<Option<String>, u16> {
+    let mut line: Vec<u8> = Vec::new();
+    let mut eof = false;
+    loop {
+        remaining_until(deadline)?;
+        let mut chunk_len = 0usize;
+        let mut found_newline = false;
+        {
+            let buf = match reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(if Instant::now() >= deadline { 408 } else { 400 }),
+            };
+            if buf.is_empty() {
+                eof = true;
+            } else {
+                let (len, newline) = match buf.iter().position(|&b| b == b'\n') {
+                    Some(pos) => (pos + 1, true),
+                    None => (buf.len(), false),
+                };
+                if *total + line.len() + len > MAX_HEADER_BYTES {
+                    return Err(431);
+                }
+                line.extend_from_slice(&buf[..len]);
+                chunk_len = len;
+                found_newline = newline;
+            }
+        }
+        if eof {
+            break;
+        }
+        reader.consume(chunk_len);
+        if found_newline {
+            break;
+        }
+    }
+    if eof && line.is_empty() {
+        return Ok(None);
+    }
+    *total += line.len();
+    String::from_utf8(line).map(Some).map_err(|_| 400)
+}
+
+/// Read exactly `content_length` body bytes in a loop that re-checks the
+/// total request deadline before every read, so a trickling body cannot
+/// outlive the deadline either. (No single unbounded `read_exact`.)
+fn read_body_bounded<R: Read>(
+    reader: &mut R,
+    content_length: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, u16> {
+    if content_length > MAX_BODY_BYTES {
+        return Err(413);
+    }
+    let mut body = vec![0u8; content_length];
+    let mut filled = 0usize;
+    while filled < content_length {
+        remaining_until(deadline)?;
+        match reader.read(&mut body[filled..]) {
+            Ok(0) => return Err(400),
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(if Instant::now() >= deadline { 408 } else { 400 }),
+        }
+    }
+    Ok(body)
+}
+
+fn handle_conn(stream: TcpStream) {
+    handle_conn_with_deadline(stream, TOTAL_REQUEST_TIMEOUT);
+}
+
+fn handle_conn_with_deadline(mut stream: TcpStream, request_timeout: Duration) {
+    // One total deadline covers the request line, headers, and body below.
+    // `DeadlineReader` shrinks the socket read timeout to the time remaining
+    // before it on every read, and the bounded readers re-check it before
+    // every chunk, so arriving bytes never extend a connection's slot.
+    let Some(deadline) = Instant::now().checked_add(request_timeout) else {
+        return;
+    };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_nodelay(true);
     let Ok(read_half) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(read_half);
+    let mut reader = BufReader::new(DeadlineReader {
+        stream: read_half,
+        deadline,
+    });
     let mut total = 0usize;
 
     let respond = |stream: &mut TcpStream, response: Response| {
@@ -864,13 +985,13 @@ fn handle_conn(mut stream: TcpStream) {
         let _ = stream.flush();
     };
 
-    let first_line = match read_line_bounded(&mut reader, &mut total) {
+    let first_line = match read_line_bounded(&mut reader, &mut total, deadline) {
         Ok(Some(line)) => line,
         Ok(None) => return,
         Err(status) => {
             respond(
                 &mut stream,
-                Response::error(status, "request header too large"),
+                Response::error(status, request_read_error_message(status)),
             );
             return;
         }
@@ -885,7 +1006,7 @@ fn handle_conn(mut stream: TcpStream) {
 
     let mut raw_headers: Vec<String> = Vec::new();
     loop {
-        match read_line_bounded(&mut reader, &mut total) {
+        match read_line_bounded(&mut reader, &mut total, deadline) {
             Ok(Some(line)) => {
                 if line == "\r\n" || line == "\n" || line.trim().is_empty() {
                     break;
@@ -900,7 +1021,7 @@ fn handle_conn(mut stream: TcpStream) {
             Err(status) => {
                 respond(
                     &mut stream,
-                    Response::error(status, "request header too large"),
+                    Response::error(status, request_read_error_message(status)),
                 );
                 return;
             }
@@ -922,10 +1043,16 @@ fn handle_conn(mut stream: TcpStream) {
         respond(&mut stream, Response::error(413, "request body too large"));
         return;
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        return;
-    }
+    let body = match read_body_bounded(&mut reader, content_length, deadline) {
+        Ok(body) => body,
+        Err(status) => {
+            respond(
+                &mut stream,
+                Response::error(status, request_read_error_message(status)),
+            );
+            return;
+        }
+    };
 
     let request = HttpRequest {
         method,
@@ -1018,6 +1145,24 @@ document.getElementById("tlstop").onclick = () => api("/v1/timelapse/stop", play
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    /// Reader that yields a single byte per `read`, like a trickling client.
+    struct DripReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Read for DripReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() || buf.is_empty() {
+                return Ok(0);
+            }
+            buf[0] = self.data[self.pos];
+            self.pos += 1;
+            Ok(1)
+        }
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -1384,5 +1529,208 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = join.join();
         *state::lock_config() = previous;
+    }
+
+    #[test]
+    fn bounded_line_reading_preserves_normal_lines_and_eof() {
+        let mut reader = BufReader::new(Cursor::new(
+            b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\npartial".to_vec(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut total = 0usize;
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut total, deadline)
+                .unwrap()
+                .as_deref(),
+            Some("GET / HTTP/1.1\r\n")
+        );
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut total, deadline)
+                .unwrap()
+                .as_deref(),
+            Some("Host: localhost\r\n")
+        );
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut total, deadline)
+                .unwrap()
+                .as_deref(),
+            Some("\r\n")
+        );
+        // EOF mid-line is a partial line; the following read is a clean EOF.
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut total, deadline)
+                .unwrap()
+                .as_deref(),
+            Some("partial")
+        );
+        assert_eq!(
+            read_line_bounded(&mut reader, &mut total, deadline),
+            Ok(None)
+        );
+        assert_eq!(
+            total,
+            "GET / HTTP/1.1\r\nHost: localhost\r\n\r\npartial".len()
+        );
+    }
+
+    #[test]
+    fn bounded_line_reading_rejects_overlong_unterminated_line_without_newline() {
+        // No newline anywhere: rejection must not wait for one (or for EOF
+        // to accumulate the whole line first).
+        let mut cursor = Cursor::new(vec![b'a'; MAX_HEADER_BYTES + 1024]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut total = 0usize;
+        assert_eq!(
+            read_line_bounded(&mut cursor, &mut total, deadline),
+            Err(431)
+        );
+        assert_eq!(total, 0);
+        assert!(cursor.position() < (MAX_HEADER_BYTES + 1024) as u64);
+
+        // The limit is cumulative across lines, not per line.
+        let mut total = MAX_HEADER_BYTES - 2;
+        let mut cursor = Cursor::new(b"abc\r\n".to_vec());
+        assert_eq!(
+            read_line_bounded(&mut cursor, &mut total, deadline),
+            Err(431)
+        );
+    }
+
+    #[test]
+    fn total_deadline_is_enforced_for_lines_and_body() {
+        let past = Instant::now();
+        assert_eq!(remaining_until(past), Err(408));
+        let future = Instant::now() + Duration::from_secs(5);
+        let remaining = remaining_until(future).unwrap();
+        assert!(remaining > Duration::from_secs(4) && remaining <= Duration::from_secs(5));
+
+        // Even with data ready to read, an expired deadline is a 408 and no
+        // bytes are consumed.
+        let mut line_cursor = Cursor::new(b"GET / HTTP/1.1\r\n".to_vec());
+        let mut total = 0usize;
+        assert_eq!(
+            read_line_bounded(&mut line_cursor, &mut total, past),
+            Err(408)
+        );
+        assert_eq!(line_cursor.position(), 0);
+
+        let mut drip = DripReader {
+            data: b"hello".to_vec(),
+            pos: 0,
+        };
+        assert_eq!(read_body_bounded(&mut drip, 5, past), Err(408));
+        assert_eq!(drip.pos, 0);
+    }
+
+    #[test]
+    fn body_reading_loops_over_partial_reads_and_rejects_short_body() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // One byte per read must still assemble the full body (the loop the
+        // old single `read_exact` performed internally).
+        let mut drip = DripReader {
+            data: b"hello".to_vec(),
+            pos: 0,
+        };
+        assert_eq!(
+            read_body_bounded(&mut drip, 5, deadline).unwrap(),
+            b"hello".to_vec()
+        );
+        let mut short = DripReader {
+            data: b"hi".to_vec(),
+            pos: 0,
+        };
+        assert_eq!(read_body_bounded(&mut short, 5, deadline), Err(400));
+        assert_eq!(
+            read_body_bounded(&mut Cursor::new(Vec::new()), MAX_BODY_BYTES + 1, deadline),
+            Err(413)
+        );
+    }
+
+    #[test]
+    fn loopback_overlong_unterminated_header_gets_431_without_newline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_conn(stream);
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // No newline at all, just past the header limit: the 431 must come
+        // back without the client ever terminating the line.
+        client
+            .write_all(&vec![b'a'; MAX_HEADER_BYTES + 1024])
+            .unwrap();
+        let mut text = String::new();
+        client.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 431"), "{text}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn loopback_trickling_client_is_cut_off_at_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_conn_with_deadline(stream, Duration::from_millis(300));
+        });
+        let started = Instant::now();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+            .unwrap();
+        // Keep trickling header bytes (never a newline) faster than any
+        // per-read inactivity timeout could matter: only a total deadline
+        // frees this connection slot.
+        let stopped = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let stopped = Arc::clone(&stopped);
+            let mut writer = client.try_clone().unwrap();
+            thread::spawn(move || {
+                while !stopped.load(Ordering::SeqCst) {
+                    if writer.write_all(b"a").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+            })
+        };
+        // Read until the server terminates the connection. Closing with
+        // unread trickle bytes in its receive buffer can surface here as a
+        // reset rather than a clean EOF (and may discard the in-flight 408),
+        // so termination timing -- not the exact wire bytes -- is the
+        // assertion; the 408 mapping itself is covered by the unit tests and
+        // the code always attempts to write it before closing.
+        let mut text = String::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(read) => text.push_str(&String::from_utf8_lossy(&buf[..read])),
+                Err(_) => break,
+            }
+        }
+        let elapsed = started.elapsed();
+        stopped.store(true, Ordering::SeqCst);
+        let _ = writer.join();
+        server.join().unwrap();
+        assert!(
+            text.is_empty() || text.starts_with("HTTP/1.1 408"),
+            "{text}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "cut off too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trickle held its slot too long: {elapsed:?}"
+        );
     }
 }
