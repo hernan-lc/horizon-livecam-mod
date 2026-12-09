@@ -72,11 +72,38 @@ pub fn parse_config(text: &str) -> LivecamConfig {
     config
 }
 
+fn strip_comment(value: &str) -> &str {
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+
+    for (index, ch) in value.char_indices() {
+        if in_double_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double_quote = false;
+            }
+        } else if in_single_quote {
+            if ch == '\'' {
+                in_single_quote = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double_quote = true,
+                '\'' => in_single_quote = true,
+                '#' => return &value[..index],
+                _ => {}
+            }
+        }
+    }
+    value
+}
+
 fn unquote(value: &str) -> String {
-    let value = value
-        .split_once(" #")
-        .map_or(value, |(before, _)| before)
-        .trim();
+    let value = strip_comment(value).trim();
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
         value[1..value.len() - 1]
             .replace("\\\"", "\"")
@@ -140,6 +167,45 @@ path_teleport_interval_ticks = 5
 
         let config = parse_config(r#"cors_origin = "a\"b\\c""#);
         assert_eq!(config.cors_origin.as_deref(), Some(r#"a"b\c"#));
+    }
+
+    #[test]
+    fn hash_inside_quotes_is_preserved_and_outside_starts_comment() {
+        let config = parse_config("token = 'abc #def'\n");
+        assert_eq!(config.token, "abc #def");
+
+        let config = parse_config(r#"token = "abc #def""#);
+        assert_eq!(config.token, "abc #def");
+
+        let config = parse_config("token = 'abc #def' # comment\n");
+        assert_eq!(config.token, "abc #def");
+
+        let config = parse_config(r#"token = "abc #def" # comment"#);
+        assert_eq!(config.token, "abc #def");
+
+        let config = parse_config("token = abc # comment\n");
+        assert_eq!(config.token, "abc");
+
+        let config = parse_config("token = abc# comment\n");
+        assert_eq!(config.token, "abc");
+    }
+
+    #[test]
+    fn escaped_double_quotes_do_not_end_string_before_hash() {
+        let config = parse_config(r#"token = "a\" #b" # comment"#);
+        assert_eq!(config.token, r#"a" #b"#);
+
+        let config = parse_config(r#"token = "a\\ #b" # comment"#);
+        assert_eq!(config.token, r"a\ #b");
+    }
+
+    #[test]
+    fn single_quotes_have_no_escapes_for_comment_stripping() {
+        let config = parse_config(r"token = 'a\' # comment");
+        assert_eq!(config.token, r"a\");
+
+        let config = parse_config(r"token = 'a\ #b' # comment");
+        assert_eq!(config.token, r"a\ #b");
     }
 
     #[test]
