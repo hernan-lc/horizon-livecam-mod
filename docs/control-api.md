@@ -17,8 +17,9 @@ Base URL (default): `http://127.0.0.1:8765`
   them (`504` on timeout; the command may still be applied).
 - Errors are JSON: `{"error": "..."}` with status `400` validation,
   `401` unauthorized, `404` unknown path/player, `405` wrong method,
-  `413` body too large, `500` host refused, `503` server/queue unavailable,
-  `504` tick timeout. Success bodies carry `"ok": true` where applicable.
+  `409` timelapse owner mismatch, `413` body too large, `500` host refused,
+  `503` server/queue unavailable, `504` tick timeout. Success bodies carry
+  `"ok": true` where applicable.
 - All mutating endpoints execute on the server thread at tick end via a
   command queue; HTTP threads never touch the game host.
 - `player` is optional everywhere: it defaults to `camera_player` from the
@@ -136,6 +137,17 @@ The success response includes `recording_note`/`note`:
 
 `{player?}` — stops the path, clears the view center, and resets the tick
 rate to 20 (`tick rate 20`).
+
+A successful `POST /v1/timelapse/start` records its player as the single
+active timelapse owner (a later successful start replaces it). If `player`
+is omitted here, the stop targets that owner, or the configured
+`camera_player` when there is none. If `player` is given and does not match
+the active owner, the request returns `409` (including
+`active_timelapse_owner`) without resetting the tick rate, stopping the
+path, or clearing the view center — so a typo such as `CameraBoty` does not
+stop `CameraBot`'s timelapse. A stop matching the owner still resets the
+tick rate to 20 even when that player is offline. With no active owner,
+the previous cleanup behaviour is preserved.
 
 ## Browser/client recording: `studio record` and `.mcpr` (not HTTP endpoints)
 

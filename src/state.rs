@@ -271,11 +271,42 @@ pub struct ListenerSlot {
     pub join: JoinHandle<()>,
 }
 
+/// A `TimelapseStop` naming a player other than the active owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelapseOwnerMismatch {
+    pub active_owner: String,
+}
+
+/// Resolve the target of a timelapse stop. An explicit player must match
+/// the active owner when one exists; an omitted player targets the active
+/// owner, falling back to the configured default when there is none.
+pub fn resolve_timelapse_stop_target(
+    requested: Option<&str>,
+    active_owner: Option<&str>,
+    configured_default: &str,
+) -> Result<String, TimelapseOwnerMismatch> {
+    if let Some(requested) = requested {
+        if let Some(owner) = active_owner
+            && owner != requested
+        {
+            return Err(TimelapseOwnerMismatch {
+                active_owner: owner.to_owned(),
+            });
+        }
+        return Ok(requested.to_owned());
+    }
+    if let Some(owner) = active_owner {
+        return Ok(owner.to_owned());
+    }
+    Ok(configured_default.to_owned())
+}
+
 pub struct Shared {
     pub config: RwLock<LivecamConfig>,
     pub queue: Mutex<VecDeque<QueuedCommand>>,
     pub snapshot: RwLock<Snapshot>,
     pub active_path: Mutex<Option<ActivePath>>,
+    pub timelapse_owner: Mutex<Option<String>>,
     pub listener: Mutex<Option<ListenerSlot>>,
     pub last_failed_bind: Mutex<Option<(String, u64)>>,
     pub server_active: AtomicBool,
@@ -291,6 +322,7 @@ impl Shared {
             queue: Mutex::new(VecDeque::new()),
             snapshot: RwLock::new(Snapshot::default_const()),
             active_path: Mutex::new(None),
+            timelapse_owner: Mutex::new(None),
             listener: Mutex::new(None),
             last_failed_bind: Mutex::new(None),
             server_active: AtomicBool::new(false),
@@ -368,6 +400,25 @@ pub fn lock_active_path() -> MutexGuard<'static, Option<ActivePath>> {
         .active_path
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn lock_timelapse_owner() -> MutexGuard<'static, Option<String>> {
+    SHARED
+        .timelapse_owner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn timelapse_owner() -> Option<String> {
+    lock_timelapse_owner().clone()
+}
+
+pub fn set_timelapse_owner(name: &str) {
+    *lock_timelapse_owner() = Some(name.to_owned());
+}
+
+pub fn clear_timelapse_owner() {
+    *lock_timelapse_owner() = None;
 }
 
 pub fn lock_listener() -> MutexGuard<'static, Option<ListenerSlot>> {
@@ -553,6 +604,44 @@ mod tests {
         assert_eq!(value["players"][0]["spectator"], true);
         assert_eq!(value["active_path"]["progress"], 0.5);
         assert_eq!(value["last_error"], "boom");
+    }
+
+    #[test]
+    fn timelapse_stop_omitted_player_targets_active_owner() {
+        assert_eq!(
+            resolve_timelapse_stop_target(None, Some("CameraBot"), "DefaultCam"),
+            Ok("CameraBot".to_owned())
+        );
+    }
+
+    #[test]
+    fn timelapse_stop_omitted_player_without_owner_uses_configured_default() {
+        assert_eq!(
+            resolve_timelapse_stop_target(None, None, "DefaultCam"),
+            Ok("DefaultCam".to_owned())
+        );
+    }
+
+    #[test]
+    fn timelapse_stop_explicit_matching_owner_is_accepted() {
+        assert_eq!(
+            resolve_timelapse_stop_target(Some("CameraBot"), Some("CameraBot"), "DefaultCam"),
+            Ok("CameraBot".to_owned())
+        );
+        assert_eq!(
+            resolve_timelapse_stop_target(Some("Other"), None, "DefaultCam"),
+            Ok("Other".to_owned())
+        );
+    }
+
+    #[test]
+    fn timelapse_stop_explicit_non_owner_is_a_mismatch() {
+        assert_eq!(
+            resolve_timelapse_stop_target(Some("CameraBoty"), Some("CameraBot"), "DefaultCam"),
+            Err(TimelapseOwnerMismatch {
+                active_owner: "CameraBot".to_owned(),
+            })
+        );
     }
 
     #[test]

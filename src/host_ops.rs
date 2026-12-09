@@ -270,7 +270,9 @@ fn execute(host: &mut dyn ServerHost, action: CommandAction) -> ExecResult {
                 let rotation = rotation_for(player_ref, host, yaw, pitch);
                 let _ = stop_path_for(&name);
                 if !player_ref.entity().teleport_to(host, position, rotation) {
-                    let _ = run_tick_rate(host, 20);
+                    if run_tick_rate(host, 20) {
+                        state::clear_timelapse_owner();
+                    }
                     return err(500, format!("timelapse teleport refused for {name}"));
                 }
                 json!({
@@ -289,7 +291,9 @@ fn execute(host: &mut dyn ServerHost, action: CommandAction) -> ExecResult {
                         path_value
                     }
                     Err(result) => {
-                        let _ = run_tick_rate(host, 20);
+                        if run_tick_rate(host, 20) {
+                            state::clear_timelapse_owner();
+                        }
                         return result;
                     }
                 }
@@ -306,19 +310,49 @@ Record in the browser/client or with OBS/MediaRecorder.";
                 obj.insert("note".to_owned(), json!(note));
             }
             value["spectator"] = json!(true);
+            state::set_timelapse_owner(&name);
             ok(value)
         }
         CommandAction::TimelapseStop { player } => {
-            let resolved = resolve_player(host, &player);
+            let active_owner = state::timelapse_owner();
+            let configured_default = state::read_config().camera_player.clone();
+            let target = match state::resolve_timelapse_stop_target(
+                player.as_deref(),
+                active_owner.as_deref(),
+                &configured_default,
+            ) {
+                Ok(target) => target,
+                Err(mismatch) => {
+                    let message = format!(
+                        "timelapse stop player {} does not match active timelapse owner {}",
+                        player.as_deref().unwrap_or_default(),
+                        mismatch.active_owner
+                    );
+                    state::set_last_error(message.clone());
+                    return (
+                        409,
+                        json!({
+                            "error": message,
+                            "active_timelapse_owner": mismatch.active_owner,
+                            "timelapse_owner": mismatch.active_owner,
+                        }),
+                    );
+                }
+            };
+            let has_owner = active_owner.is_some();
+            let resolved = resolve_player(host, &Some(target.clone()));
             // Always reset even if the player is offline, so the server is
             // not left accelerated with no camera.
             let rate_reset = run_tick_rate(host, 20);
             let (player_ref, name) = match resolved {
                 Ok(pair) => pair,
                 Err(result) => {
-                    let _ = stop_path_for(&resolve_name(&player));
+                    let _ = stop_path_for(&target);
                     if !rate_reset {
                         return err(500, "failed to reset tick rate to 20");
+                    }
+                    if has_owner {
+                        state::clear_timelapse_owner();
                     }
                     return result;
                 }
@@ -326,10 +360,16 @@ Record in the browser/client or with OBS/MediaRecorder.";
             let path_stopped = stop_path_for(&name);
             let view_cleared = player_ref.set_view_center(host, None);
             if !view_cleared {
+                if rate_reset && has_owner {
+                    state::clear_timelapse_owner();
+                }
                 return err(500, format!("failed to clear view center for {name}"));
             }
             if !rate_reset {
                 return err(500, "failed to reset tick rate to 20");
+            }
+            if has_owner {
+                state::clear_timelapse_owner();
             }
             ok(json!({
                 "ok": true,

@@ -73,6 +73,7 @@ fn apply_config(file: &ConfigFile) {
 }
 
 fn stop_server() {
+    state::clear_timelapse_owner();
     let was_active = state::SHARED.server_active.swap(false, Ordering::SeqCst);
     if !was_active && state::lock_listener().is_none() {
         return;
