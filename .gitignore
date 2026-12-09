@@ -1,0 +1,10 @@
+/target/
+/.horizon/
+*.hmod
+*.mcpr
+recordings/
+control.json
+*.log
+.DS_Store
+__pycache__/
+*.pyc
