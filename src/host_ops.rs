@@ -304,13 +304,22 @@ Record in the browser/client or with OBS/MediaRecorder.";
             ok(value)
         }
         CommandAction::TimelapseStop { player } => {
-            let (player_ref, name) = match resolve_player(host, &player) {
+            let resolved = resolve_player(host, &player);
+            // Always reset even if the player is offline, so the server is
+            // not left accelerated with no camera.
+            let rate_reset = run_tick_rate(host, 20);
+            let (player_ref, name) = match resolved {
                 Ok(pair) => pair,
-                Err(result) => return result,
+                Err(result) => {
+                    let _ = stop_path_for(&resolve_name(&player));
+                    if !rate_reset {
+                        return err(500, "failed to reset tick rate to 20");
+                    }
+                    return result;
+                }
             };
             let path_stopped = stop_path_for(&name);
             let view_cleared = player_ref.set_view_center(host, None);
-            let rate_reset = run_tick_rate(host, 20);
             if !view_cleared {
                 return err(500, format!("failed to clear view center for {name}"));
             }
