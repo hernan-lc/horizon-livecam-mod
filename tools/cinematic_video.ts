@@ -1420,6 +1420,48 @@ export const EXPORT_FRAMES_DIRNAME = "frames";
 export const EXPORT_PROOF_DIRNAME = "proof";
 export const EXPORT_SEQUENCE_DIRNAME = "frames-sequence";
 
+/** The harness-owned export directory names cleaned before each export. */
+export const EXPORT_OUTPUT_DIRNAMES = [
+  EXPORT_FRAMES_DIRNAME,
+  EXPORT_PROOF_DIRNAME,
+  EXPORT_SEQUENCE_DIRNAME,
+] as const;
+
+/**
+ * Reject one export input path located inside (or equal to) a
+ * harness-owned export directory: {@link cleanExportOutputDirs}
+ * recursively deletes `frames/`/`proof/`/`frames-sequence/` before
+ * writing, so an `--mcpr`/`--manifest` input placed there would be
+ * destroyed (whether freshly recorded or reused via `--skip-record`).
+ */
+export function assertExportInputPathOutsideOutputDirs(
+  label: string,
+  candidatePath: string,
+  outDir: string,
+): void {
+  const candidate = canonicalPath(candidatePath);
+  const resolvedOutDir = canonicalPath(outDir);
+  for (const dirname of EXPORT_OUTPUT_DIRNAMES) {
+    const exportDir = path.join(resolvedOutDir, dirname);
+    if (candidate === exportDir || candidate.startsWith(exportDir + path.sep)) {
+      throw new HarnessError(
+        `${label} path must not be inside the harness-owned export directory ${exportDir}: ${candidate}; ` +
+          `export cleanup deletes ${exportDir} before writing, so move the ${label} input outside it`,
+      );
+    }
+  }
+}
+
+/** Validate both export inputs against the harness-owned output directories. */
+export function assertExportInputsOutsideOutputDirs(input: {
+  outDir: string;
+  mcprPath: string;
+  manifestPath: string;
+}): void {
+  assertExportInputPathOutsideOutputDirs("--mcpr", input.mcprPath, input.outDir);
+  assertExportInputPathOutsideOutputDirs("--manifest", input.manifestPath, input.outDir);
+}
+
 /** Recreate a harness-owned output directory from scratch. */
 async function resetDirectory(dir: string): Promise<void> {
   await rm(dir, { recursive: true, force: true });
@@ -5498,6 +5540,14 @@ async function runExportPhase(
 ): Promise<ExportOutcome> {
   const mcprCanonical = assertMcprPathHasNoWhitespace(canonicalPath(mcprPath));
   const outDir = canonicalPath(args.outDir);
+  // Reject inputs inside the harness-owned output directories before
+  // cleanExportOutputDirs deletes them below (applies whether the
+  // recording was just made or reused via --skip-record).
+  assertExportInputsOutsideOutputDirs({
+    outDir,
+    mcprPath: mcprCanonical,
+    manifestPath: canonicalPath(args.manifest),
+  });
   await mkdir(outDir, { recursive: true });
   const scratchRoot = await mkdtemp(path.join(outDir, ".native-scratch-"));
   const gameDir = path.join(scratchRoot, "game");
@@ -5860,6 +5910,13 @@ export async function run(
     }
     if (!args.recordOnly) {
       assertMcprPathHasNoWhitespace(canonicalPath(args.mcpr));
+      // Fail fast (and again in runExportPhase) if an input sits inside
+      // a harness-owned output directory that export cleanup deletes.
+      assertExportInputsOutsideOutputDirs({
+        outDir,
+        mcprPath: canonicalPath(args.mcpr),
+        manifestPath: canonicalPath(args.manifest),
+      });
     }
     const recorder = recorderModeOf(args);
     const needsHorizon = args.skipRecord ? true : recorder === "native" || !args.recordOnly;

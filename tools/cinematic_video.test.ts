@@ -760,6 +760,77 @@ describe("export artifact naming & stale output cleanup", () => {
     }
   });
 
+  test("export inputs inside harness-owned frames/proof/sequence dirs are rejected", () => {
+    const outDir = mkdtempSync(path.join(tmpdir(), "cinevid-inputs-"));
+    try {
+      const siblingManifest = path.join(outDir, "recording-manifest.json");
+      const siblingMcpr = path.join(outDir, "multibiome.mcpr");
+      // --mcpr inside frames/ would be deleted by export cleanup.
+      expect(() =>
+        cp.assertExportInputsOutsideOutputDirs({
+          outDir,
+          mcprPath: path.join(outDir, "frames", "multibiome.mcpr"),
+          manifestPath: siblingManifest,
+        }),
+      ).toThrow(/--mcpr.*frames/);
+      expect(() =>
+        cp.assertExportInputsOutsideOutputDirs({
+          outDir,
+          mcprPath: path.join(outDir, "frames", "multibiome.mcpr"),
+          manifestPath: siblingManifest,
+        }),
+      ).toThrow(HarnessError);
+      // --manifest inside proof/ or frames-sequence/ likewise.
+      expect(() =>
+        cp.assertExportInputsOutsideOutputDirs({
+          outDir,
+          mcprPath: siblingMcpr,
+          manifestPath: path.join(outDir, "proof", "recording-manifest.json"),
+        }),
+      ).toThrow(/--manifest.*proof/);
+      expect(() =>
+        cp.assertExportInputsOutsideOutputDirs({
+          outDir,
+          mcprPath: siblingMcpr,
+          manifestPath: path.join(outDir, "frames-sequence", "recording-manifest.json"),
+        }),
+      ).toThrow(/--manifest.*frames-sequence/);
+      // The harness-owned directory path itself is also rejected.
+      expect(() =>
+        cp.assertExportInputsOutsideOutputDirs({
+          outDir,
+          mcprPath: path.join(outDir, "frames"),
+          manifestPath: siblingManifest,
+        }),
+      ).toThrow(/--mcpr.*frames/);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
+  test("normal sibling export inputs in --out-dir are accepted", () => {
+    const outDir = mkdtempSync(path.join(tmpdir(), "cinevid-inputs-ok-"));
+    try {
+      expect(() =>
+        cp.assertExportInputsOutsideOutputDirs({
+          outDir,
+          mcprPath: path.join(outDir, "multibiome.mcpr"),
+          manifestPath: path.join(outDir, "recording-manifest.json"),
+        }),
+      ).not.toThrow();
+      // A prefix lookalike directory is a sibling, not an output dir.
+      expect(() =>
+        cp.assertExportInputsOutsideOutputDirs({
+          outDir,
+          mcprPath: path.join(outDir, "frames2", "multibiome.mcpr"),
+          manifestPath: path.join(outDir, "recording-manifest.json"),
+        }),
+      ).not.toThrow();
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+
   test("writeFrameSequence on re-export with fewer frames leaves only the current run's frames (never stale-encoded)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "cinevid-seq-"));
     try {
