@@ -149,7 +149,7 @@ impl ActivePath {
         }
         self.elapsed_ticks = self.elapsed_ticks.saturating_add(1);
         let interval = teleport_interval_ticks.max(1);
-        Some(self.is_finished() || self.elapsed_ticks % interval == 0)
+        Some(self.is_finished() || self.elapsed_ticks.is_multiple_of(interval))
     }
 }
 

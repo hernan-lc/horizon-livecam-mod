@@ -63,7 +63,7 @@ impl Response {
 // ---------------------------------------------------------------------------
 
 pub fn parse_request_line(line: &str) -> Result<(String, String, String), String> {
-    let parts: Vec<&str> = line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = line.split_whitespace().collect();
     if parts.len() != 3 {
         return Err("request line must be: METHOD PATH VERSION".to_owned());
     }
@@ -483,13 +483,11 @@ pub fn timelapse_start_action(value: &Value) -> Result<CommandAction, String> {
             }
         };
     }
-    let position = if points.is_empty() {
-        [
-            check_coord(req_f64(obj, "x")?, "x", 100_000_000.0)?,
-            check_coord(req_f64(obj, "y")?, "y", 100_000.0)?,
-            check_coord(req_f64(obj, "z")?, "z", 100_000_000.0)?,
-        ]
-    } else if obj.contains_key("x") || obj.contains_key("y") || obj.contains_key("z") {
+    let position = if points.is_empty()
+        || obj.contains_key("x")
+        || obj.contains_key("y")
+        || obj.contains_key("z")
+    {
         [
             check_coord(req_f64(obj, "x")?, "x", 100_000_000.0)?,
             check_coord(req_f64(obj, "y")?, "y", 100_000.0)?,
