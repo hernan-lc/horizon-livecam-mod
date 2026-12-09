@@ -21,7 +21,15 @@ Base URL (default): `http://127.0.0.1:8765`
   `503` server/queue unavailable, `504` tick timeout. Success bodies carry
   `"ok": true` where applicable.
 - All mutating endpoints execute on the server thread at tick end via a
-  command queue; HTTP threads never touch the game host.
+  command queue; HTTP threads never touch the game host. On a dedicated
+  livecam server, set `pause-when-empty-seconds` to 0: Horizon/vanilla
+  otherwise pauses an empty dedicated server after that interval (default
+  60), so once paused after the camera disconnects, `/v1/timelapse/stop`
+  and other mutating commands cannot run and HTTP clients can time out.
+  This mod cannot bypass or unpause the server. Set it with
+  `horizon-server --dir SERVER config set properties.pause-when-empty-seconds=0`
+  — especially important for stopping/resetting a timelapse after
+  CameraBot disconnects.
 - `player` is optional everywhere: it defaults to `camera_player` from the
   config. `x`/`z` for view-center/chunk-area are **block** coordinates and
   are converted to chunk coordinates with floor division (`-1 -> -1`).
@@ -136,7 +144,9 @@ The success response includes `recording_note`/`note`:
 ## POST /v1/timelapse/stop
 
 `{player?}` — stops the path, clears the view center, and resets the tick
-rate to 20 (`tick rate 20`).
+rate to 20 (`tick rate 20`). This needs a ticking (unpaused) server — see
+the `pause-when-empty-seconds = 0` note above, which matters in
+particular when CameraBot has disconnected.
 
 A successful `POST /v1/timelapse/start` records its player as the single
 active timelapse owner (a later successful start replaces it). If `player`

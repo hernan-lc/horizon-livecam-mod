@@ -93,6 +93,20 @@ path_teleport_interval_ticks = 2 # body teleports every N ticks during a path
 Editing the file while the server runs triggers `config_reloading`; the
 listener is reconciled (restarted/stopped) on the next tick.
 
+**Empty dedicated servers:** Horizon/vanilla pauses an empty dedicated
+server after `pause-when-empty-seconds` (default 60). This mod executes
+queued commands on server ticks, so once paused after the camera
+disconnects, `/v1/timelapse/stop` and other mutating commands cannot run
+and HTTP clients can time out. The mod cannot bypass or unpause the
+server. Configured dedicated livecam servers should therefore set it to
+0 to keep the control plane operational for camera disconnect/recovery
+workflows — especially stopping/resetting a timelapse after CameraBot
+disconnects:
+
+```bash
+horizon-server --dir SERVER config set properties.pause-when-empty-seconds=0
+```
+
 ## Build & install
 
 Prerequisite: the launcher base release must be installed. Replace the
