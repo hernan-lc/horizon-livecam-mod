@@ -52,7 +52,7 @@ impl Hooks for Mod {
                 state::SHARED.tick.store(tick, Ordering::SeqCst);
                 host_ops::drain_queue(host);
                 if world_running {
-                    host_ops::advance_active_path(host);
+                    host_ops::advance_active_path(host, tick);
                 }
                 host_ops::refresh_snapshot(host, tick);
                 // Picks up config reloads (bind/token) without doing thread

@@ -109,6 +109,9 @@ pub struct ActivePath {
     pub points: Vec<PathPoint>,
     pub duration_ticks: u64,
     pub elapsed_ticks: u64,
+    /// Server tick during which this path was started (and teleported to its
+    /// first point). The path must not advance on that same tick.
+    pub started_tick: u64,
 }
 
 impl ActivePath {
@@ -125,6 +128,28 @@ impl ActivePath {
 
     pub fn sample(&self) -> PathPoint {
         sample_path(&self.points, self.progress())
+    }
+
+    /// A path may only advance on a tick after the one it started on.
+    pub fn should_advance(&self, current_tick: u64) -> bool {
+        current_tick > self.started_tick
+    }
+
+    /// Advance by one tick, unless `current_tick` is the start tick.
+    /// Returns `Some(should_teleport)` when advanced (the usual
+    /// `path_teleport_interval_ticks` rule, always true when finished), or
+    /// `None` when blocked on the start tick (elapsed unchanged).
+    pub fn advance_one_tick(
+        &mut self,
+        current_tick: u64,
+        teleport_interval_ticks: u64,
+    ) -> Option<bool> {
+        if !self.should_advance(current_tick) {
+            return None;
+        }
+        self.elapsed_ticks = self.elapsed_ticks.saturating_add(1);
+        let interval = teleport_interval_ticks.max(1);
+        Some(self.is_finished() || self.elapsed_ticks % interval == 0)
     }
 }
 
@@ -450,6 +475,7 @@ mod tests {
             points: vec![point(0.0, 0.0, 0.0), point(100.0, 0.0, 0.0)],
             duration_ticks: 10,
             elapsed_ticks: 5,
+            started_tick: 0,
         };
         assert_eq!(path.progress(), 0.5);
         assert!(!path.is_finished());
@@ -457,6 +483,53 @@ mod tests {
         path.elapsed_ticks = 10;
         assert!(path.is_finished());
         assert_eq!(path.sample().x, 100.0);
+    }
+
+    #[test]
+    fn path_started_this_tick_does_not_advance_until_next_tick() {
+        // Regression: a 1-tick path (duration_ms: 50) drained and then
+        // advanced in the same server_tick teleported first -> last point
+        // with no intervening tick.
+        let mut path = ActivePath {
+            player: "Cam".to_owned(),
+            points: vec![point(0.0, 0.0, 0.0), point(100.0, 0.0, 0.0)],
+            duration_ticks: 1,
+            elapsed_ticks: 0,
+            started_tick: 42,
+        };
+        assert!(!path.should_advance(42));
+        assert_eq!(path.advance_one_tick(42, 1), None);
+        assert_eq!(path.elapsed_ticks, 0);
+        assert!(!path.is_finished());
+        assert_eq!(path.sample().x, 0.0);
+
+        assert!(path.should_advance(43));
+        assert_eq!(path.advance_one_tick(43, 1), Some(true));
+        assert_eq!(path.elapsed_ticks, 1);
+        assert!(path.is_finished());
+        assert_eq!(path.sample().x, 100.0);
+    }
+
+    #[test]
+    fn advance_after_start_tick_preserves_teleport_interval() {
+        let mut path = ActivePath {
+            player: "Cam".to_owned(),
+            points: vec![point(0.0, 0.0, 0.0), point(100.0, 0.0, 0.0)],
+            duration_ticks: 10,
+            elapsed_ticks: 0,
+            started_tick: 10,
+        };
+        // Start tick: blocked, no elapsed progress.
+        assert_eq!(path.advance_one_tick(10, 2), None);
+        assert_eq!(path.elapsed_ticks, 0);
+        // Next ticks advance one per tick; teleports only on interval
+        // (and on finish), as before.
+        assert_eq!(path.advance_one_tick(11, 2), Some(false));
+        assert_eq!(path.elapsed_ticks, 1);
+        assert_eq!(path.advance_one_tick(12, 2), Some(true));
+        assert_eq!(path.elapsed_ticks, 2);
+        assert!((path.sample().x - 20.0).abs() < 1e-6);
+        assert!(!path.is_finished());
     }
 
     #[test]

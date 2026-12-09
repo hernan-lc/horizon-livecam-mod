@@ -92,11 +92,15 @@ fn start_path(
     let duration_ticks = duration_ms_to_ticks(duration_ms);
     let point_count = points.len();
     let first = points[0];
+    // `SHARED.tick` is stored before `drain_queue` in `server_tick`, so this
+    // is the tick the path starts (and teleports to its first point) on.
+    let started_tick = state::SHARED.tick.load(std::sync::atomic::Ordering::SeqCst);
     *state::lock_active_path() = Some(ActivePath {
         player: name.to_owned(),
         points,
         duration_ticks,
         elapsed_ticks: 0,
+        started_tick,
     });
     if !player
         .entity()
@@ -367,7 +371,8 @@ pub fn fail_pending_commands(message: &str) {
 }
 
 /// Advance the active body path by one server tick (server thread only).
-pub fn advance_active_path(host: &mut dyn ServerHost) {
+/// A path started during `current_tick` is not advanced until the next tick.
+pub fn advance_active_path(host: &mut dyn ServerHost, current_tick: u64) {
     let interval = state::read_config().path_teleport_interval_ticks.max(1);
     let mut path = {
         let guard = state::lock_active_path();
@@ -376,9 +381,10 @@ pub fn advance_active_path(host: &mut dyn ServerHost) {
             None => return,
         }
     };
-    path.elapsed_ticks = path.elapsed_ticks.saturating_add(1);
+    let Some(should_teleport) = path.advance_one_tick(current_tick, interval) else {
+        return;
+    };
     let finished = path.is_finished();
-    let should_teleport = finished || path.elapsed_ticks % interval == 0;
 
     let Some(player) = host.players().player_by_name(&path.player) else {
         *state::lock_active_path() = None;
