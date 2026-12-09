@@ -12,6 +12,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 _TOOLS_DIR = Path(__file__).resolve().parent
@@ -110,11 +111,30 @@ class MovementCountingTest(unittest.TestCase):
         result = cp.count_moved_entities(before, after, threshold=0.15)
         self.assertEqual(result["moved_count"], 0)
 
-    def test_fallback_match_by_kind_without_id(self):
+    def test_no_id_match_by_kind_does_not_count(self):
+        # No stable id on either side: proximity must not invent movement,
+        # even though a nearest-same-kind fallback would see 1 block moved.
         before = [{"kind": "minecraft:rabbit", "pos": [0, 70, 0]}]
-        after = [{"kind": "rabbit", "pos": [1, 70, 0]}]
+        after = [{"kind": "rabbit", "pos": [1, 70, 1]}]
         result = cp.count_moved_entities(before, after)
-        self.assertEqual(result["moved_count"], 1)
+        self.assertEqual(result["moved_count"], 0)
+        self.assertEqual(result["matched_count"], 0)
+
+    def test_mismatched_ids_do_not_count_as_movement(self):
+        # Cow id 1 untracked and cow id 2 newly tracked 10 blocks away:
+        # neither entity was observed moving, so moved_count stays 0.
+        before = [{"id": 1, "kind": "minecraft:cow", "pos": [0, 70, 0]}]
+        after = [{"id": 2, "kind": "cow", "pos": [10, 70, 0]}]
+        result = cp.count_moved_entities(before, after)
+        self.assertEqual(result["moved_count"], 0)
+        self.assertEqual(result["matched_count"], 0)
+
+    def test_empty_id_does_not_count_as_stable_id(self):
+        before = [{"id": "", "kind": "cow", "pos": [0, 70, 0]}]
+        after = [{"id": "", "kind": "cow", "pos": [5, 70, 0]}]
+        result = cp.count_moved_entities(before, after)
+        self.assertEqual(result["moved_count"], 0)
+        self.assertEqual(result["matched_count"], 0)
 
 
 class MovementForSceneTest(unittest.TestCase):
@@ -408,15 +428,29 @@ class CommandBuildingTest(unittest.TestCase):
         self.assertEqual(
             execute,
             "execute positioned 103 0 198 positioned over motion_blocking run "
-            "summon minecraft:cow ~ ~ ~ {PersistenceRequired:1b}",
+            'summon minecraft:cow ~ ~ ~ {PersistenceRequired:1b,Tags:["livecam_probe"]}',
         )
         direct = cp.build_summon_commands([spec], [100, 70, 200], direct=True)[0]
-        self.assertEqual(direct, "summon minecraft:cow 103 71 198 {PersistenceRequired:1b}")
+        self.assertEqual(
+            direct,
+            'summon minecraft:cow 103 71 198 {PersistenceRequired:1b,Tags:["livecam_probe"]}',
+        )
 
-    def test_kill_commands_dedupe_and_constrain(self):
+    def test_kill_commands_are_tag_only_without_positional_restriction(self):
         lines = cp.build_kill_commands(["minecraft:cow", "cow", "sheep"], [100, 70, 200], radius=24)
         self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[0], "kill @e[type=minecraft:cow,x=100,y=70,z=200,distance=..24]")
+        self.assertEqual(lines[0], "kill @e[type=minecraft:cow,tag=livecam_probe]")
+        self.assertEqual(lines[1], "kill @e[type=minecraft:sheep,tag=livecam_probe]")
+        for line in lines:
+            # Tag-only: a natural untagged cow near the center must survive,
+            # and a staged cow that wandered far away must still be killed.
+            self.assertIn("tag=%s" % cp.PROBE_TAG, line)
+            self.assertNotIn("distance=", line)
+            self.assertNotIn("x=", line)
+            self.assertNotIn("z=", line)
+        self.assertEqual(cp.PROBE_TAG, "livecam_probe")
+        self.assertEqual(cp.build_tag_kill_command(), "kill @e[tag=livecam_probe]")
+        self.assertEqual(cp.build_kill_commands([]), ["kill @e[tag=livecam_probe]"])
 
     def test_server_api_base_forms(self):
         self.assertEqual(cp.server_api_base("127.0.0.1:8766"), "http://127.0.0.1:8766")
@@ -427,6 +461,190 @@ class CommandBuildingTest(unittest.TestCase):
         self.assertTrue(cp.admin_output_indicates_failure("That position is not loaded"))
         self.assertTrue(cp.admin_output_indicates_failure("No entity was found"))
         self.assertFalse(cp.admin_output_indicates_failure("Summoned new Cow"))
+
+
+class CanonicalPathTest(unittest.TestCase):
+    def test_relative_web_paths_resolve_to_absolute(self):
+        # Child processes run with cwd=web_root, so relative --web-root /
+        # --resources must be canonicalized before they are reused there.
+        web_root = cp._canonical_path("../horizon-web-web")
+        self.assertTrue(web_root.is_absolute())
+        self.assertEqual(web_root.name, "horizon-web-web")
+        self.assertNotIn("..", web_root.parts)
+        resources = cp._canonical_path("../horizon-web-web/.local/horizon-web-resources.zip")
+        self.assertTrue(resources.is_absolute())
+        self.assertEqual(resources.name, "horizon-web-resources.zip")
+        self.assertEqual(resources.parent.name, ".local")
+
+    def test_expanduser(self):
+        expanded = cp._canonical_path("~/some-probe-dir")
+        self.assertTrue(expanded.is_absolute())
+        self.assertNotIn("~", expanded.parts)
+
+
+class VM00HealthTest(unittest.TestCase):
+    def snapshot(self, **overrides):
+        snap = {
+            "parseable": True,
+            "ok": True,
+            "tick": 100,
+            "server_active": True,
+            "current_tick_rate": 20,
+            "listener_enabled": True,
+        }
+        snap.update(overrides)
+        return snap
+
+    def test_passing_when_all_requirements_met(self):
+        result = cp.evaluate_vm00_health(self.snapshot(tick=10), self.snapshot(tick=50))
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["tick_advanced"])
+        self.assertEqual(set(result), {"passed", "tick_advanced", "criteria", "failure_reasons"})
+        self.assertTrue(all(result["criteria"].values()))
+        self.assertEqual(result["failure_reasons"], [])
+
+    def test_accelerated_tick_rate_fails_even_when_tick_advances(self):
+        result = cp.evaluate_vm00_health(
+            self.snapshot(tick=10, current_tick_rate=80), self.snapshot(tick=500, current_tick_rate=80)
+        )
+        self.assertFalse(result["passed"])
+        self.assertTrue(result["tick_advanced"])
+        self.assertFalse(result["criteria"]["current_tick_rate_is_20"])
+        self.assertTrue(any("current_tick_rate is not 20" in r for r in result["failure_reasons"]))
+
+    def test_listener_disabled_and_inactive_server_fail(self):
+        result = cp.evaluate_vm00_health(self.snapshot(tick=10), self.snapshot(tick=50, listener_enabled=False))
+        self.assertFalse(result["passed"])
+        self.assertTrue(any("listener_enabled" in r for r in result["failure_reasons"]))
+
+        result = cp.evaluate_vm00_health(self.snapshot(tick=10), self.snapshot(tick=50, server_active=False))
+        self.assertFalse(result["passed"])
+        self.assertTrue(any("server_active" in r for r in result["failure_reasons"]))
+
+        result = cp.evaluate_vm00_health(self.snapshot(tick=10), self.snapshot(tick=10))
+        self.assertFalse(result["passed"])
+        self.assertTrue(any("tick did not advance" in r for r in result["failure_reasons"]))
+
+    def test_probe_vm00_health_accelerated_server_fails(self):
+        first = {"ok": True, "tick": 10, "server_active": True, "current_tick_rate": 80, "listener": {"enabled": True}}
+        second = {"ok": True, "tick": 400, "server_active": True, "current_tick_rate": 80, "listener": {"enabled": True}}
+        with mock.patch.object(cp, "_mod_request", side_effect=[(200, first), (200, second)]), mock.patch.object(
+            cp.time, "sleep", lambda _s: None
+        ):
+            result = cp._probe_vm00_health("http://127.0.0.1:8765", "token", "CameraBot")
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["second"]["current_tick_rate"], 80)
+        self.assertTrue(result["second"]["listener_enabled"])
+
+
+class VM54ComparisonTest(unittest.TestCase):
+    CENTER = [0, 70, 0]
+    EXPECTED = ["cow", "villager"]
+
+    def evaluation(self, entries):
+        return cp.evaluate_entity_visibility(entries, self.EXPECTED, self.CENTER)
+
+    def near_passing(self):
+        return self.evaluation(
+            [
+                {"id": 1, "kind": "cow", "pos": [1, 70, 1]},
+                {"id": 2, "kind": "villager", "pos": [2, 70, 2]},
+            ]
+        )
+
+    def test_partial_absence_when_only_some_kinds_tracked_far(self):
+        # Cow tracked far but villager missing: partial, not total, absence.
+        far = self.evaluation([{"id": 1, "kind": "cow", "pos": [1, 70, 1]}])
+        self.assertEqual(far["missing_kinds"], ["villager"])
+        result = cp.evaluate_vm54(far, near_evaluation=self.near_passing(), far_ready=True)
+        self.assertEqual(result["status"], "DONE")
+        self.assertEqual(
+            result["comparison"], "entities_partially_absent_when_body_far_present_when_body_near"
+        )
+
+    def test_total_absence_only_when_nothing_matched_far(self):
+        far = self.evaluation([{"id": 9, "kind": "zombie", "pos": [1, 70, 1]}])
+        self.assertEqual(far["matched_count"], 0)
+        result = cp.evaluate_vm54(far, near_evaluation=self.near_passing(), far_ready=True)
+        self.assertEqual(result["comparison"], "entities_absent_when_body_far_present_when_body_near")
+
+    def test_present_when_body_far(self):
+        result = cp.evaluate_vm54(self.near_passing(), near_evaluation=self.near_passing(), far_ready=True)
+        self.assertEqual(result["comparison"], "entities_present_when_body_far")
+
+    def test_incomplete_when_near_does_not_pass(self):
+        far = self.evaluation([{"id": 1, "kind": "cow", "pos": [1, 70, 1]}])
+        near = self.evaluation([{"id": 1, "kind": "cow", "pos": [1, 70, 1]}])
+        result = cp.evaluate_vm54(far, near_evaluation=near, far_ready=True)
+        self.assertEqual(result["comparison"], "entities_incomplete_when_body_near")
+
+    def test_far_readiness_timeout_is_blocked_not_done(self):
+        far = self.evaluation([])
+        result = cp.evaluate_vm54(far, near_evaluation=self.near_passing(), far_ready=False)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertIn("inconclusive", result["comparison"])
+
+
+class SceneFailureReasonsTest(unittest.TestCase):
+    def test_failed_staging_fails_scene_even_if_natural_entities_match(self):
+        # Natural pig beside the scene makes visibility pass, but the pig
+        # summon failed: the scene must still fail on staging.
+        result = {
+            "loaded": {"passed": True},
+            "staging_all_succeeded": False,
+            "entity_visibility_passed": True,
+            "entity_match": {"present_kinds": ["pig"], "missing_kinds": []},
+            "timelapse": {"passed": True},
+            "path": {"passed": True},
+        }
+        reasons = cp.scene_failure_reasons(result, expected_kinds=["pig"], designated_timelapse=True)
+        self.assertTrue(any("staging_all_succeeded" in r for r in reasons))
+
+    def test_successful_staging_can_pass(self):
+        result = {
+            "loaded": {"passed": True},
+            "staging_all_succeeded": True,
+            "entity_visibility_passed": True,
+            "entity_match": {"present_kinds": ["pig"], "missing_kinds": []},
+            "timelapse": {"passed": True},
+            "path": {"passed": True},
+        }
+        self.assertEqual(cp.scene_failure_reasons(result, designated_timelapse=True), [])
+        self.assertEqual(cp.scene_failure_reasons(result, designated_timelapse=False), [])
+
+
+class RunWithCleanupTest(unittest.TestCase):
+    def test_keyboard_interrupt_still_cleans_up_and_propagates(self):
+        calls = []
+
+        def body():
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            cp.run_with_cleanup(body, lambda: calls.append("cleaned"))
+        self.assertEqual(calls, ["cleaned"])
+
+    def test_ordinary_errors_are_recorded_and_cleanup_still_runs(self):
+        errors = []
+        cleanup_errors = []
+        calls = []
+
+        def body():
+            raise ValueError("boom")
+
+        def cleanup():
+            calls.append("cleaned")
+            raise RuntimeError("cleanup boom")
+
+        cp.run_with_cleanup(body, cleanup, on_error=errors.append, on_cleanup_error=cleanup_errors.append)
+        self.assertEqual(calls, ["cleaned"])
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(len(cleanup_errors), 1)
+
+    def test_successful_body_still_cleans_up(self):
+        calls = []
+        cp.run_with_cleanup(lambda: calls.append("body"), lambda: calls.append("cleaned"))
+        self.assertEqual(calls, ["body", "cleaned"])
 
 
 class SceneFixtureTest(unittest.TestCase):

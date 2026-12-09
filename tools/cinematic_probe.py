@@ -68,6 +68,10 @@ else:  # pragma: no cover - the sibling harness is part of this repo
 
 MOVEMENT_THRESHOLD = 0.15
 ENTITY_MATCH_RADIUS = 24
+# Unique NBT tag carried only by entities summoned by this probe. Cleanup
+# kills by this tag (never by kind+distance alone), so natural wildlife is
+# never killed and staged entities that wandered off are still cleaned up.
+PROBE_TAG = "livecam_probe"
 READY_MIN_CONSECUTIVE_POLLS = 2
 READY_MIN_ELAPSED_S = 4.0
 SCENE_LOADED_TIMEOUT = 90
@@ -141,8 +145,9 @@ def _entry_id(entry):
     if not isinstance(entry, dict):
         return None
     for key in ("id", "entity_id", "entityId", "uuid"):
-        if entry.get(key) is not None:
-            return str(entry[key])
+        value = entry.get(key)
+        if value is not None and str(value).strip() != "":
+            return str(value)
     return None
 
 
@@ -268,11 +273,14 @@ def match_entities(payload, expected_kinds, center, radius=ENTITY_MATCH_RADIUS):
 
 
 def count_moved_entities(before, after, threshold=MOVEMENT_THRESHOLD):
-    """Count entities (matched by id, else nearest same-kind) that moved.
+    """Count entities that moved, matched only by a stable entity id.
 
     Movement is the 3D distance between positions strictly greater than
-    ``threshold`` blocks (default 0.15). Unmatched before/after entries are
-    ignored. Accepts raw payloads or entry lists.
+    ``threshold`` blocks (default 0.15). A before/after pair counts only
+    when both entries share the same non-empty entity id: a nearest
+    same-kind fallback would invent movement when one entity is untracked
+    and a different one is newly tracked. Unmatched before/after entries
+    are ignored. Accepts raw payloads or entry lists.
     """
     before_entries = extract_mob_entries(before)
     after_entries = extract_mob_entries(after)
@@ -285,45 +293,23 @@ def count_moved_entities(before, after, threshold=MOVEMENT_THRESHOLD):
     moved = []
     matched_count = 0
     for entry in after_entries:
-        after_pos = _extract_pos(entry)
-        if after_pos is None:
-            continue
         entry_id = _entry_id(entry)
-        before_entry = by_id.get(entry_id) if entry_id is not None else None
-        if before_entry is None:
-            kind = _entry_kind(entry)
-            best = None
-            best_distance = None
-            for candidate in before_entries:
-                candidate_id = _entry_id(candidate)
-                if candidate_id is not None and candidate_id in used_ids:
-                    continue
-                if _entry_kind(candidate) != kind:
-                    continue
-                candidate_pos = _extract_pos(candidate)
-                dist = distance_3d(candidate_pos, after_pos)
-                if dist is None:
-                    continue
-                if best is None or dist < best_distance:
-                    best = candidate
-                    best_distance = dist
-            before_entry = best
+        if entry_id is None or entry_id in used_ids:
+            continue
+        before_entry = by_id.get(entry_id)
         if before_entry is None:
             continue
-        before_id = _entry_id(before_entry)
-        if before_id is not None:
-            if before_id in used_ids and entry_id == before_id:
-                continue
-            used_ids.add(before_id)
+        after_pos = _extract_pos(entry)
         before_pos = _extract_pos(before_entry)
         dist = distance_3d(before_pos, after_pos)
         if dist is None:
             continue
+        used_ids.add(entry_id)
         matched_count += 1
         if dist > threshold:
             moved.append(
                 {
-                    "id": entry_id if entry_id is not None else before_id,
+                    "id": entry_id,
                     "kind": _entry_kind(entry) or _entry_kind(before_entry),
                     "before": before_pos,
                     "after": after_pos,
@@ -694,17 +680,26 @@ def _kind_of(spec):
     return ""
 
 
+def _probe_nbt():
+    """NBT fragment tagging a summoned entity as probe-staged."""
+    return '{PersistenceRequired:1b,Tags:["%s"]}' % PROBE_TAG
+
+
 def build_summon_commands(summons, center, direct=False):
     """Summon command lines for summon specs around center.
+
+    Every summoned entity carries ``PersistenceRequired:1b`` plus the
+    unique probe tag (``Tags:["livecam_probe"]``) so cleanup can kill
+    exactly the staged entities wherever they have wandered.
 
     Default form places via motion_blocking (needs a loaded chunk)::
 
         execute positioned X 0 Z positioned over motion_blocking run
-        summon minecraft:kind ~ ~ ~ {PersistenceRequired:1b}
+        summon minecraft:kind ~ ~ ~ {PersistenceRequired:1b,Tags:["livecam_probe"]}
 
     ``direct=True`` is the fallback with the configured Y::
 
-        summon minecraft:kind X Y Z {PersistenceRequired:1b}
+        summon minecraft:kind X Y Z {PersistenceRequired:1b,Tags:["livecam_probe"]}
     """
     lines = []
     for spec in summons or []:
@@ -718,20 +713,32 @@ def build_summon_commands(summons, center, direct=False):
         z = float(center[2]) + dz
         if direct:
             lines.append(
-                "summon minecraft:%s %s %s %s {PersistenceRequired:1b}"
-                % (kind, _fmt_num(x), _fmt_num(y), _fmt_num(z))
+                "summon minecraft:%s %s %s %s %s"
+                % (kind, _fmt_num(x), _fmt_num(y), _fmt_num(z), _probe_nbt())
             )
         else:
             lines.append(
                 "execute positioned %s 0 %s positioned over motion_blocking run "
-                "summon minecraft:%s ~ ~ ~ {PersistenceRequired:1b}"
-                % (_fmt_num(x), _fmt_num(z), kind)
+                "summon minecraft:%s ~ ~ ~ %s"
+                % (_fmt_num(x), _fmt_num(z), kind, _probe_nbt())
             )
     return lines
 
 
-def build_kill_commands(expected_kinds, center, radius=ENTITY_MATCH_RADIUS):
-    """Type+distance-constrained kill commands, one per unique kind."""
+def build_tag_kill_command():
+    """Single tag-only kill command for all probe-staged entities."""
+    return "kill @e[tag=%s]" % PROBE_TAG
+
+
+def build_kill_commands(expected_kinds=None, center=None, radius=None):
+    """Tag-constrained kill commands, one per unique kind.
+
+    ``center``/``radius`` are accepted only for backward compatibility and
+    are intentionally unused: cleanup must kill only entities carrying the
+    probe tag (never untagged natural entities near a scene center), and
+    must not miss staged entities that wandered outside any radius. With
+    no kinds, a single tag-only command is returned.
+    """
     lines = []
     seen = []
     for kind in expected_kinds or []:
@@ -739,10 +746,9 @@ def build_kill_commands(expected_kinds, center, radius=ENTITY_MATCH_RADIUS):
         if not normalized or normalized in seen:
             continue
         seen.append(normalized)
-        lines.append(
-            "kill @e[type=minecraft:%s,x=%s,y=%s,z=%s,distance=..%s]"
-            % (normalized, _fmt_num(center[0]), _fmt_num(center[1]), _fmt_num(center[2]), _fmt_num(radius))
-        )
+        lines.append("kill @e[type=minecraft:%s,tag=%s]" % (normalized, PROBE_TAG))
+    if not lines:
+        lines.append(build_tag_kill_command())
     return lines
 
 
@@ -766,6 +772,137 @@ def far_vantage_for_center(center, dx=320, dz=320, dy=40):
     far = [float(center[0]) + dx, float(center[1]) + dy, float(center[2]) + dz]
     yaw, pitch = yaw_pitch_towards(far, center)
     return [far[0], far[1], far[2], yaw, pitch]
+
+
+def evaluate_vm54(far_evaluation=None, near_evaluation=None, far_ready=None, near_passed=None):
+    """Judge the VM-54 far/near comparison from entity evaluations.
+
+    ``far_ready`` must be True before far tracking is interpreted at all:
+    when it is explicitly False the result is BLOCKED/inconclusive, never
+    a comparison. Labels are precise about the far result:
+
+    * no expected kinds missing -> ``entities_present_when_body_far``;
+    * near body did not pass (and far was not fully present) ->
+      ``entities_incomplete_when_body_near``;
+    * every expected kind missing far (``matched_count == 0``) and near
+      passed -> ``entities_absent_when_body_far_present_when_body_near``;
+    * only some kinds missing far and near passed ->
+      ``entities_partially_absent_when_body_far_present_when_body_near``.
+    """
+    if far_ready is False:
+        return {
+            "status": "BLOCKED",
+            "comparison": "inconclusive_far_body_not_loaded",
+            "reason": "far readiness did not pass before far tracking; VM-54 inconclusive",
+        }
+    if not isinstance(far_evaluation, dict) or not far_evaluation:
+        return {
+            "status": "BLOCKED",
+            "comparison": None,
+            "reason": "far mobs query returned no evaluation; VM-54 inconclusive",
+        }
+    if near_passed is None:
+        if isinstance(near_evaluation, bool):
+            near_passed = near_evaluation
+        elif isinstance(near_evaluation, dict):
+            near_passed = near_evaluation.get("passed")
+        else:
+            near_passed = None
+    far_missing = []
+    for kind in far_evaluation.get("missing_kinds") or []:
+        normalized = normalize_kind(kind)
+        if normalized and normalized not in far_missing:
+            far_missing.append(normalized)
+    far_present = []
+    for kind in far_evaluation.get("present_kinds") or []:
+        normalized = normalize_kind(kind)
+        if normalized and normalized not in far_present:
+            far_present.append(normalized)
+    # An evaluation with no present kinds recorded is not evidence of
+    # presence; fall through to the near-completeness check below.
+    comparison = "entities_present_when_body_far" if not far_missing and far_present else None
+    if comparison is None:
+        if near_passed is not True:
+            comparison = "entities_incomplete_when_body_near"
+        else:
+            matched_count = far_evaluation.get("matched_count")
+            if matched_count is None and isinstance(far_evaluation.get("matched"), list):
+                matched_count = len(far_evaluation["matched"])
+            expected = []
+            for kind in far_evaluation.get("expected_kinds") or []:
+                normalized = normalize_kind(kind)
+                if normalized and normalized not in expected:
+                    expected.append(normalized)
+            total_absent = (
+                matched_count == 0
+                or (not far_present and bool(expected) and set(expected) <= set(far_missing))
+                or (not far_present and not expected)
+            )
+            if total_absent:
+                comparison = "entities_absent_when_body_far_present_when_body_near"
+            else:
+                comparison = "entities_partially_absent_when_body_far_present_when_body_near"
+    return {
+        "status": "DONE",
+        "comparison": comparison,
+        "reason": "far query completed; near comparison recorded after body-near query",
+    }
+
+
+def scene_failure_reasons(scene_result, expected_kinds=None, designated_timelapse=False, skip_recording=False):
+    """Exact failure reasons for a scene result dict (empty list == PASS).
+
+    ``staging_all_succeeded`` is a pass criterion in its own right:
+    entity visibility can pass via natural entities even when a summon
+    failed, and that must not pass the scene.
+    """
+    result = scene_result if isinstance(scene_result, dict) else {}
+    expected = []
+    for kind in expected_kinds if expected_kinds is not None else result.get("expected_kinds", []):
+        normalized = normalize_kind(kind)
+        if normalized and normalized not in expected:
+            expected.append(normalized)
+    reasons = []
+    loaded = result.get("loaded") if isinstance(result.get("loaded"), dict) else {}
+    if not loaded.get("passed"):
+        reasons.append("browser did not report loaded/no-pending state within timeout")
+    if not result.get("staging_all_succeeded"):
+        reasons.append("staging_all_succeeded=False: staging did not fully succeed for all summoned entities")
+    if not result.get("entity_visibility_passed"):
+        entity_match = result.get("entity_match") if isinstance(result.get("entity_match"), dict) else {}
+        missing = entity_match.get("missing_kinds") or expected
+        reasons.append("missing expected kinds in browser tracking: %s" % ", ".join(missing))
+    if designated_timelapse and not skip_recording:
+        timelapse = result.get("timelapse") if isinstance(result.get("timelapse"), dict) else {}
+        if not timelapse.get("passed"):
+            reasons.append("timelapse/.mcpr probe failed")
+    if not designated_timelapse:
+        path = result.get("path") if isinstance(result.get("path"), dict) else {}
+        if not path.get("passed"):
+            reasons.append("camera path probe failed")
+    return reasons
+
+
+def run_with_cleanup(body, cleanup, on_error=None, on_cleanup_error=None):
+    """Run ``body()`` then always attempt ``cleanup()``.
+
+    Ordinary exceptions from the body are handed to ``on_error`` and
+    ordinary cleanup errors to ``on_cleanup_error`` (both recorded by the
+    caller, neither re-raised). Base exceptions such as
+    ``KeyboardInterrupt`` still run the cleanup in the ``finally`` path
+    and then propagate -- they are never swallowed here.
+    """
+    try:
+        body()
+    except Exception as error:
+        if on_error is not None:
+            on_error(error)
+    finally:
+        try:
+            cleanup()
+        except Exception as error:
+            if on_cleanup_error is not None:
+                on_cleanup_error(error)
 
 
 def _is_number(value):
@@ -833,6 +970,16 @@ def load_scene_config(path):
         return validate_scene_config(data)
     except ValueError as error:
         raise HarnessError("invalid scene config %s: %s" % (path, scrub(error)))
+
+
+def _canonical_path(path):
+    """Absolute, symlink-resolved form of a CLI path.
+
+    Child processes (web serve/relay) run with cwd inside the web root, so
+    a relative ``--web-root``/``--resources`` would otherwise be resolved
+    again from the wrong directory.
+    """
+    return Path(path).expanduser().resolve()
 
 
 def resolve_scene_config_path(path):
@@ -1046,20 +1193,84 @@ def _status_snapshot(payload, name):
     if not isinstance(parsed, dict):
         return {"parseable": False}
     position = _vbr.position_from(parsed, name) if (_vbr is not None and _vbr.position_from) else None
+    listener = parsed.get("listener")
+    if isinstance(listener, dict) and "enabled" in listener:
+        listener_enabled = listener.get("enabled")
+    elif "listener_enabled" in parsed:
+        listener_enabled = parsed.get("listener_enabled")
+    else:
+        listener_enabled = _deep_get(parsed, "listener.enabled", "enabled")
     return {
         "parseable": True,
         "ok": parsed.get("ok"),
         "tick": parsed.get("tick"),
         "server_active": parsed.get("server_active"),
         "current_tick_rate": parsed.get("current_tick_rate"),
-        "listener_enabled": _deep_get(parsed, "listener.enabled", "enabled"),
+        "listener_enabled": listener_enabled,
         "active_path": parsed.get("active_path"),
         "position": position,
     }
 
 
+def evaluate_vm00_health(first_snapshot, second_snapshot):
+    """Judge VM-00 from two status snapshots (see :func:`_status_snapshot`).
+
+    The tick advancing is necessary but not sufficient: the second
+    snapshot must also report ``current_tick_rate == 20`` (an accelerated
+    server at e.g. 80 tps fails), ``ok`` true, ``server_active`` true and
+    ``listener_enabled`` true.
+    """
+    snap1 = first_snapshot if isinstance(first_snapshot, dict) else {}
+    snap2 = second_snapshot if isinstance(second_snapshot, dict) else {}
+    tick1 = snap1.get("tick")
+    tick2 = snap2.get("tick")
+    advanced = (
+        isinstance(tick1, (int, float))
+        and not isinstance(tick1, bool)
+        and isinstance(tick2, (int, float))
+        and not isinstance(tick2, bool)
+        and float(tick2) > float(tick1)
+    )
+    tick_rate = snap2.get("current_tick_rate")
+    tick_rate_ok = (
+        not isinstance(tick_rate, bool)
+        and _as_float(tick_rate) is not None
+        and float(tick_rate) == 20.0
+    )
+    ok_true = snap2.get("ok") is True
+    server_active_true = snap2.get("server_active") is True
+    listener_enabled_true = snap2.get("listener_enabled") is True
+    criteria = {
+        "tick_advanced": bool(advanced),
+        "current_tick_rate_is_20": bool(tick_rate_ok),
+        "ok_is_true": bool(ok_true),
+        "server_active_is_true": bool(server_active_true),
+        "listener_enabled_is_true": bool(listener_enabled_true),
+    }
+    failure_reasons = []
+    if not advanced:
+        failure_reasons.append("tick did not advance (tick=%r -> %r)" % (tick1, tick2))
+    if not tick_rate_ok:
+        failure_reasons.append("current_tick_rate is not 20 (current_tick_rate=%r)" % (tick_rate,))
+    if not ok_true:
+        failure_reasons.append("ok is not true (ok=%r)" % (snap2.get("ok"),))
+    if not server_active_true:
+        failure_reasons.append("server_active is not true (server_active=%r)" % (snap2.get("server_active"),))
+    if not listener_enabled_true:
+        failure_reasons.append(
+            "listener_enabled is not true (listener_enabled=%r)" % (snap2.get("listener_enabled"),)
+        )
+    passed = not failure_reasons and all(criteria.values())
+    return {
+        "passed": passed,
+        "tick_advanced": bool(advanced),
+        "criteria": criteria,
+        "failure_reasons": failure_reasons,
+    }
+
+
 def _probe_vm00_health(mod_base, token, name):
-    """Two /v1/status reads a few seconds apart; tick must advance."""
+    """Two /v1/status reads a few seconds apart; see evaluate_vm00_health."""
     code1, first = _mod_request(mod_base, token, "GET", "/v1/status")
     if code1 != 200:
         raise HarnessError("VM-00 health: GET /v1/status returned HTTP %s: %s" % (code1, scrub(str(first)[:300])))
@@ -1069,20 +1280,10 @@ def _probe_vm00_health(mod_base, token, name):
         raise HarnessError("VM-00 health: second GET /v1/status returned HTTP %s" % code2)
     snap1 = _status_snapshot(first, name)
     snap2 = _status_snapshot(second, name)
-    tick1 = snap1.get("tick")
-    tick2 = snap2.get("tick")
-    advanced = (
-        isinstance(tick1, (int, float))
-        and isinstance(tick2, (int, float))
-        and float(tick2) > float(tick1)
-    )
-    passed = bool(advanced and snap2.get("ok") is True and snap2.get("server_active"))
-    return {
-        "passed": passed,
-        "first": snap1,
-        "second": snap2,
-        "tick_advanced": advanced,
-    }
+    verdict = evaluate_vm00_health(snap1, snap2)
+    verdict["first"] = snap1
+    verdict["second"] = snap2
+    return verdict
 
 
 def _query_mobs(control_client):
@@ -1331,8 +1532,8 @@ def _run_probe(args, summary, out_dir):
     scene_path = resolve_scene_config_path(args.scene_config)
     scene_data = load_scene_config(scene_path)
 
-    web_root = Path(args.web_root)
-    resources = Path(args.resources)
+    web_root = _canonical_path(args.web_root)
+    resources = _canonical_path(args.resources)
     for label, path in (
         ("web-root/web/serve.py", web_root / "web" / "serve.py"),
         ("web-root/target/debug/horizon-web-relay", web_root / "target" / "debug" / "horizon-web-relay"),
@@ -1384,8 +1585,15 @@ def _run_probe(args, summary, out_dir):
     summary["health_probe"] = health
     if not health["passed"]:
         raise HarnessError(
-            "VM-00 health probe failed (tick_advanced=%r, ok=%r, server_active=%r)"
-            % (health.get("tick_advanced"), health["second"].get("ok"), health["second"].get("server_active"))
+            "VM-00 health probe failed (tick_advanced=%r, ok=%r, server_active=%r, "
+            "current_tick_rate=%r, listener_enabled=%r)"
+            % (
+                health.get("tick_advanced"),
+                health["second"].get("ok"),
+                health["second"].get("server_active"),
+                health["second"].get("current_tick_rate"),
+                health["second"].get("listener_enabled"),
+            )
         )
 
     camera_token = secrets.token_urlsafe(24)
@@ -1752,7 +1960,7 @@ def _run_probe(args, summary, out_dir):
                 errors = []
                 if not args.keep_staged_entities:
                     attempts = []
-                    for command in build_kill_commands(scene.get("expected_kinds", []), scene["center"]):
+                    for command in build_kill_commands(scene.get("expected_kinds", [])):
                         result = server_admin_command(api_cfg, command)
                         attempt = {
                             "command": command,
@@ -1832,7 +2040,9 @@ def _run_probe(args, summary, out_dir):
                 radius = int(scene.get("chunk_area_radius", 2))
                 staged = False
 
-                try:
+                def _scene_body():
+                    nonlocal staged
+
                     clear_scene_state(scene_result["pre_clear_errors"])
 
                     # VM-54 attempt on the first scene only: stage while the
@@ -1865,8 +2075,21 @@ def _run_probe(args, summary, out_dir):
                                 vm54["far_poll"] = far_poll
                                 if far_evaluation is not None:
                                     vm54["far_entity_match"] = far_evaluation
-                                    vm54["status"] = "DONE"
-                                    vm54["reason"] = "far query completed; near comparison recorded after body-near query"
+                                    if far_ready:
+                                        vm54["status"] = "DONE"
+                                        vm54["reason"] = (
+                                            "far query completed; near comparison recorded after body-near query"
+                                        )
+                                    else:
+                                        # Far tracking is only interpretable once
+                                        # the far area actually loaded; a timed-out
+                                        # readiness wait makes VM-54 inconclusive.
+                                        vm54["status"] = "BLOCKED"
+                                        vm54["comparison"] = "inconclusive_far_body_not_loaded"
+                                        vm54["reason"] = (
+                                            "far readiness did not pass before far tracking; "
+                                            "VM-54 inconclusive"
+                                        )
                                 else:
                                     vm54["reason"] = "entities staged far but far mobs query returned no evaluation"
                             else:
@@ -1906,13 +2129,17 @@ def _run_probe(args, summary, out_dir):
                         near_present = (scene_result["entity_match"] or {}).get("present_kinds", [])
                         vm54["near_present_kinds"] = near_present
                         if vm54.get("status") == "DONE":
-                            far_missing = (vm54.get("far_entity_match") or {}).get("missing_kinds", [])
-                            if far_missing and scene_result["entity_visibility_passed"]:
-                                vm54["comparison"] = "entities_absent_when_body_far_present_when_body_near"
-                            elif not far_missing:
-                                vm54["comparison"] = "entities_present_when_body_far"
-                            else:
-                                vm54["comparison"] = "entities_incomplete_when_body_near"
+                            far_loaded = vm54.get("far_loaded") if isinstance(vm54.get("far_loaded"), dict) else {}
+                            verdict = evaluate_vm54(
+                                vm54.get("far_entity_match") or {},
+                                near_evaluation=scene_result["entity_match"],
+                                far_ready=bool(far_loaded.get("passed")),
+                                near_passed=bool(scene_result["entity_visibility_passed"]),
+                            )
+                            vm54["status"] = verdict["status"]
+                            vm54["comparison"] = verdict["comparison"]
+                            if verdict["reason"]:
+                                vm54["reason"] = verdict["reason"]
 
                     screenshot_path = out_dir / ("%s.png" % scene["id"])
                     try:
@@ -1939,26 +2166,24 @@ def _run_probe(args, summary, out_dir):
                             scene_result["timelapse"] = run_timelapse_probe(scene, scene_result)
                     else:
                         scene_result["path"] = run_camera_path_probe(scene, scene_result)
-                except Exception as error:
-                    scene_result["errors"].append(scrub(error))
+                # Cleanup runs in a finally-style path (via run_with_cleanup)
+                # even on BaseException/KeyboardInterrupt after staging, so
+                # persistent summoned entities are never left behind just
+                # because the operator interrupted the probe. The interrupt
+                # itself still propagates.
+                run_with_cleanup(
+                    _scene_body,
+                    lambda: cleanup_scene(scene, scene_result),
+                    on_error=lambda error: scene_result["errors"].append(scrub(error)),
+                    on_cleanup_error=lambda error: scene_result["cleanup_errors"].append(scrub(error)),
+                )
 
-                try:
-                    cleanup_scene(scene, scene_result)
-                except Exception as error:
-                    scene_result["cleanup_errors"].append(scrub(error))
-
-                reasons = []
-                if not scene_result["loaded"].get("passed"):
-                    reasons.append("browser did not report loaded/no-pending state within timeout")
-                if not scene_result["entity_visibility_passed"]:
-                    missing = (scene_result["entity_match"] or {}).get("missing_kinds", expected)
-                    reasons.append("missing expected kinds in browser tracking: %s" % ", ".join(missing))
-                if designated_timelapse and not args.skip_recording:
-                    if not (scene_result["timelapse"] or {}).get("passed"):
-                        reasons.append("timelapse/.mcpr probe failed")
-                if not designated_timelapse:
-                    if not (scene_result["path"] or {}).get("passed"):
-                        reasons.append("camera path probe failed")
+                reasons = scene_failure_reasons(
+                    scene_result,
+                    expected_kinds=expected,
+                    designated_timelapse=designated_timelapse,
+                    skip_recording=bool(args.skip_recording),
+                )
                 # A suspicious screenshot alone is evidence, not a failure.
                 scene_result["failure_reasons"] = reasons
                 scene_result["passed"] = not reasons
