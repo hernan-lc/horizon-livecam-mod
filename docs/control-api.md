@@ -114,9 +114,55 @@ The panel is a preview-first editor workspace; its surfaces call:
   the tab (if no tab appears, allow popups and retry, or use the iframe).
   That viewer is the external Horizon Web/native renderer — if
   framing/mixed-content rules block the iframe, use the new-tab button.
-  The transport bar under the preview repeats Teleport, Play path, Stop,
-  Add key, Timelapse start/stop, and Refresh (`GET /v1/status` /
-  `/v1/players`), with a key/duration/readiness summary.
+  The iframe carries `allow="cross-origin-isolated"` (harmless for
+  non-isolated viewers) and keeps `referrerpolicy="no-referrer"`; the
+  panel adds no COOP/COEP headers. The transport bar under the preview
+  repeats Teleport, Play path, Stop, Add key, Timelapse start/stop, and
+  Refresh (`GET /v1/status` / `/v1/players`), with a key/duration/
+  readiness summary.
+- **Help Center (header Help button; hidden until requested):** a
+  slide-over drawer mirroring live cockpit state. Its **Minecraft
+  render checklist** verifies only what this page can know — server
+  known/on (`/v1/status`), camera body online (player list), and
+  viewer URL saved/embedded plus the iframe `load` event. Resources
+  loaded, viewer joined (the server player list cannot distinguish
+  this viewer from a native client), and Minecraft pixels visible
+  are **manual/external checks** in the viewer itself: the cockpit
+  cannot inspect cross-origin DOM or pixels, and *Viewer ready*
+  means only that `load` fired. Minecraft appears in the preview
+  only once the server is on, a viewer has joined as the camera
+  player, resources have loaded, and terrain has streamed in —
+  all inside the external viewer. The **Preview setup** builder
+  takes non-secret inputs (viewer base, default the saved viewer
+  URL or `http://127.0.0.1:8080/`, explicit paths such as
+  `/horizon.html` preserved; server address, default
+  `127.0.0.1:25565`; relay URL, default `ws://127.0.0.1:8081/`;
+  camera name, defaulting to the `/v1/status` `camera_player` then
+  the header player field) and generates exactly
+  `<viewer-base>?autoplay=1&camera=1&resources=local-resources.zip&env=HORIZON_COSMETICS%3D0&relay=<encodeURIComponent(relay)>&args=<encodeURIComponent("--control --server <addr> --name <camera> --render-distance 2")>`,
+  with Apply to preview (saves the viewer URL and shows it), Copy
+  URL, and Open in new tab (`noopener,noreferrer`); builder inputs
+  persist under `livecam.autoplay.v1` as non-secret `localStorage`
+  only — the token is never persisted. The builder automatically
+  sends `env=HORIZON_COSMETICS=0` (the one-thread WASM cosmetics-fetch
+  crash workaround; harmless for a camera preview) and a low
+  `--render-distance 2` for embeds, raiseable manually once the
+  preview works. **Viewer compatibility:**
+  for embedded one-thread previews use a no-threads build needing no
+  cross-origin isolation (`web/build.sh --no-threads …`) or a
+  compatible single-file/JSPI page; the threaded build needs
+  isolation from both the viewer host and the embedding context,
+  which this panel cannot grant to an external viewer. Hardware GPU
+  WebGPU is strongly recommended — software SwiftShader may join but
+  often loses the WebGPU device; on this VM Chrome needed
+  `--enable-unsafe-webgpu --enable-features=Vulkan,UseSkiaRenderer --ignore-gpu-blocklist`
+  for NVIDIA Turing. The drawer
+  also launches the bundled driver.js tours (Render setup, Camera
+  path, Timelapse, Editor layout; the header Guide button still
+  runs the general tour; missing targets skip safely, CSP
+  unchanged) and a troubleshooting accordion (blank/black viewer,
+  stuck resources, joins without chunks/mobs, active server without
+  a camera body, black timelapse video, GPU/SwiftShader performance).
 - **Keyframe timeline (bottom):** keyframe cards from the current
   pose/bookmarks/player poses, in playback order — click to load into
   the inspector, reorder, delete, clear — plus `duration_ms`, then

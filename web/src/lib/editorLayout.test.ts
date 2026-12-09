@@ -182,3 +182,63 @@ describe("guide steps", () => {
     expect(E.guideStepsPresent(() => false)).toEqual([]);
   });
 });
+
+describe("named guide tours", () => {
+  test("catalogue lists general + render-setup + camera-path + timelapse + layout", () => {
+    expect(E.GUIDE_TOUR_IDS).toEqual(["general", "render-setup", "camera-path", "timelapse", "layout"]);
+    expect(E.GUIDE_TOUR_LIST.map((t) => t.id)).toEqual([...E.GUIDE_TOUR_IDS]);
+    // The general tour is exactly the long-standing GUIDE_STEPS.
+    expect(E.GUIDE_TOURS.general.steps).toBe(E.GUIDE_STEPS);
+    for (const tour of E.GUIDE_TOUR_LIST) {
+      expect(tour.label.trim().length).toBeGreaterThan(0);
+      expect(tour.description.trim().length).toBeGreaterThan(0);
+      expect(tour.steps.length).toBeGreaterThanOrEqual(3);
+      for (const step of tour.steps) {
+        expect(step.element.startsWith("#"), `${tour.id}: ${step.element}`).toBe(true);
+        expect(step.title.trim().length).toBeGreaterThan(0);
+        expect(step.description.trim().length).toBeGreaterThan(0);
+        expect(step.description.length).toBeLessThan(180);
+      }
+    }
+  });
+
+  test("render-setup covers token, verify strip, viewer URL, and help center", () => {
+    const selectors = E.GUIDE_TOURS["render-setup"].steps.map((s) => s.element);
+    for (const required of ["#token", "#preview-stage", "#preview-verify", "#viewer-url", "#help-open"]) {
+      expect(selectors, required).toContain(required);
+    }
+  });
+
+  test("camera-path covers manual pose, add key, timeline, duration, play/stop", () => {
+    const selectors = E.GUIDE_TOURS["camera-path"].steps.map((s) => s.element);
+    for (const required of ["#x", "#teleport", "#transport-add-key", "#editor-timeline", "#path-duration", "#transport-play-path"]) {
+      expect(selectors, required).toContain(required);
+    }
+  });
+
+  test("timelapse covers advanced tick rate, start/stop transport, external recording", () => {
+    const selectors = E.GUIDE_TOURS.timelapse.steps.map((s) => s.element);
+    for (const required of ["#section-advanced-server-toggle", "#tlstart", "#transport-bar", "#preview-stage"]) {
+      expect(selectors, required).toContain(required);
+    }
+    const text = E.GUIDE_TOURS.timelapse.steps.map((s) => s.description).join(" ");
+    expect(text).toMatch(/tick rate/);
+    expect(text).toMatch(/Record in the viewer/);
+  });
+
+  test("layout covers rail collapse/resize, timeline resize, collapsible sections", () => {
+    const selectors = E.GUIDE_TOURS.layout.steps.map((s) => s.element);
+    for (const required of ["#library-rail", "#resize-left-rail", "#inspector-rail", "#resize-timeline", "#section-advanced-server-toggle"]) {
+      expect(selectors, required).toContain(required);
+    }
+  });
+
+  test("guideStepsForTour filters missing targets and falls back for unknown ids", () => {
+    expect(E.guideStepsForTour("render-setup", () => false)).toEqual([]);
+    expect(E.guideStepsForTour("render-setup", (sel) => sel === "#token").map((s) => s.element)).toEqual(["#token"]);
+    expect(E.guideStepsForTour("camera-path", () => true).length).toBe(E.GUIDE_TOURS["camera-path"].steps.length);
+    const unknown = "nope" as E.GuideTourId;
+    expect(E.guideStepsForTour(unknown, () => true)).toEqual([...E.GUIDE_STEPS]);
+    expect(E.guideStepsForTour(unknown, () => false)).toEqual([]);
+  });
+});

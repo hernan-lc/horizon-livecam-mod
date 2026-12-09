@@ -329,7 +329,12 @@ header token field per session (kept only in page memory — never
   *Show/Hide* the embedded iframe (a saved URL shows by default; the
   `load` event drives the viewer chip). That external viewer does all
   rendering — if framing/mixed-content rules block the iframe, use the
-  new-tab button beside this editor.
+  new-tab button beside this editor. The iframe carries
+  `allow="cross-origin-isolated"` (harmless for non-isolated viewers;
+  helps compatible isolated embeds) and stays `no-referrer`. The header
+  **Help** button opens the Help Center drawer (hidden until requested)
+  with the render checklist and an autoplay URL builder — see
+  *Feedback & help* below for exactly when Minecraft can appear.
 - **Transport bar (under the preview):** Teleport, Play path, Stop, Add
   key, Timelapse start/stop, and Refresh, plus a key-count/duration/
   readiness summary that accurately pluralizes how many keys are still
@@ -375,7 +380,46 @@ header token field per session (kept only in page memory — never
   `app.js`/`app.css`; it positions via CSSOM styles, so the strict
   panel CSP is unchanged) covering preview, transport, timeline,
   library, inspector, and the token/viewer inputs — hidden until
-  requested. Pane sections are collapsible (chevron headers; Advanced
+  requested. The header **Help** button opens the **Help Center**
+  slide-over (also hidden until requested) with four sections:
+  a **Minecraft render checklist** (server known/on, camera body
+  online, viewer URL saved/embedded — all verified live; resources
+  loaded, viewer joined, and Minecraft pixels visible are marked as
+  **manual/external checks**, because the cockpit cannot inspect a
+  cross-origin viewer's DOM or pixels and *Viewer ready* only means
+  the iframe `load` fired); a **Preview setup / autoplay URL
+  builder** (viewer base — default the saved viewer URL or
+  `http://127.0.0.1:8080/`, an explicit path like `/horizon.html`
+  preserved — server address default `127.0.0.1:25565`, relay default
+  `ws://127.0.0.1:8081/`, camera name defaulting to the `/v1/status`
+  `camera_player` then the header player field; it emits exactly
+  `<base>?autoplay=1&camera=1&resources=local-resources.zip&env=HORIZON_COSMETICS%3D0&relay=<encodeURIComponent(relay)>&args=<encodeURIComponent("--control --server <addr> --name <camera> --render-distance 2")>`
+  with **Apply to preview** (saves + shows), **Copy URL**, and
+  **Open in new tab**; builder inputs persist as non-secret
+  `localStorage` only, never the token); **Viewer compatibility**
+  guidance (for embedded one-thread previews use a `--no-threads`
+  build or compatible single-file/JSPI page, while the normal threaded
+  build needs cross-origin isolation from both the viewer host and the
+  embedding page — the cockpit cannot make an external threaded viewer
+  isolated; no COOP/COEP headers were added to the panel; the builder
+  automatically sends `env=HORIZON_COSMETICS=0` — the one-thread
+  cosmetics-fetch crash workaround, harmless for a camera preview —
+  and a low `--render-distance 2` for embeds, raiseable manually once
+  the preview works; hardware GPU WebGPU is strongly recommended
+  because software SwiftShader may join but often loses the WebGPU
+  device — on this VM Chrome needed
+  `--enable-unsafe-webgpu --enable-features=Vulkan,UseSkiaRenderer --ignore-gpu-blocklist`
+  for NVIDIA Turing); launch
+  buttons for four more bundled tours (**Render setup**, **Camera
+  path**, **Timelapse**, **Editor layout** — missing targets skip
+  safely, header *Guide* still runs the general tour); and a
+  **Troubleshooting** accordion (blank/black viewer, stuck resources,
+  joins without chunks/mobs, active server without a camera body,
+  timelapse video black, GPU/SwiftShader performance). Minecraft
+  therefore appears in the preview only after the server is on, a
+  viewer joins as the camera player, resources finish loading, and
+  terrain streams in — all inside that external viewer, never
+  rendered by this mod. Pane sections are collapsible (chevron headers; Advanced
   and Share·Export start collapsed), both rails collapse to an icon
   strip, and on desktop the rail widths and timeline height are
   drag-resizable (keyboard-adjustable splitters) within clamped

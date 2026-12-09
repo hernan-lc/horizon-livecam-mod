@@ -105,11 +105,20 @@ const serverPill = computed(() => {
           @click="cockpit.refreshLive"
         />
         <IconButton
+          id="help-open"
+          icon="book"
+          label="Help"
+          size="sm"
+          variant="ghost"
+          title="Help center: Minecraft render checklist, preview autoplay URL builder, viewer compatibility, troubleshooting, and guided tours"
+          @click="cockpit.openHelp"
+        />
+        <IconButton
           icon="help"
           label="Guide"
           size="sm"
           variant="ghost"
-          title="Guide: short tour of the editor (hidden until requested)"
+          title="Guide: short general tour of the editor (hidden until requested)"
           @click="startEditorGuide"
         />
       </div>

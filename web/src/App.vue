@@ -4,6 +4,7 @@ import { CockpitKey, useCockpit } from "./composables/useCockpit";
 import EditorTimeline from "./components/EditorTimeline.vue";
 import ExportPanel from "./components/ExportPanel.vue";
 import HeaderBar from "./components/HeaderBar.vue";
+import HelpCenter from "./components/HelpCenter.vue";
 import IconButton from "./components/IconButton.vue";
 import InspectorPanel from "./components/InspectorPanel.vue";
 import OutputPanel from "./components/OutputPanel.vue";
@@ -115,6 +116,7 @@ const layoutStyle = computed<StyleValue>(() => ({
 
       <ResizeHandle
         v-if="!layout.leftCollapsed"
+        id="resize-left-rail"
         orientation="vertical"
         label="Resize scene library"
         class="resize-handle-left hidden lg:flex"
@@ -126,6 +128,7 @@ const layoutStyle = computed<StyleValue>(() => ({
       />
       <ResizeHandle
         v-if="!layout.rightCollapsed"
+        id="resize-right-rail"
         orientation="vertical"
         label="Resize camera inspector"
         invert
@@ -139,6 +142,7 @@ const layoutStyle = computed<StyleValue>(() => ({
     </div>
 
     <ResizeHandle
+      id="resize-timeline"
       orientation="horizontal"
       label="Resize timeline"
       invert
@@ -151,5 +155,6 @@ const layoutStyle = computed<StyleValue>(() => ({
     />
     <EditorTimeline />
     <OutputPanel />
+    <HelpCenter />
   </div>
 </template>

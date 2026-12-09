@@ -46,6 +46,22 @@ export function useCockpit() {
   // Short one-liners only: detail lives in chip/button tooltips.
   const viewerStatus = ref("No viewer URL saved.");
 
+  // Help Center drawer (hidden until requested from the header Help
+  // button). Its state lives here so the header and the drawer share it.
+  const helpOpen = ref(false);
+  function openHelp(): void {
+    helpOpen.value = true;
+  }
+  function closeHelp(): void {
+    helpOpen.value = false;
+  }
+
+  // Viewer iframe `load` state, shared by the preview stage and the
+  // Help Center render checklist. `load` only proves the frame loaded —
+  // cross-origin pixels stay uninspectable (see lib/helpCenter.ts).
+  const viewerFrameLoaded = ref(false);
+  const viewerFrameKey = ref(0);
+
   // Non-secret UI layout (pane sizes, rail/section collapse). Persisted
   // field-by-field by editorLayout.saveLayout; the token is never part
   // of it. Width setters do not persist (drag handlers persist on
@@ -672,6 +688,11 @@ export function useCockpit() {
     viewerUrl,
     viewerVisible,
     viewerStatus,
+    helpOpen,
+    openHelp,
+    closeHelp,
+    viewerFrameLoaded,
+    viewerFrameKey,
     statusData,
     players,
     autoRefresh,

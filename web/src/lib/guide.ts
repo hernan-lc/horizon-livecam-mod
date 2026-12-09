@@ -1,5 +1,5 @@
 /**
- * Optional guided tour, powered by the bundled driver.js package.
+ * Optional guided tours, powered by the bundled driver.js package.
  *
  * CSP decision: the panel serves `script-src 'self'` /
  * `style-src 'self'` with no `'unsafe-inline'` (see
@@ -9,25 +9,34 @@
  * runtime it positions elements only through CSSOM style properties
  * — the same mechanism Vue uses for the resizable layout — never
  * through parser-inserted <style> elements or style attributes.
- * Verified against the real panel CSP in Chromium. The tour is
- * hidden until the header Guide button starts it.
+ * Verified against the real panel CSP in Chromium. Tours are
+ * hidden until the header Guide button (general tour) or a Help
+ * Center launch button (`startGuide`) requests one.
  */
 import { driver, type DriveStep } from "driver.js";
-import { guideStepsPresent } from "./editorLayout";
+import { guideStepsForTour, type GuideTourId } from "./editorLayout";
 
-export function startEditorGuide(): boolean {
+/** True only for elements that exist and are actually laid out (not display:none). */
+function elementPresentAndVisible(selector: string): boolean {
   if (typeof document === "undefined") return false;
-  const steps: DriveStep[] = guideStepsPresent((selector) => document.querySelector(selector) !== null).map(
-    (step) => ({
-      element: step.element,
-      popover: {
-        title: step.title,
-        description: step.description,
-        side: step.side ?? "bottom",
-        align: step.align ?? "start",
-      },
-    }),
-  );
+  const el = document.querySelector(selector);
+  if (!el) return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+/** Start one named tour; steps with missing/hidden targets are skipped safely. */
+export function startGuide(tourId: GuideTourId = "general"): boolean {
+  if (typeof document === "undefined") return false;
+  const steps: DriveStep[] = guideStepsForTour(tourId, elementPresentAndVisible).map((step) => ({
+    element: step.element,
+    popover: {
+      title: step.title,
+      description: step.description,
+      side: step.side ?? "bottom",
+      align: step.align ?? "start",
+    },
+  }));
   if (steps.length === 0) return false;
   driver({
     animate: true,
@@ -41,4 +50,9 @@ export function startEditorGuide(): boolean {
     steps,
   }).drive();
   return true;
+}
+
+/** Header Guide button: the general tour (`GUIDE_STEPS`). */
+export function startEditorGuide(): boolean {
+  return startGuide("general");
 }

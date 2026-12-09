@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import { isCameraOnline, verificationChips, viewerEmbedState } from "../lib/editorLayout";
 import { ICON_PATHS } from "../lib/icons";
@@ -14,6 +14,8 @@ const {
   statusData,
   players,
   player,
+  viewerFrameLoaded: frameLoaded,
+  viewerFrameKey: frameKey,
   saveViewer,
   persistViewerUrlFromInput,
   openViewer,
@@ -23,9 +25,8 @@ const {
 const showFrame = computed(() => Boolean(viewerVisible.value && viewerUrl.value));
 
 // Iframe load state is only the `load` event: cross-origin pixels are
-// not inspectable from this page, and rendering stays external.
-const frameLoaded = ref(false);
-const frameKey = ref(0);
+// not inspectable from this page, and rendering stays external. The
+// state lives in cockpit so the Help Center checklist shares it.
 watch(
   () => [viewerUrl.value, viewerVisible.value] as const,
   () => {
@@ -132,6 +133,7 @@ function verify(): void {
         id="viewer-frame"
         :src="viewerUrl"
         title="External Horizon Web/native viewer (rendering is external to this mod server)"
+        allow="cross-origin-isolated"
         referrerpolicy="no-referrer"
         allowfullscreen
         class="absolute inset-0 h-full w-full border-0 bg-black"

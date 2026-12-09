@@ -334,3 +334,200 @@ export const GUIDE_STEPS: readonly GuideStepInfo[] = [
 export function guideStepsPresent(select: (selector: string) => boolean): GuideStepInfo[] {
   return GUIDE_STEPS.filter((step) => select(step.element));
 }
+
+/* ---------------- named guide tours (Help Center) ---------------- */
+
+export type GuideTourId = "general" | "render-setup" | "camera-path" | "timelapse" | "layout";
+
+export interface GuideTour {
+  id: GuideTourId;
+  label: string;
+  description: string;
+  steps: readonly GuideStepInfo[];
+}
+
+export const GUIDE_TOUR_IDS: readonly GuideTourId[] = [
+  "general",
+  "render-setup",
+  "camera-path",
+  "timelapse",
+  "layout",
+];
+
+/**
+ * Named tours launchable from the Help Center (the header Guide button
+ * launches `general`, i.e. `GUIDE_STEPS`). Pure data: every step
+ * targets a stable `#id` already in the DOM; missing/hidden targets
+ * are filtered out by `guideStepsForTour` before driver.js runs.
+ */
+export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
+  general: {
+    id: "general",
+    label: "General tour",
+    description: "Preview, transport, timeline, rails, and token/viewer inputs.",
+    steps: GUIDE_STEPS,
+  },
+  "render-setup": {
+    id: "render-setup",
+    label: "Render setup",
+    description: "Token, verification strip, viewer URL, and the Help Center builder.",
+    steps: [
+      {
+        element: "#token",
+        title: "Token & player",
+        description: "Paste the session token first; a blank player uses the server camera. Nothing is stored.",
+        side: "bottom",
+      },
+      {
+        element: "#preview-stage",
+        title: "Preview status",
+        description: "Chips verify server and camera. “Viewer ready” only means the iframe loaded — not pixels.",
+        side: "bottom",
+      },
+      {
+        element: "#preview-verify",
+        title: "Verify",
+        description: "Re-reads /v1/status and reloads the frame. It cannot power the server on.",
+        side: "bottom",
+      },
+      {
+        element: "#viewer-url",
+        title: "Viewer URL",
+        description: "The saved non-secret viewer address. Apply an autoplay URL from Help to fill this in.",
+        side: "top",
+      },
+      {
+        element: "#help-open",
+        title: "Help center",
+        description: "Open Help for the render checklist and the autoplay URL builder.",
+        side: "bottom",
+      },
+    ],
+  },
+  "camera-path": {
+    id: "camera-path",
+    label: "Camera path",
+    description: "Manual pose, add keys, duration, then play/stop the path.",
+    steps: [
+      {
+        element: "#x",
+        title: "Manual pose",
+        description: "Set X/Y/Z/yaw/pitch here, or load a player/bookmark pose, then teleport to frame the shot.",
+        side: "left",
+      },
+      {
+        element: "#teleport",
+        title: "Teleport",
+        description: "Moves the camera body to this pose so you can judge framing in the external viewer.",
+        side: "top",
+      },
+      {
+        element: "#transport-add-key",
+        title: "Add key",
+        description: "Adds the current pose to the timeline. A playable path needs at least two keys.",
+        side: "top",
+      },
+      {
+        element: "#editor-timeline",
+        title: "Timeline",
+        description: "Keys play in order. Click a card to reload it; reorder or delete from the card buttons.",
+        side: "bottom",
+      },
+      {
+        element: "#path-duration",
+        title: "Duration",
+        description: "Total path time in ms at a nominal 20 tps; a higher tick rate plays it faster in wall-clock time.",
+        side: "bottom",
+      },
+      {
+        element: "#transport-play-path",
+        title: "Play & stop",
+        description: "Play sends the path to the server; Stop halts it and clears the view center.",
+        side: "top",
+      },
+    ],
+  },
+  timelapse: {
+    id: "timelapse",
+    label: "Timelapse",
+    description: "Tick rate first, then start/stop — recording stays in your viewer.",
+    steps: [
+      {
+        element: "#section-advanced-server-toggle",
+        title: "Advanced tick rate",
+        description: "Expand Advanced and set the tick rate first — timelapse start uses this rate.",
+        side: "left",
+      },
+      {
+        element: "#tlstart",
+        title: "Start timelapse",
+        description: "Sets spectator mode, tick rate, and pose/path on the server only. It renders no video.",
+        side: "top",
+      },
+      {
+        element: "#transport-bar",
+        title: "Transport",
+        description: "Stop the timelapse here to reset the tick rate to 20; Refresh re-reads server status.",
+        side: "top",
+      },
+      {
+        element: "#preview-stage",
+        title: "Record externally",
+        description: "Record in the viewer/browser (studio record, OBS, MediaRecorder) while it runs.",
+        side: "bottom",
+      },
+    ],
+  },
+  layout: {
+    id: "layout",
+    label: "Editor layout",
+    description: "Collapse and resize rails, the timeline, and sections.",
+    steps: [
+      {
+        element: "#library-rail",
+        title: "Scene library rail",
+        description: "Collapse this rail to an icon strip with its chevron, or drag its right edge to resize.",
+        side: "right",
+      },
+      {
+        element: "#resize-left-rail",
+        title: "Resize handle",
+        description: "Drag, or focus it and use the arrow keys. Sizes persist locally — never the token.",
+        side: "right",
+      },
+      {
+        element: "#inspector-rail",
+        title: "Inspector rail",
+        description: "Same collapse/resize on the right. Manual controls stay at the top of the rail.",
+        side: "left",
+      },
+      {
+        element: "#resize-timeline",
+        title: "Timeline resize",
+        description: "Drag the timeline top edge up or down, or focus the handle and use the arrow keys.",
+        side: "bottom",
+      },
+      {
+        element: "#section-advanced-server-toggle",
+        title: "Collapsible sections",
+        description: "Chevron headers fold sections away; Advanced and Share start folded.",
+        side: "left",
+      },
+    ],
+  },
+};
+
+/** Ordered tour catalogue for the Help Center launch buttons. */
+export const GUIDE_TOUR_LIST: readonly GuideTour[] = GUIDE_TOUR_IDS.map((id) => GUIDE_TOURS[id]);
+
+/**
+ * Steps for one tour that currently resolve to an element. Unknown
+ * tour ids (untrusted callers) safely fall back to the general tour.
+ */
+export function guideStepsForTour(
+  tourId: GuideTourId,
+  select: (selector: string) => boolean,
+): GuideStepInfo[] {
+  const tour = GUIDE_TOURS[tourId] ?? GUIDE_TOURS.general;
+  return tour.steps.filter((step) => select(step.element));
+}
