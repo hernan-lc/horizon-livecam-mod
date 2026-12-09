@@ -1,14 +1,14 @@
 {
   "seed": 1234,
   "version": 1,
-  "description": "Seed-1234 multi-biome cinematic probe fixture. Coordinates were scouted on the test server; vantage yaw/pitch aim at each scene center. The village scene is the designated timelapse/.mcpr movement probe; other scenes use a short camera path. Summon offsets are [dx, dy, dz] around center (dy is used only by the direct-Y fallback; the motion_blocking form ignores it). Summon counts give each scene visible animal presence without crowding: village villagers 4, iron_golem 1, cow 2, sheep 2, pig 2, chicken 3; forest wolf 2, fox 2, rabbit 3, bee 3, cow 1; ice rabbit 3, fox 2, polar_bear 2, stray 1; cherry sheep 3, horse 2, rabbit 3, bee 3; mountain goat 4, llama 3; desert camel 3, rabbit 3, husk 2.",
+  "description": "Seed-1234 multi-biome cinematic probe fixture. Coordinates were scouted on the test server; vantage yaw/pitch aim at each scene center. The village scene is the designated timelapse/.mcpr movement probe; other scenes use a short camera path. Summon offsets are [dx, dy, dz] around center (dy is used only by the direct-Y fallback; the motion_blocking form ignores it). Summon counts give each scene visible animal presence without crowding: village villagers 4, iron_golem 1, cow 2, sheep 2, pig 2, chicken 3, cat 2; forest wolf 2, fox 2, rabbit 3, bee 3, cow 1; ice rabbit 3, fox 2, polar_bear 2, stray 1; cherry sheep 3, horse 2, rabbit 3, bee 3; mountain goat 4, llama 3; desert camel 3, rabbit 3, husk 2.",
   "scenes": [
     {
       "id": "village_plains",
       "label": "Village / plains",
       "center": [-940, 70, 150],
       "vantage": [-920, 90, 125, 38.7, 32.0],
-      "expected_kinds": ["villager", "iron_golem", "cow", "sheep", "pig", "chicken"],
+      "expected_kinds": ["villager", "iron_golem", "cow", "sheep", "pig", "chicken", "cat"],
       "summons": [
         {"kind": "villager", "offset": [-3, 0, 2]},
         {"kind": "villager", "offset": [4, 0, -3]},
@@ -23,7 +23,9 @@
         {"kind": "pig", "offset": [-1, 0, -7]},
         {"kind": "chicken", "offset": [-2, 0, -6]},
         {"kind": "chicken", "offset": [4, 0, 6]},
-        {"kind": "chicken", "offset": [-6, 0, 1]}
+        {"kind": "chicken", "offset": [-6, 0, 1]},
+        {"kind": "cat", "offset": [-1, 0, 3]},
+        {"kind": "cat", "offset": [6, 0, 2]}
       ],
       "path": [
         [-920, 90, 125, 38.7, 32.0],

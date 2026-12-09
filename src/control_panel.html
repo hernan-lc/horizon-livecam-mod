@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Livecam Control</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1.5rem; background: #111; color: #eee; max-width: 72rem; }
+  h1 { margin-bottom: 0.25rem; }
+  h2 { margin-top: 0; font-size: 1.1rem; }
+  input, button, select, textarea { margin: 0.2rem; padding: 0.35rem 0.5rem; }
+  input, select, textarea { background: #222; color: #eee; border: 1px solid #555; }
+  input[type="number"] { width: 8rem; }
+  input[type="text"], input[type="url"], input[type="password"] { width: 16rem; max-width: 90vw; }
+  textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; }
+  button { cursor: pointer; }
+  button:disabled { cursor: not-allowed; opacity: 0.5; }
+  fieldset { margin: 1rem 0; border-color: #444; }
+  pre { background: #1a1a1a; border: 1px solid #444; padding: 1rem; white-space: pre-wrap; word-break: break-word; }
+  table { border-collapse: collapse; margin: 0.5rem 0; }
+  th, td { border: 1px solid #444; padding: 0.3rem 0.5rem; text-align: left; }
+  ul, ol { padding-left: 1.25rem; }
+  li { margin: 0.35rem 0; }
+  .hint { color: #bbb; font-size: 0.9rem; }
+  .warn { border: 1px solid #875; background: #241a10; padding: 0.6rem 0.8rem; }
+  #viewer-frame { width: 100%; height: 28rem; border: 1px solid #555; background: #000; }
+  #status-summary { white-space: pre-wrap; word-break: break-word; }
+  #sticky-status { position: sticky; top: 0; z-index: 20; display: flex; gap: 0.75rem;
+    justify-content: space-between; align-items: flex-start; background: #1a2b1f;
+    border: 1px solid #557755; padding: 0.55rem 0.8rem; margin: 0 0 1rem; }
+  #sticky-status-text { overflow-wrap: anywhere; }
+  #sticky-status a { white-space: nowrap; }
+  #out { scroll-margin-top: 6rem; }
+</style>
+</head>
+<body>
+<h1>Livecam Scouting Cockpit</h1>
+<p>Server-side camera control for scouting trailer/cinematic locations. The token is
+never stored by this page — paste it per session; it lives only in the field below
+(and in request headers) until you close or reload the tab.</p>
+<p class="warn"><strong>This mod page does not render video.</strong> Pixels come from the
+external Horizon Web/native viewer you connect as the camera player. This page is the
+control/scouting cockpit; the panel below can open or embed that external viewer, but
+the viewer — not this server — does the rendering.</p>
+
+<div id="sticky-status">
+  <span><strong>Last result:</strong> <span id="sticky-status-text" role="status" aria-live="polite">Ready.</span></span>
+  <a href="#out">full output ↓</a>
+</div>
+
+<fieldset>
+<legend>Connection &amp; external viewer</legend>
+<label>Token <input id="token" type="password" autocomplete="off" placeholder="bearer token"></label>
+<label>Player <input id="player" placeholder="server default" title="Leave blank to use the server-configured camera_player"> (blank = server-configured default)</label>
+<br>
+<label>Viewer URL (external Horizon Web/native viewer, non-secret)
+  <input id="viewer-url" type="url" placeholder="http://127.0.0.1:8080/ or leave blank"></label>
+<button id="viewer-save" type="button">Save viewer URL</button>
+<button id="viewer-open" type="button">Open viewer in new tab</button>
+<button id="viewer-toggle" type="button">Show viewer iframe</button>
+<p><span id="viewer-status">No viewer URL saved yet. Entering one is optional — without it, use your usual Horizon Web/native viewer beside this tab.</span></p>
+<div id="viewer-frame-wrap" hidden>
+  <iframe id="viewer-frame" title="External Horizon Web/native viewer (rendering is external to this mod server)" referrerpolicy="no-referrer" allowfullscreen></iframe>
+  <p class="hint">External viewer iframe. If the viewer refuses framing or mixed-content
+  rules block it, use “Open viewer in new tab” instead.</p>
+</div>
+</fieldset>
+
+<fieldset>
+<legend>Live status &amp; players</legend>
+<button id="status" type="button">Refresh status</button>
+<button id="players" type="button">Refresh players</button>
+<label><input id="auto-refresh" type="checkbox"> Auto-refresh</label>
+<label>every <input id="auto-interval" type="number" value="2" min="1" max="60" step="1"> s</label>
+<p id="status-summary">No status received yet.</p>
+<table>
+<thead><tr><th>Player</th><th>X</th><th>Y</th><th>Z</th><th>Yaw</th><th>Pitch</th><th>Mode</th><th>Actions</th></tr></thead>
+<tbody id="players-body"><tr><td colspan="8">No players reported yet. Refresh status/players (the camera body must be online).</td></tr></tbody>
+</table>
+<p class="hint">“Use pose” copies a player’s position/rotation (and name) into the pose fields
+below. “Bookmark” saves that pose under the bookmark name below (or “&lt;player&gt; pose”).
+“+ Path” adds it as a camera-path keyframe.</p>
+</fieldset>
+
+<fieldset>
+<legend>Camera pose &amp; direct controls</legend>
+<label>X <input id="x" type="number" step="any" value="0"></label>
+<label>Y <input id="y" type="number" step="any" value="80"></label>
+<label>Z <input id="z" type="number" step="any" value="0"></label>
+<label>Yaw <input id="yaw" type="number" step="any" value="0"></label>
+<label>Pitch <input id="pitch" type="number" step="any" value="0" min="-90" max="90"></label>
+<br>
+<button id="teleport" type="button">Teleport</button>
+<button id="viewcenter" type="button">View center</button>
+<button id="viewoff" type="button">Clear view center</button>
+<button id="camerastop" type="button">Stop camera</button>
+<br>
+<label>Chunk-area radius <input id="chunk-radius" type="number" value="4" min="0" max="32" step="1"></label>
+<button id="chunkarea" type="button">Set chunk area</button>
+<button id="chunkoff" type="button">Clear chunk area</button>
+<p class="hint">View center / chunk area use the X/Z pose fields above. Blank yaw/pitch on
+teleport keeps the current rotation component. Pitch must be within -90..90.</p>
+</fieldset>
+
+<fieldset>
+<legend>Location bookmarks (stored only in this browser)</legend>
+<label>Bookmark name <input id="bookmark-name" type="text" placeholder="e.g. village dawn wide"></label>
+<button id="bookmark-save" type="button">Save current pose</button>
+<p class="hint">Bookmarks are non-secret poses kept in browser localStorage on this machine.
+Saving with an existing name overwrites that bookmark — that is how “Edit” works: click
+Edit on a bookmark, adjust the pose/name fields, then save. The token is never stored.</p>
+<ul id="bookmarks-list"><li>No bookmarks yet. Frame a pose, name it, and choose “Save current pose” (or Bookmark a player row).</li></ul>
+</fieldset>
+
+<fieldset>
+<legend>Camera path builder</legend>
+<button id="path-add-current" type="button">Add current pose as keyframe</button>
+<label>Duration (ms) <input id="path-duration" type="number" value="8000" min="1" max="86400000" step="1"></label>
+<button id="path-send" type="button">Send path</button>
+<button id="path-stop" type="button">Stop camera</button>
+<button id="path-clear" type="button">Clear keyframes</button>
+<p class="hint">Keyframe order = path order (reorder with Up/Down). Sending needs at least
+2 keyframes. Duration converts at nominal 20 tps on the server, so at a higher tick rate
+the move finishes sooner in wall-clock time. Keyframes are also kept in localStorage.</p>
+<ol id="keyframes-list"><li>No keyframes yet. Add the current pose, use a player row’s “+ Path”, or a bookmark’s “+ Path”.</li></ol>
+</fieldset>
+
+<fieldset>
+<legend>Shot export helper (scouting data)</legend>
+<p class="hint">Generates JSON with the current bookmarks, keyframes, path points and duration
+for planning cinematic shots. This is labelled scouting data — it is not a full shot-config
+file — and it never includes the token. Paste it into your shot notes or planning files.</p>
+<button id="export-generate" type="button">Generate export</button>
+<button id="export-copy" type="button">Copy export</button>
+<button id="export-download" type="button">Download JSON</button>
+<br>
+<textarea id="export-out" rows="10" readonly placeholder="Scout export JSON will appear here."></textarea>
+</fieldset>
+
+<fieldset>
+<legend>Tick rate / timelapse</legend>
+<label>Rate <input id="rate" type="number" value="20" min="1" max="10000"></label>
+<button id="tickrate" type="button">Set tick rate</button>
+<button id="tlstart" type="button">Timelapse start</button>
+<button id="tlstop" type="button">Timelapse stop</button>
+<p>Timelapse start teleports the player and sets the tick rate. <strong>Browser/client recording is still required</strong> &mdash; the server does not render video.</p>
+</fieldset>
+
+<pre id="out">Ready.</pre>
+<script>
+/*__LIVECAM_PANEL_LOGIC__*/
+</script>
+</body>
+</html>

@@ -107,7 +107,9 @@ Mob scenes, in scout order:
   to shoot. Night needs visible light sources in frame (lamps, lava,
   village lights) or the shot is black regardless of camera work; weather
   and fog shorten usable sightlines — move the body closer instead of
-  zooming (there is no zoom in this mod; yaw/pitch only).
+  zooming (the server body path has no zoom; yaw/pitch only — the
+  harness's export poses can additionally interpolate an optical
+  `fov_start`/`fov_end` zoom, see §6, but that never moves the body).
 
 Exit the scout pass with a shot list (§7) containing real coordinates.
 Do not scout on the clock during a take.
@@ -171,8 +173,13 @@ before a take (timelapse-start sets it; a bare teleport does not).
 
 Control surfaces (all shapes in [`control-api.md`](control-api.md)):
 
-- **HTML panel** at `http://127.0.0.1:8765/` (no auth on the page itself;
-  paste the token per session) for quick teleports/stops.
+- **HTML scouting cockpit** at `http://127.0.0.1:8765/` (no auth on the page
+  itself; paste the token per session — page-memory only, never stored) for
+  live player/status watch (manual or auto-refresh), teleports, view-center/
+  chunk-area, bookmarks, path building, scout-JSON export, and an optional
+  embedded/opened external viewer URL. The cockpit itself renders nothing:
+  the external Horizon Web/native viewer beside it does the rendering. See
+  [`control-api.md`](control-api.md#get--scouting-cockpit-panel).
 - **curl** against `/v1/*` — the only surface besides the panel that covers
   view-center, chunk-area, path, and camera-stop.
 - **`tools/livecam_ctl.ts`** — `status`, `teleport`, `tick-rate`,
@@ -390,7 +397,19 @@ baked replay mode remains fragile precisely because paused replay
 physics can let the body fall — relaxing the readiness gate does
 not fix frames rendered from a fallen baked camera. Pose mode also
 covers old recordings without baked motion; roll/fov are
-export-only (not in the server path API).
+export-only (not in the server path API). An orbit may set
+`fov_start`/`fov_end` (degrees, 10..170) instead of a constant
+`fov` to zoom optically over the shot: the export-pose FOV lerps
+linearly from start to end. Defaults are exact: `fov_start` falls
+back to `fov`, then the shot-config `defaults.fov`, then 55;
+`fov_end` falls back to `fov`, then the resolved `fov_start` (a
+lone `fov_start` is therefore a constant framing, and a lone
+`fov_end` zooms from the default/`fov` framing). Combining `fov`
+with either start/end field is ambiguous and fails shot-config
+validation. Optical FOV zoom is export-pose only: it does not
+enter the server body path, so it does not affect the recording
+body or the audio listener position (listener position depends on
+the body path, never on FOV).
 It then exports each segment in the native client and encodes a
 single MP4 with ffmpeg — see the README's "Multi-biome cinematic video"
 section for the exact command and artifacts. The harness records with
@@ -528,7 +547,7 @@ desert 10000.
 A shot may also schedule `playsound` cues while it records:
 
 ```json
-{"at_ms": 0, "sound": "minecraft:music.overworld.meadow", "source": "music", "volume": 1, "min_volume": 0.35}
+{"at_ms": 0, "sound": "minecraft:music.overworld.meadow", "source": "music", "volume": 0.5, "min_volume": 0.12}
 ```
 
 `at_ms` is a nonnegative offset from the segment-start capture and
@@ -553,7 +572,10 @@ standard vanilla way to keep a cue audible beyond the 16-block base
 range — with `volume` ≤ 1 a target farther than 16 blocks hears
 nothing without it, while the camera body orbits ~23–50 blocks from
 the scene center — without making `volume` huge: out-of-range
-listeners hear the cue at that controlled quieter level near them.
+listeners hear the cue at that controlled quieter level near them,
+so making music quieter for an orbiting body means lowering its
+`min_volume` (not just `volume`); the production fixture uses
+`min_volume` 0.12 for music against 0.5/0.45 for the accents.
 Commands and per-cue status land in
 `sceneLog["sound_events"]`, and a failed cue fails the scene: with
 production audio required, a silently dropped cue would ship as a
@@ -582,12 +604,15 @@ scenes unless the recording itself contains a `stopsound` packet.
 The automatic `stopsound <target> music` therefore fires inside each
 music scene's own recorded segment, 250 ms before its hold end (see
 above); the finite one-shot accents need no stop. The
-production fixture follows this design for every scene: biome music
-at 0 ms at volume 1 with `min_volume` 0.35 (`music`: meadow, forest,
-snowy slopes, cherry grove, jagged peaks, desert) as the establishing
-bed, then one accent at 900 ms at volume 1 with `min_volume` 0.7
-(`master`: village bell, forest wolf, ice rabbit, cherry bee loop,
-mountain goat, desert camel), both relying
+production fixture follows this design for every scene: deliberately
+quiet biome music at 0 ms at volume 0.5 with `min_volume` 0.12
+(`music`: meadow, forest, snowy slopes, cherry grove, jagged peaks,
+desert) as the establishing bed, then a primary accent at 900 ms at
+volume 1 with `min_volume` 0.5 (`master`: village bell, forest wolf,
+ice rabbit, cherry bee loop, mountain goat, desert camel) and a
+second mob-ambience accent around 3 s at volume 1 with
+`min_volume` 0.45 (`master`: village cat, forest fox, ice polar
+bear, cherry sheep, mountain llama, desert rabbit), all relying
 on the scene-center pos and recording-player target defaults. The
 scene fixture pairs this with denser animal presence (without
 crowding) so the accents have visible sources. With `--audio`

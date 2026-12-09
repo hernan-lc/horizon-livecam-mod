@@ -44,7 +44,11 @@
  *     fragile client view-only camera behavior (a one-shot teleport
  *     falls to terrain in replay). Roll/fov are not supported by the
  *     server mod API (`[x,y,z,yaw,pitch]` points only) and remain
- *     export-only in the legacy pose mode. Exact per-scene timing
+ *     export-only in the legacy pose mode: an orbit's optional
+ *     `fov_start`/`fov_end` optical zoom interpolates the export
+ *     pose FOV per frame but never enters the server body path, so
+ *     it does not affect the recording body/audio-listener position.
+ *     Exact per-scene timing
  *     plus the baked `camera_path` metadata is written to
  *     `recording-manifest.json` either way.
  *     - Native: the caller-supplied `horizon-client` joins the
@@ -831,7 +835,28 @@ export interface OrbitShotParams {
   angle_start_deg: number;
   angle_end_deg: number;
   keyframes: number;
+  /**
+   * Constant field of view in degrees (10..170): held at the same
+   * value at every progress `t`. Mutually exclusive with
+   * `fov_start`/`fov_end` (see {@link resolveOrbitFovRange} and
+   * {@link validateShotConfig}); omit all three to fall back to
+   * `defaults.fov` (then 55).
+   */
   fov?: number;
+  /**
+   * Optical zoom start/end field of view in degrees (each 10..170
+   * when present): the per-frame pose FOV is linearly interpolated
+   * from start to end over the shot (`fov_start` > `fov_end` zooms
+   * in, the reverse zooms out). Defaults: `fov_start` falls back to
+   * `fov`, then `defaults.fov`, then 55; `fov_end` falls back to
+   * `fov`, then the resolved `fov_start` (so a lone `fov_start` is a
+   * constant zoomed framing and a lone `fov_end` zooms from the
+   * default/`fov` framing). Export-pose only: FOV never enters the
+   * server body path, so it cannot affect the audio/listener
+   * position. Must not be combined with `fov`.
+   */
+  fov_start?: number;
+  fov_end?: number;
   roll?: number;
 }
 
@@ -1683,13 +1708,80 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
+/** Field-of-view bounds in degrees shared by `fov`, `fov_start`, and `fov_end`. */
+export const ORBIT_FOV_MIN_DEG = 10;
+export const ORBIT_FOV_MAX_DEG = 170;
+export const MIN_ORBIT_FOV_DEG = ORBIT_FOV_MIN_DEG;
+export const MAX_ORBIT_FOV_DEG = ORBIT_FOV_MAX_DEG;
+/** Fallback orbit FOV when neither the shot nor the defaults set one. */
+export const DEFAULT_ORBIT_FOV_DEG = 55;
+
+/**
+ * Validate one orbit FOV field (`fov`/`fov_start`/`fov_end`):
+ * a finite number within 10..170 degrees. Returns the value.
+ */
+export function validateOrbitFov(value: unknown, field = "fov"): number {
+  if (!isFiniteNumber(value) || Number(value) < ORBIT_FOV_MIN_DEG || Number(value) > ORBIT_FOV_MAX_DEG) {
+    throw new UsageError(
+      `orbit '${field}' must be a finite number within ${ORBIT_FOV_MIN_DEG}..${ORBIT_FOV_MAX_DEG} degrees, got ${reprValue(value)}`,
+    );
+  }
+  return Number(value);
+}
+
+export const validateOrbitFovDegrees = validateOrbitFov;
+
+/**
+ * Resolve an orbit's constant-or-zooming FOV range:
+ *
+ * - `fov_start` = `orbit.fov_start` ?? `orbit.fov` ?? `defaults.fov` ?? 55
+ * - `fov_end`   = `orbit.fov_end` ?? `orbit.fov` ?? resolved `fov_start`
+ *
+ * So a constant `fov` (or no FOV at all) yields `start === end`
+ * (backwards compatible), a lone `fov_start` holds that framing for
+ * the whole shot, and a lone `fov_end` zooms from the default/`fov`
+ * framing to `fov_end`. Combining `fov` with either start/end field
+ * is ambiguous and rejected by {@link validateShotConfig} (config
+ * validation is the enforcement point; this resolver stays a pure
+ * fallback chain so generated poses remain deterministic for any
+ * already-validated shot). The interpolated FOV is export-pose
+ * only: it never enters the server body path (roll/fov are not in
+ * the mod API), so it cannot affect the audio listener position.
+ */
+export function resolveOrbitFovRange(
+  orbit: Pick<OrbitShotParams, "fov" | "fov_start" | "fov_end">,
+  defaults: ShotConfigDefaults = {},
+): { fov_start: number; fov_end: number } {
+  const fovStart = Number(orbit.fov_start ?? orbit.fov ?? defaults.fov ?? DEFAULT_ORBIT_FOV_DEG);
+  const fovEnd = Number(orbit.fov_end ?? orbit.fov ?? fovStart);
+  return { fov_start: fovStart, fov_end: fovEnd };
+}
+
+export const orbitFovRange = resolveOrbitFovRange;
+export const resolveOrbitFov = resolveOrbitFovRange;
+
+/** Interpolated orbit FOV (degrees) at normalized shot progress `t` in [0, 1]. */
+export function orbitFovAt(
+  orbit: Pick<OrbitShotParams, "fov" | "fov_start" | "fov_end">,
+  t: number,
+  defaults: ShotConfigDefaults = {},
+): number {
+  const { fov_start, fov_end } = resolveOrbitFovRange(orbit, defaults);
+  return lerp(fov_start, fov_end, clamp01(t));
+}
+
 /**
  * Pure orbit pose at normalized shot progress `t` in [0, 1] (clamped):
  * angle/radius/height lerp continuously from the shot's orbit start to
  * its end, position is target + polar offset, and yaw/pitch always aim
- * at the target. This single helper backs both the legacy keyframe
- * generation and the deterministic per-frame export poses, so the two
- * can never drift apart.
+ * at the target. FOV likewise lerps from the resolved `fov_start` to
+ * `fov_end` (see {@link resolveOrbitFovRange}): a constant `fov` stays
+ * constant, while `fov_start`/`fov_end` give an optical zoom over the
+ * shot. The zoom is export-pose only — it never enters the server
+ * body path, so it does not affect the audio listener position. This
+ * single helper backs both the legacy keyframe generation and the
+ * deterministic per-frame export poses, so the two can never drift
+ * apart.
  */
 export function computeOrbitPose(
   shot: Shot,
@@ -1718,7 +1810,7 @@ export function computeOrbitPose(
     yaw,
     pitch,
     roll: Number(orbit.roll ?? defaults.roll ?? 0),
-    fov: Number(orbit.fov ?? defaults.fov ?? 55),
+    fov: orbitFovAt(orbit, progress, defaults),
   };
 }
 
@@ -2006,7 +2098,9 @@ export const serverCameraPathPointAtMs = interpolateServerCameraPathPointAtMs;
  * limit; very long shots are resampled evenly to 1024 points). Each
  * point is `[x, y, z, yaw, pitch]` — roll/fov are dropped because the
  * server mod API does not support them (they remain export-only in
- * the legacy `pose` export mode). Orbit poses are eye/camera
+ * the legacy `pose` export mode; a `fov_start`/`fov_end` optical zoom
+ * therefore never changes the server body path or the audio
+ * listener position). Orbit poses are eye/camera
  * positions; server points are player body/feet positions (eye Y
  * minus {@link PLAYER_EYE_HEIGHT}, see
  * {@link cameraEyeToPlayerBodyPoint}) because the server teleports
@@ -2405,8 +2499,29 @@ export function validateShotConfig(data: unknown, sceneConfig?: SceneConfig): Sh
       throw new Error(`shot ${reprValue(sceneId)}: orbit 'keyframes' must be an integer in 2..24`);
     }
     const fov = orbit["fov"];
-    if (fov !== undefined && (!isFiniteNumber(fov) || Number(fov) < 10 || Number(fov) > 170)) {
-      throw new Error(`shot ${reprValue(sceneId)}: orbit 'fov' must be within 10..170`);
+    const fovStart = orbit["fov_start"];
+    const fovEnd = orbit["fov_end"];
+    // Constant `fov` and a `fov_start`/`fov_end` zoom range are
+    // mutually exclusive: combining them would make the fallback
+    // chain ambiguous (which value wins at each end?). Use either
+    // the constant `fov` or the start/end pair (either end may be
+    // omitted; see resolveOrbitFovRange for the exact defaults).
+    if (fov !== undefined && (fovStart !== undefined || fovEnd !== undefined)) {
+      throw new Error(
+        `shot ${reprValue(sceneId)}: orbit 'fov' must not be combined with 'fov_start'/'fov_end'; ` +
+          `use either the constant 'fov' or the zoom range 'fov_start'/'fov_end'`,
+      );
+    }
+    for (const [field, value] of [
+      ["fov", fov],
+      ["fov_start", fovStart],
+      ["fov_end", fovEnd],
+    ] as const) {
+      if (value !== undefined && (!isFiniteNumber(value) || Number(value) < ORBIT_FOV_MIN_DEG || Number(value) > ORBIT_FOV_MAX_DEG)) {
+        throw new Error(
+          `shot ${reprValue(sceneId)}: orbit '${field}' must be a finite number within ${ORBIT_FOV_MIN_DEG}..${ORBIT_FOV_MAX_DEG} (degrees), got ${reprValue(value)}`,
+        );
+      }
     }
     const roll = orbit["roll"];
     if (roll !== undefined && !isFiniteNumber(roll)) {

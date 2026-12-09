@@ -58,6 +58,18 @@ separately (external):  Horizon Web browser client <-- relay --> game server
   `Authorization: Bearer <token>` for `/v1/*`, an unauthenticated same-origin
   HTML control panel at `/` (never contains the token), exact-origin CORS
   for `OPTIONS`, JSON validation, and error mapping.
+- `src/control_panel.html` + `src/control_panel_logic.js` — the editable
+  sources of the scouting cockpit page served (inlined) at `/`: live
+  players, pose/bookmark/path tooling, scout export, and an optional
+  external-viewer embed. The logic file's pure helpers are tested by
+  `tools/control_panel_logic.test.ts`. The compiled mod does **not** read
+  those adjacent files: `src/control_panel_inlined.rs` is generated from
+  them (raw-string constants) because Horizon's native-build staging
+  copies only `.rs` sources, not arbitrary adjacent assets. After editing
+  either source, regenerate it with
+  `bun run tools/generate_control_panel_inlined.ts` and keep the generated
+  file in sync (never edit it by hand; see
+  [Build & install](#build--install)).
 - `src/state.rs` — shared queues/snapshot, path interpolation (piecewise
   linear, shortest-angle yaw), and pure helpers.
 - `src/host_ops.rs` — everything that touches the game host: player lookup,
@@ -145,7 +157,16 @@ Treat the control plane as **local-only operator tooling**, not a public API:
   internet.
 - The panel at `/` is served without auth so a local browser can load it, but
   it never contains the token — you paste the token into the page (or send
-  the `Authorization` header with curl/the CLI) per session.
+  the `Authorization` header with curl/the CLI) per session. The token lives
+  only in that page input (and the requests it sends) for the session: the
+  panel never stores it in `localStorage` or cookies and never prints it.
+  Bookmarks, keyframes, and the viewer URL are the only things kept in
+  browser `localStorage`, and they are non-secret by construction. The
+  panel response also sends `X-Frame-Options: DENY` plus a CSP
+  (`frame-ancestors 'none'`, same-origin fetches, http/https viewer
+  framing; inline script/style remain allowed for the single-file page,
+  so the CSP is defense-in-depth, not an XSS barrier) — `/v1/*` responses
+  are unchanged.
 - `cors_origin` is an *exact* origin match (scheme + host + port). Leave it
   empty for same-origin use.
 - Anyone who can reach the game server port can also join as extra players;
@@ -191,6 +212,24 @@ horizon-server --dir SERVER config set properties.pause-when-empty-seconds=0
 Prerequisite: the launcher base release must be installed. Replace the
 `/path/to/...` placeholders and `SERVER` with your own paths:
 
+The Rust mod is self-contained: `src/control_panel_inlined.rs` holds the
+control-panel HTML/JS as raw-string constants generated from the editable
+`src/control_panel.html` + `src/control_panel_logic.js`, because
+native-build staging copies only `.rs` sources (adjacent `.html`/`.js`
+assets would be absent in the staged build). The generated file is kept
+in the repo, so a native build works without running Bun first — but it
+must be regenerated whenever either editable source changes:
+
+```bash
+bun run tools/generate_control_panel_inlined.ts          # regenerate src/control_panel_inlined.rs
+bun run tools/generate_control_panel_inlined.ts --check  # verify it is in sync (exits nonzero if stale)
+```
+
+Never edit `src/control_panel_inlined.rs` by hand. Sources are embedded
+as UTF-8 with newlines normalized to LF; `bun test`
+(`tools/control_panel_inlined.test.ts`) and a Rust test in `src/http.rs`
+fail if the generated file is stale.
+
 ```bash
 horizon-launcher native-build /path/to/horizon-livecam-mod --server-output /path/to/livecam-export --version nightly-2026-12-06-11cd443 --trust-native-code
 horizon-server --dir SERVER config set engine.path=/path/to/livecam-export/horizon-engine
@@ -216,6 +255,7 @@ cargo check
 bun install
 bun test
 bun run typecheck
+bun run tools/generate_control_panel_inlined.ts --check
 ```
 
 ## Quick start
@@ -240,7 +280,7 @@ LIVECAM_TOKEN="$TOKEN" bun run tools/livecam_ctl.ts timelapse-start \
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/` | HTML control panel (no auth, no token embedded) |
+| GET | `/` | HTML scouting cockpit panel (no auth, no token embedded/stored) |
 | GET | `/v1/status` | Tick, players, active path, last error |
 | GET | `/v1/players` | Online player snapshots |
 | POST | `/v1/camera/teleport` | Teleport camera body `{player?,x,y,z,yaw?,pitch?}` |
@@ -253,6 +293,57 @@ LIVECAM_TOKEN="$TOKEN" bun run tools/livecam_ctl.ts timelapse-start \
 | POST | `/v1/timelapse/stop` | Stop path, clear view center, reset tick rate 20 |
 
 All `/v1/*` endpoints require `Authorization: Bearer <token>`.
+
+## Scouting cockpit panel (`GET /`)
+
+Open `http://127.0.0.1:8765/` in a local browser while the server runs. It is
+a small control/scouting page — **the mod server does not render video**;
+rendering remains the external Horizon Web/native viewer's job (see below).
+Paste the `livecam-server.toml` token into the token field per session (it is
+kept only in page memory for that session — never `localStorage`, cookies, or
+exports), optionally set the player name, and:
+
+- **Feedback:** every result/error is mirrored as a one-line summary in
+  the sticky “Last result” bar at the top, with the full text in the
+  output at the bottom — no scrolling to the end to see what a click did.
+  Auto-refresh updates status silently, without moving your scroll.
+- **Live status & players:** refresh `/v1/status` or `/v1/players` manually,
+  or tick *Auto-refresh* (1–60 s). The status line shows tick, tick rate,
+  camera player, and active-path progress; the players table shows each
+  online player's position/rotation/mode. *Use pose* on a row copies that
+  player into the pose fields (and the player field); *Bookmark* and
+  *+ Path* save that pose directly.
+- **Pose & direct controls:** `x/y/z/yaw/pitch` inputs drive teleport,
+  view-center set/clear, chunk-area set/clear (radius 0–32), and camera stop,
+  exactly as before. Blank yaw/pitch on teleport keeps the current rotation
+  component. Inputs are validated client-side (finite numbers, pitch
+  −90..90, server coordinate limits) before anything is sent.
+- **Bookmarks:** name the current pose and *Save current pose*, or bookmark a
+  player row. Each bookmark can be used, edited (loads into the pose/name
+  fields; saving with the same name overwrites it), added to the path, or
+  deleted. Bookmarks persist in this browser's `localStorage` only —
+  non-secret poses, no token.
+- **Path builder:** add the current pose, a bookmark, or a player pose as
+  keyframes; reorder with Up/Down, delete, set `duration_ms`, then *Send
+  path* (`POST /v1/camera/path`, at least 2 keyframes) or *Stop camera*.
+  Keyframes persist locally too. Remember the duration is nominal-tick based
+  (see [Paths](#architecture)).
+- **Shot export:** *Generate/Copy/Download* produces JSON
+  (`kind: "livecam-scouting-data"`) with the bookmarks, keyframes, path
+  points (`[x,y,z,yaw,pitch]`), duration, player, and viewer URL if set, for
+  pasting into shot-planning notes. It is scouting data, not a full
+  shot-config file, and never contains the token.
+- **External viewer:** optionally paste your Horizon Web/native viewer URL
+  (stored locally, non-secret; http/https only, blank allowed), *Open in new
+  tab*, or *Show viewer iframe*. The iframe/new tab is that external viewer
+  doing the rendering — this page/server renders nothing. If framing or
+  mixed-content rules block the iframe, the new-tab button still works.
+  New-tab opens keep the opener severed (`noopener,noreferrer`, no
+  reverse tabnabbing); since that makes the browser return a null handle
+  even on success, the panel says the open was *requested* instead of
+  falsely reporting it blocked.
+- **Tick rate / timelapse:** unchanged — set tick rate, timelapse start/stop;
+  browser/client recording is still required.
 
 ## Browser recording validation (dev harness)
 
@@ -349,7 +440,10 @@ the player entity origin (feet), so dense server points (and
 listener, then land exactly on the intended orbit. Export camera
 poses stay at eye positions; sound-cue positions are world
 positions and are never converted.
-Roll/fov are not supported by the server API, so they are not baked.
+Roll/fov are not supported by the server API, so they are not baked:
+an orbit's optional `fov_start`/`fov_end` optical zoom interpolates
+only the export-pose FOV (see below) and never changes the server
+body path or the audio listener position.
 Export scene-aware readiness expects the baked `start_pose` (falling
 back to the scene vantage for old recordings) and verifies only the
 horizontal x/z position by default: while the replay is paused for
@@ -433,7 +527,18 @@ step N` follows `export start`. Baked replay mode is fragile
 precisely because paused replay physics can let the body fall —
 ignoring the vertical mismatch in readiness does not fix frames
 rendered from a fallen baked camera. Pose mode also covers
-recordings without baked motion. Segments are exported as clean
+recordings without baked motion. In pose mode an orbit may zoom
+optically over the shot via `fov_start`/`fov_end` (degrees, 10..170):
+the export-pose FOV lerps linearly from start to end (start > end
+zooms in, the reverse zooms out), while a plain constant `fov`
+stays backward compatible. Exact defaults: `fov_start` falls back
+to `fov`, then the shot-config `defaults.fov`, then 55; `fov_end`
+falls back to `fov`, then the resolved `fov_start` (so a lone
+`fov_start` is a constant framing). Combining `fov` with either
+start/end field is rejected as ambiguous during shot-config
+validation. This zoom is export-pose only — it does not enter the
+server body path, so it cannot affect recording audio/listener
+position. Segments are exported as clean
 cuts, frames are renumbered into one sequence, and a single MP4 is
 encoded with ffmpeg (`libx264`/`yuv420p`, `--crf` configurable).
 Prerequisites: a running server with this mod (`$LIVECAM_TOKEN` or
@@ -523,8 +628,8 @@ or malformed fields are rejected during shot-config validation:
   "record_seconds": 7,
   "time_set": 7000,
   "sound_events": [
-    {"at_ms": 0, "sound": "minecraft:music.overworld.forest", "source": "music", "volume": 1, "min_volume": 0.35},
-    {"at_ms": 900, "sound": "minecraft:entity.wolf.ambient", "source": "master", "volume": 1, "min_volume": 0.7}
+    {"at_ms": 0, "sound": "minecraft:music.overworld.forest", "source": "music", "volume": 0.5, "min_volume": 0.12},
+    {"at_ms": 900, "sound": "minecraft:entity.wolf.ambient", "source": "master", "volume": 1, "min_volume": 0.5}
   ]
 }
 ```
@@ -540,7 +645,9 @@ the 16-block base range — with `volume` ≤ 1 a target farther than
 16 blocks hears nothing without it, while the camera body orbits
 ~23–50 blocks from the scene center — without making `volume` huge:
 out-of-range listeners hear the cue at that controlled quieter level
-near them. They execute only **after** the segment-start capture
+near them, so making music quieter for an orbiting body means
+lowering its `min_volume` (the production fixture uses 0.12 for
+music vs 0.5/0.45 for accents). They execute only **after** the segment-start capture
 (`startCap`), chunked into the hold sleep that follows it with admin
 execution time absorbed into later sleeps (real elapsed time, so the
 hold/path end is not overrun by cue latency), and are logged with
@@ -564,10 +671,14 @@ audio on ordinary forward seeks — without the recorded `stopsound`
 packet, music from earlier scenes (e.g. meadow/forest) would continue
 underneath later scenes. Finite one-shot accents (e.g. the 900 ms
 `master` cue) need no such stop. The production fixture (`tools/cinematic_shots_seed1234.json`)
-uses this for every scene: biome music at 0 ms (volume 1,
-`min_volume` 0.35, `music`) and one accent at 900 ms (volume 1,
-`min_volume` 0.7, `master` — village bell, forest
-wolf, ice rabbit, cherry bee loop, mountain goat, desert camel),
+uses this for every scene: deliberately quiet biome music at 0 ms
+(volume 0.5, `min_volume` 0.12, `music` — out-of-range listeners
+hear `min_volume`, so this is what keeps the bed below the accents),
+a primary accent at 900 ms (volume 1, `min_volume` 0.5, `master` —
+village bell, forest wolf, ice rabbit, cherry bee loop, mountain
+goat, desert camel), and a second mob-ambience accent around 3 s
+(volume 1, `min_volume` 0.45, `master` — village cat, forest fox,
+ice polar bear, cherry sheep, mountain llama, desert rabbit),
 relying on the center-pos and recording-player defaults; with
 `--audio` those cues are heard live by the recording player and
 land in the whole-record sidecar, so export only trims them onto

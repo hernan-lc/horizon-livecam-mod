@@ -92,6 +92,79 @@ describe("orbit keyframe generation", () => {
     expect(mid.roll).toBe(2);
   });
 
+  test("fov_start/fov_end interpolate an optical zoom-in and zoom-out over the shot", () => {
+    const zoomIn = baseShot({
+      orbit: {
+        radius_start: 10, radius_end: 20, height_start: 10, height_end: 20,
+        angle_start_deg: 0, angle_end_deg: 90, keyframes: 3,
+        fov_start: 70, fov_end: 40, roll: 0,
+      },
+    });
+    // Zoom-in: fov decreases linearly 70 -> 55 -> 40 across keyframes.
+    const zoomInKeys = cp.generateShotKeyframes(zoomIn, CENTER);
+    expect(zoomInKeys.map((keyframe) => keyframe.fov)).toEqual([70, 55, 40]);
+    expect(cp.computeOrbitPose(zoomIn, CENTER, 0).fov).toBe(70);
+    expect(cp.computeOrbitPose(zoomIn, CENTER, 0.5).fov).toBe(55);
+    expect(cp.computeOrbitPose(zoomIn, CENTER, 1).fov).toBe(40);
+    expect(cp.orbitFovAt(zoomIn.orbit, 0.25)).toBe(62.5);
+    // Per-frame poses interpolate FOV continuously (never jump).
+    const poses = cp.generateShotFramePoses(zoomIn, CENTER, 9, 2);
+    expect(poses.map((pose) => pose.fov)).toEqual([70, 66.25, 62.5, 58.75, 55, 51.25, 47.5, 43.75, 40]);
+    // Deterministic: identical inputs give identical poses.
+    expect(cp.generateShotFramePoses(zoomIn, CENTER, 9, 2)).toEqual(poses);
+    // Timestamps clamp: past the end lands exactly on fov_end.
+    expect(cp.orbitPoseAtTimeMs(zoomIn, CENTER, 999_999).fov).toBe(40);
+
+    const zoomOut = baseShot({
+      orbit: {
+        radius_start: 20, radius_end: 10, height_start: 20, height_end: 10,
+        angle_start_deg: 0, angle_end_deg: 90, keyframes: 3,
+        fov_start: 40, fov_end: 70, roll: 0,
+      },
+    });
+    // Zoom-out: fov increases linearly 40 -> 55 -> 70 across keyframes.
+    expect(cp.generateShotKeyframes(zoomOut, CENTER).map((keyframe) => keyframe.fov)).toEqual([40, 55, 70]);
+    expect(cp.computeOrbitPose(zoomOut, CENTER, 0.5).fov).toBe(55);
+
+    // Interpolated keyframes carry the zoom through the legacy path too.
+    const interpolated = cp.interpolateShotKeyframes(zoomInKeys, 3, 1, 4000);
+    expect(interpolated.map((pose) => pose.fov)).toEqual([70, 55, 40]);
+  });
+
+  test("orbit FOV resolution defaults: constant fov, shot defaults, lone start/end", () => {
+    // Constant fov (backwards compatible): start === end === fov.
+    expect(cp.resolveOrbitFovRange({ fov: 60 })).toEqual({ fov_start: 60, fov_end: 60 });
+    expect(cp.orbitFovAt({ fov: 60 }, 0.5)).toBe(60);
+    // Shot defaults supply the framing when the orbit sets no FOV.
+    expect(cp.resolveOrbitFovRange({}, { fov: 62 })).toEqual({ fov_start: 62, fov_end: 62 });
+    // Neither orbit nor defaults: the historical 55 fallback.
+    expect(cp.resolveOrbitFovRange({})).toEqual({ fov_start: 55, fov_end: 55 });
+    expect(cp.DEFAULT_ORBIT_FOV_DEG).toBe(55);
+    // A lone fov_start holds that framing (fov_end falls back to it).
+    expect(cp.resolveOrbitFovRange({ fov_start: 66 }, { fov: 50 })).toEqual({ fov_start: 66, fov_end: 66 });
+    expect(cp.orbitFovAt({ fov_start: 66 }, 0.75, { fov: 50 })).toBe(66);
+    // A lone fov_end zooms from fov/defaults to fov_end.
+    expect(cp.resolveOrbitFovRange({ fov_end: 38 }, { fov: 50 })).toEqual({ fov_start: 50, fov_end: 38 });
+    expect(cp.resolveOrbitFovRange({ fov_end: 38 })).toEqual({ fov_start: 55, fov_end: 38 });
+    // Explicit start/end win over both fov (constant only) and defaults.
+    expect(cp.resolveOrbitFovRange({ fov_start: 70, fov_end: 40 }, { fov: 62 })).toEqual({ fov_start: 70, fov_end: 40 });
+    // computeOrbitPose honours defaults.fov when the orbit omits every FOV field.
+    const noFov = baseShot({
+      orbit: {
+        radius_start: 10, radius_end: 10, height_start: 10, height_end: 10,
+        angle_start_deg: 0, angle_end_deg: 90, keyframes: 2, roll: 0,
+      },
+    });
+    expect(cp.computeOrbitPose(noFov, CENTER, 1, { fov: 62 }).fov).toBe(62);
+    expect(cp.computeOrbitPose(noFov, CENTER, 1).fov).toBe(55);
+    // Bounds are shared by every FOV field.
+    expect(cp.validateOrbitFov(10)).toBe(10);
+    expect(cp.validateOrbitFov(170)).toBe(170);
+    expect(() => cp.validateOrbitFov(9.99, "fov_start")).toThrow(/orbit 'fov_start'.*10\.\.170/);
+    expect(() => cp.validateOrbitFov(170.01, "fov_end")).toThrow(/orbit 'fov_end'.*10\.\.170/);
+    expect(() => cp.validateOrbitFov("50" as unknown as number)).toThrow(/orbit 'fov'.*10\.\.170/);
+  });
+
   test("center_offset shifts the target the camera aims at", () => {
     const shot = baseShot({ center_offset: [0, 4, 0] });
     const keyframes = cp.generateShotKeyframes(shot, CENTER);
@@ -249,6 +322,17 @@ describe("server camera path generation & tick-rate compensation", () => {
       },
     });
     for (const point of cp.generateServerCameraPath(shot, CENTER)) expect(point).toHaveLength(5);
+    // An optical fov_start/fov_end zoom is export-pose only: the
+    // server body path (and therefore the audio listener position)
+    // is identical to the same orbit at any constant fov.
+    const zoomShot = baseShot({
+      orbit: {
+        radius_start: 10, radius_end: 10, height_start: 10, height_end: 10,
+        angle_start_deg: 0, angle_end_deg: 90, keyframes: 2, fov_start: 90, fov_end: 20, roll: 7,
+      },
+    });
+    expect(cp.generateServerCameraPath(zoomShot, CENTER)).toEqual(cp.generateServerCameraPath(shot, CENTER));
+    expect(cp.generateServerCameraPath(zoomShot, CENTER)).toEqual(cp.generateServerCameraPath(baseShot(), CENTER));
     expect(() => cp.generateServerCameraPath(baseShot(), CENTER, {}, 0)).toThrow(/sample interval/);
     expect(() => cp.generateServerCameraPath(baseShot(), CENTER, {}, -250)).toThrow(/sample interval/);
   });
@@ -416,6 +500,15 @@ describe("shot fixture", () => {
       mountain: "minecraft:entity.goat.ambient",
       desert_longjump: "minecraft:entity.camel.ambient",
     };
+    // Second mob-ambience accent around 3s (at_ms varies slightly by scene).
+    const expectedSecondAccentById: Record<string, { sound: string; at_ms: number }> = {
+      village_plains: { sound: "minecraft:entity.cat.ambient", at_ms: 3200 },
+      forest_river: { sound: "minecraft:entity.fox.ambient", at_ms: 3000 },
+      ice_spikes: { sound: "minecraft:entity.polar_bear.ambient", at_ms: 3100 },
+      cherry_meadow: { sound: "minecraft:entity.sheep.ambient", at_ms: 2900 },
+      mountain: { sound: "minecraft:entity.llama.ambient", at_ms: 3200 },
+      desert_longjump: { sound: "minecraft:entity.rabbit.ambient", at_ms: 3000 },
+    };
     for (const id of ["forest_river", "ice_spikes", "cherry_meadow", "mountain", "desert_longjump"]) {
       const shot = byId.get(id) as cp.Shot;
       expect(shot.record_seconds).toBe(7);
@@ -426,24 +519,34 @@ describe("shot fixture", () => {
       const shot = byId.get(id) as cp.Shot;
       expect(shot.time_set).toBe(timeSet);
       expect(cp.buildTimeSetCommand(shot)).toBe(`time set ${timeSet}`);
-      // Biome music at 0ms (volume 1, min_volume 0.35, music source)
-      // plus one accent at 900ms (volume 1, min_volume 0.7, master
-      // source); no explicit pos or target, so the scene center /
-      // recording player defaults apply. min_volume keeps each cue
-      // audible (quieter) beyond the 16-block base range from the
-      // orbiting body (~23-50 blocks out) without a huge volume.
+      // Quiet biome music at 0ms (volume 0.5, min_volume 0.12, music
+      // source), a primary accent at 900ms (volume 1, min_volume 0.5,
+      // master source), and a second mob-ambience accent around 3s
+      // (volume 1, min_volume 0.45, master source); no explicit pos
+      // or target, so the scene center / recording player defaults
+      // apply. min_volume is the level out-of-range listeners hear
+      // beyond the 16-block base range, so the low music min_volume
+      // keeps the bed clearly quieter than the accents from the
+      // orbiting body (~17-60 blocks out). No hand-added stopsound:
+      // the end-of-scene music stop is automatic.
+      const secondAccent = expectedSecondAccentById[id] as { sound: string; at_ms: number };
       expect(shot.sound_events).toEqual([
-        { at_ms: 0, sound: expectedMusicById[id], source: "music", volume: 1, min_volume: 0.35 },
-        { at_ms: 900, sound: expectedAccentById[id], source: "master", volume: 1, min_volume: 0.7 },
+        { at_ms: 0, sound: expectedMusicById[id], source: "music", volume: 0.5, min_volume: 0.12 },
+        { at_ms: 900, sound: expectedAccentById[id], source: "master", volume: 1, min_volume: 0.5 },
+        { at_ms: secondAccent.at_ms, sound: secondAccent.sound, source: "master", volume: 1, min_volume: 0.45 },
       ]);
     }
     expect(shotConfig.description).toContain("Village records 10s");
     expect(shotConfig.description).not.toContain("records 5s");
     expect(village.center_offset).toEqual([0, 2, 0]);
-    expect(byId.get("cherry_meadow")?.center_offset).toEqual([0, 3, 0]);
+    // Non-village mob scenes center mob bodies (not the ground at
+    // their feet) with a small positive Y offset of 1.
+    for (const id of ["forest_river", "ice_spikes", "cherry_meadow", "mountain", "desert_longjump"]) {
+      expect(byId.get(id)?.center_offset).toEqual([0, 1, 0]);
+    }
     // Scene fixture animal presence (counts per kind, distinct offsets).
     const expectedCountsByScene: Record<string, Record<string, number>> = {
-      village_plains: { villager: 4, iron_golem: 1, cow: 2, sheep: 2, pig: 2, chicken: 3 },
+      village_plains: { villager: 4, iron_golem: 1, cow: 2, sheep: 2, pig: 2, chicken: 3, cat: 2 },
       forest_river: { wolf: 2, fox: 2, rabbit: 3, bee: 3, cow: 1 },
       ice_spikes: { rabbit: 3, fox: 2, polar_bear: 2, stray: 1 },
       cherry_meadow: { sheep: 3, horse: 2, rabbit: 3, bee: 3 },
@@ -480,33 +583,43 @@ describe("shot fixture", () => {
     // (just after the observed ~1583ms transition at 12fps), every
     // other scene defaults to 0. Cherry is constrained to the
     // -105deg to -75deg band at higher clearance (not the old
-    // -120deg to -60deg ends / lower heights), and the other scenes
-    // are modestly closer/narrower (fov 50-52, smaller radii) so
-    // animals read larger without flying into terrain/canopy.
+    // -120deg to -60deg ends / lower heights). The six moves are
+    // deliberately varied trailer-style with genuinely closer
+    // mob-centric ends at 640x360 (3D camera-target distances
+    // roughly village 53->23, forest 35->24, ice 29->46,
+    // cherry 60->42, mountain 33->55, desert 42->17 blocks;
+    // endpoints stay inside plausible safe envelopes): village
+    // wide-to-close dolly-in + optical zoom-in, forest reverse
+    // wide-to-close pan + optical zoom-in, ice close-to-wide
+    // reverse zoom-out reveal, cherry high wide-to-medium-close
+    // drift with a slight optical zoom-in, mountain close-to-wide
+    // reverse zoom-out reveal, and desert wide-to-close low
+    // reverse dolly-in + optical zoom-in. Non-village offsets use
+    // Y=1 so mob bodies (not the ground at their feet) are centered.
     const expectedOrbitById: Record<string, cp.Shot["orbit"]> = {
       village_plains: {
-        radius_start: 42, radius_end: 30, height_start: 32, height_end: 24,
-        angle_start_deg: -20, angle_end_deg: 45, keyframes: 6, fov: 50, roll: 0,
+        radius_start: 42, radius_end: 20, height_start: 32, height_end: 12,
+        angle_start_deg: -20, angle_end_deg: 42, keyframes: 6, fov_start: 57, fov_end: 45, roll: 0,
       },
       forest_river: {
-        radius_start: 27, radius_end: 23, height_start: 22, height_end: 19,
-        angle_start_deg: 120, angle_end_deg: 180, keyframes: 5, fov: 50, roll: 0,
+        radius_start: 27, radius_end: 20, height_start: 22, height_end: 14,
+        angle_start_deg: 180, angle_end_deg: 122, keyframes: 5, fov_start: 54, fov_end: 42, roll: 0,
       },
       ice_spikes: {
-        radius_start: 34, radius_end: 27, height_start: 22, height_end: 17,
-        angle_start_deg: 200, angle_end_deg: 265, keyframes: 5, fov: 52, roll: 0,
+        radius_start: 24, radius_end: 39, height_start: 16, height_end: 25,
+        angle_start_deg: 262, angle_end_deg: 205, keyframes: 5, fov_start: 44, fov_end: 58, roll: 0,
       },
       cherry_meadow: {
-        radius_start: 50, radius_end: 42, height_start: 38, height_end: 32,
-        angle_start_deg: -105, angle_end_deg: -75, keyframes: 5, fov: 52, roll: 0,
+        radius_start: 46, radius_end: 34, height_start: 38, height_end: 24,
+        angle_start_deg: -104, angle_end_deg: -76, keyframes: 5, fov_start: 54, fov_end: 48, roll: 0,
       },
       mountain: {
-        radius_start: 42, radius_end: 34, height_start: 24, height_end: 20,
-        angle_start_deg: 80, angle_end_deg: 145, keyframes: 5, fov: 52, roll: 0,
+        radius_start: 28, radius_end: 47, height_start: 18, height_end: 29,
+        angle_start_deg: 142, angle_end_deg: 84, keyframes: 5, fov_start: 45, fov_end: 59, roll: 0,
       },
       desert_longjump: {
-        radius_start: 40, radius_end: 30, height_start: 18, height_end: 13,
-        angle_start_deg: -160, angle_end_deg: -100, keyframes: 5, fov: 52, roll: 0,
+        radius_start: 38, radius_end: 16, height_start: 17, height_end: 7,
+        angle_start_deg: -102, angle_end_deg: -158, keyframes: 5, fov_start: 55, fov_end: 42, roll: 0,
       },
     };
     for (const [id, orbit] of Object.entries(expectedOrbitById)) {
@@ -527,12 +640,18 @@ describe("shot fixture", () => {
       expect(keyframes.length).toBe(shot.orbit.keyframes);
       expect(keyframes[0]?.time_ms).toBe(0);
       expect(keyframes[keyframes.length - 1]?.time_ms).toBe(shot.record_seconds * 1000);
-      for (const keyframe of keyframes) {
+      // FOV interpolates from the resolved fov_start to fov_end;
+      // first/last keyframes land exactly on the range ends.
+      const fovRange = cp.resolveOrbitFovRange(shot.orbit, shotConfig.defaults ?? {});
+      keyframes.forEach((keyframe, index) => {
         expect(keyframe.pitch).toBeGreaterThanOrEqual(-90);
         expect(keyframe.pitch).toBeLessThanOrEqual(90);
-        expect(keyframe.fov).toBe(expectedOrbitById[scene.id]?.fov ?? -1);
+        const t = keyframes.length > 1 ? index / (keyframes.length - 1) : 0;
+        expect(keyframe.fov).toBeCloseTo(fovRange.fov_start + (fovRange.fov_end - fovRange.fov_start) * t, 6);
         expect(keyframe.roll).toBe(0);
-      }
+      });
+      expect(keyframes[0]?.fov).toBe(fovRange.fov_start);
+      expect(keyframes[keyframes.length - 1]?.fov).toBe(fovRange.fov_end);
     }
   });
 
@@ -564,6 +683,55 @@ describe("shot fixture", () => {
     const badSeconds = structuredClone(fixture);
     badSeconds.shots[0]!.record_seconds = -1;
     expect(() => cp.validateShotConfig(badSeconds, sceneConfig)).toThrow(/record_seconds/);
+  });
+
+  test("validateShotConfig validates orbit fov_start/fov_end and rejects ambiguous fov combinations", () => {
+    const sceneData = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_scenes_seed1234.json"), "utf-8")) as unknown;
+    const sceneConfig = validateSceneConfig(sceneData);
+    const fixture = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_shots_seed1234.json"), "utf-8")) as { shots: Array<Record<string, any>> };
+    // Valid zoom shapes on the village orbit (which itself uses both
+    // ends): both ends, a lone start, a lone end, and the 10/170 bounds.
+    for (const orbitPatch of [
+      { fov_start: 57, fov_end: 47 },
+      { fov_start: 57 },
+      { fov_end: 47 },
+      { fov_start: 10, fov_end: 170 },
+      { fov_start: 170, fov_end: 10 },
+      {},
+    ]) {
+      const valid = structuredClone(fixture);
+      delete valid.shots[0]!.orbit.fov;
+      delete valid.shots[0]!.orbit.fov_start;
+      delete valid.shots[0]!.orbit.fov_end;
+      Object.assign(valid.shots[0]!.orbit, orbitPatch);
+      expect(() => cp.validateShotConfig(valid, sceneConfig)).not.toThrow();
+    }
+    // Constant fov alone stays valid (backwards compatible).
+    const constant = structuredClone(fixture);
+    delete constant.shots[0]!.orbit.fov_start;
+    delete constant.shots[0]!.orbit.fov_end;
+    constant.shots[0]!.orbit.fov = 52;
+    expect(() => cp.validateShotConfig(constant, sceneConfig)).not.toThrow();
+    // Ambiguous combinations: constant fov plus either zoom end.
+    for (const orbitPatch of [{ fov: 52, fov_start: 57 }, { fov: 52, fov_end: 47 }, { fov: 52, fov_start: 57, fov_end: 47 }]) {
+      const ambiguous = structuredClone(fixture);
+      delete ambiguous.shots[0]!.orbit.fov;
+      delete ambiguous.shots[0]!.orbit.fov_start;
+      delete ambiguous.shots[0]!.orbit.fov_end;
+      Object.assign(ambiguous.shots[0]!.orbit, orbitPatch);
+      expect(() => cp.validateShotConfig(ambiguous, sceneConfig)).toThrow(/orbit 'fov' must not be combined with 'fov_start'\/'fov_end'/);
+    }
+    // Malformed values in any FOV field are rejected with the field named.
+    for (const field of ["fov", "fov_start", "fov_end"] as const) {
+      for (const bad of [9, 171, -5, 0, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "50", null, true]) {
+        const invalid = structuredClone(fixture);
+        delete invalid.shots[0]!.orbit.fov;
+        delete invalid.shots[0]!.orbit.fov_start;
+        delete invalid.shots[0]!.orbit.fov_end;
+        invalid.shots[0]!.orbit[field] = bad;
+        expect(() => cp.validateShotConfig(invalid, sceneConfig)).toThrow(new RegExp(`orbit '${field}'.*10\\.\\.170`));
+      }
+    }
   });
 
   test("validateShotConfig validates trim_start_ms against the shot duration", () => {
@@ -628,8 +796,8 @@ describe("shot fixture", () => {
     const sceneData = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_scenes_seed1234.json"), "utf-8")) as unknown;
     const sceneConfig = validateSceneConfig(sceneData);
     const fixture = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_shots_seed1234.json"), "utf-8")) as { shots: Array<Record<string, any>> };
-    // Village fixture: 10000ms shot, cues at 0ms and 900ms are valid.
-    expect(cp.validateShotConfig(fixture, sceneConfig).shots[0]?.sound_events).toHaveLength(2);
+    // Village fixture: 10000ms shot, cues at 0ms, 900ms, and 3200ms are valid.
+    expect(cp.validateShotConfig(fixture, sceneConfig).shots[0]?.sound_events).toHaveLength(3);
     const absent = structuredClone(fixture);
     delete absent.shots[0]!.sound_events;
     expect(() => cp.validateShotConfig(absent, sceneConfig)).not.toThrow();
@@ -740,7 +908,7 @@ describe("shot fixture", () => {
     // min_volume appends the full vanilla <minVolume> argument; pos
     // still defaults to the scene center and missing volume/pitch to 1.
     // This is the production form: audible beyond the 16-block base
-    // range (quieter) from an orbiting body ~23-50 blocks out.
+    // range (quieter) from an orbiting body ~17-60 blocks out.
     expect(
       cp.buildPlaysoundCommand(
         { sound: "minecraft:music.overworld.meadow", source: "music", volume: 1, min_volume: 0.35 },

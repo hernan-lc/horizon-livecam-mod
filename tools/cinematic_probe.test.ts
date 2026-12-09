@@ -798,7 +798,7 @@ describe("scene config", () => {
     ]);
     const village = config.scenes[0] as cp.Scene;
     expect(village.probe_timelapse).toBe(true);
-    for (const kind of ["villager", "iron_golem", "cow", "sheep", "pig", "chicken"]) {
+    for (const kind of ["villager", "iron_golem", "cow", "sheep", "pig", "chicken", "cat"]) {
       expect(village.expected_kinds).toContain(kind);
     }
     for (const scene of config.scenes) {
