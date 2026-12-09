@@ -1,0 +1,126 @@
+{
+  "seed": 1234,
+  "version": 1,
+  "description": "Seed-1234 multi-biome cinematic probe fixture. Coordinates were scouted on the test server; vantage yaw/pitch aim at each scene center. The village scene is the designated timelapse/.mcpr movement probe; other scenes use a short camera path. Summon offsets are [dx, dy, dz] around center (dy is used only by the direct-Y fallback; the motion_blocking form ignores it).",
+  "scenes": [
+    {
+      "id": "village_plains",
+      "label": "Village / plains",
+      "center": [-940, 70, 150],
+      "vantage": [-920, 90, 125, 38.7, 32.0],
+      "expected_kinds": ["villager", "iron_golem", "cow", "sheep", "pig", "chicken"],
+      "summons": [
+        {"kind": "villager", "offset": [-3, 0, 2]},
+        {"kind": "villager", "offset": [4, 0, -3]},
+        {"kind": "iron_golem", "offset": [3, 0, -2]},
+        {"kind": "cow", "offset": [-6, 0, -4]},
+        {"kind": "sheep", "offset": [5, 0, 4]},
+        {"kind": "pig", "offset": [0, 0, 6]},
+        {"kind": "chicken", "offset": [-2, 0, -6]}
+      ],
+      "path": [
+        [-920, 90, 125, 38.7, 32.0],
+        [-912, 90, 133, 38.7, 32.0]
+      ],
+      "path_duration_ms": 5000,
+      "chunk_area_radius": 2,
+      "probe_timelapse": true,
+      "timelapse": {"tick_rate": 80, "duration_ms": 5000}
+    },
+    {
+      "id": "forest_river",
+      "label": "Forest / river",
+      "center": [-560, 69, 32],
+      "vantage": [-580, 82, 10, -42.3, 23.6],
+      "expected_kinds": ["wolf", "fox", "rabbit", "bee", "cow"],
+      "summons": [
+        {"kind": "wolf", "offset": [-4, 0, 1]},
+        {"kind": "fox", "offset": [4, 0, -3]},
+        {"kind": "rabbit", "offset": [-2, 0, 5]},
+        {"kind": "bee", "offset": [2, 2, 3]},
+        {"kind": "cow", "offset": [6, 0, 5]}
+      ],
+      "path": [
+        [-580, 82, 10, -42.3, 23.6],
+        [-572, 82, 18, -42.3, 23.6]
+      ],
+      "path_duration_ms": 4000,
+      "chunk_area_radius": 2
+    },
+    {
+      "id": "ice_spikes",
+      "label": "Ice spikes / snow",
+      "center": [-1328, 69, 352],
+      "vantage": [-1300, 88, 330, 51.8, 28.1],
+      "expected_kinds": ["rabbit", "fox", "polar_bear", "stray"],
+      "summons": [
+        {"kind": "rabbit", "offset": [-4, 0, 3]},
+        {"kind": "fox", "offset": [3, 0, -4]},
+        {"kind": "polar_bear", "offset": [0, 0, 6]},
+        {"kind": "stray", "offset": [-6, 0, -2]}
+      ],
+      "path": [
+        [-1300, 88, 330, 51.8, 28.1],
+        [-1308, 88, 338, 51.8, 28.1]
+      ],
+      "path_duration_ms": 4000,
+      "chunk_area_radius": 2
+    },
+    {
+      "id": "cherry_meadow",
+      "label": "Cherry grove / meadow",
+      "center": [-400, 69, 736],
+      "vantage": [-380, 88, 710, 37.6, 30.1],
+      "expected_kinds": ["sheep", "horse", "rabbit", "bee"],
+      "summons": [
+        {"kind": "sheep", "offset": [-5, 0, 2]},
+        {"kind": "horse", "offset": [4, 0, -4]},
+        {"kind": "rabbit", "offset": [1, 0, 6]},
+        {"kind": "bee", "offset": [-2, 2, -5]}
+      ],
+      "path": [
+        [-380, 88, 710, 37.6, 30.1],
+        [-372, 88, 718, 37.6, 30.1]
+      ],
+      "path_duration_ms": 4000,
+      "chunk_area_radius": 2
+    },
+    {
+      "id": "mountain",
+      "label": "Mountain / jagged peaks",
+      "center": [400, 197, 1152],
+      "vantage": [380, 215, 1125, -36.5, 28.2],
+      "expected_kinds": ["goat", "llama"],
+      "summons": [
+        {"kind": "goat", "offset": [-5, 0, 2]},
+        {"kind": "goat", "offset": [5, 0, -3]},
+        {"kind": "llama", "offset": [0, 0, 6]},
+        {"kind": "llama", "offset": [-2, 0, -6]}
+      ],
+      "path": [
+        [380, 215, 1125, -36.5, 28.2],
+        [388, 215, 1133, -36.5, 28.2]
+      ],
+      "path_duration_ms": 4000,
+      "chunk_area_radius": 2
+    },
+    {
+      "id": "desert_longjump",
+      "label": "Desert (long-distance jump)",
+      "center": [4752, 69, -1408],
+      "vantage": [4725, 85, -1435, -45.0, 22.7],
+      "expected_kinds": ["camel", "rabbit", "husk"],
+      "summons": [
+        {"kind": "camel", "offset": [-4, 0, 3]},
+        {"kind": "rabbit", "offset": [4, 0, -3]},
+        {"kind": "husk", "offset": [0, 0, 6]}
+      ],
+      "path": [
+        [4725, 85, -1435, -45.0, 22.7],
+        [4733, 85, -1427, -45.0, 22.7]
+      ],
+      "path_duration_ms": 4000,
+      "chunk_area_radius": 2
+    }
+  ]
+}
