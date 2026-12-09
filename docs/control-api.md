@@ -34,6 +34,20 @@ Base URL (default): `http://127.0.0.1:8765`
   config. `x`/`z` for view-center/chunk-area are **block** coordinates and
   are converted to chunk coordinates with floor division (`-1 -> -1`).
 
+## Related documentation
+
+- [`../README.md`](../README.md) — what the mod is/is not, architecture,
+  install, streaming vs. recording paths, security boundary, limitations.
+- [`cinematic-production.md`](cinematic-production.md) — operator workflow
+  for shooting multi-biome cinematics (scouting, camera-body placement,
+  paths/tick rates, recording choices, safe reset, troubleshooting).
+- [`validation-matrix.md`](validation-matrix.md) — planned validation
+  scenes (biomes, mobs, light/weather, moves, shaders, streaming vs.
+  timelapse); a plan until executed.
+
+This file is the endpoint contract; the other two assume it rather than
+repeat it.
+
 ## Configuration file location
 
 The token (and the other settings) come from `livecam-server.toml`. On a
