@@ -31,9 +31,10 @@ const readinessLabel = computed(() => {
   <div class="bg-zinc-950">
     <!-- Core manual controls first: pose + Teleport/Stop. -->
     <PanelSection
-      title="Inspector · Manual camera"
+      title="Manual camera"
       icon="camera"
-      hint="Manual pose, always available alongside automatic below."
+      section-id="manual-camera"
+      hint="Manual pose — always available alongside automatic below. Blank yaw/pitch on teleport keeps current rotation."
     >
       <PoseFields :pose="pose" />
       <div class="mt-2.5 flex flex-wrap gap-1.5">
@@ -69,7 +70,8 @@ const readinessLabel = computed(() => {
     <PanelSection
       title="Automatic · Path & timelapse"
       icon="layers"
-      hint="From timeline keys; manual stays available above."
+      section-id="automatic-path"
+      hint="Path/timelapse from timeline keys; manual stays available above."
     >
       <p class="mb-2 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
         <span class="rounded-full bg-zinc-800 px-2 py-0.5 font-mono">{{ keyCountLabel(keyframes.length) }}</span>
@@ -130,6 +132,8 @@ const readinessLabel = computed(() => {
     <PanelSection
       title="Advanced · Server controls"
       icon="grid"
+      section-id="advanced-server"
+      default-collapsed
       hint="View center, chunk area, and tick rate. Core manual/automatic actions above work without these."
     >
       <div class="flex flex-wrap gap-1.5">

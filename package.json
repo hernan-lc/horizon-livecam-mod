@@ -12,6 +12,7 @@
     "check:panel": "bun run tools/generate_control_panel_inlined.ts --check"
   },
   "dependencies": {
+    "driver.js": "^1.14.0",
     "jszip": "3.10.1",
     "playwright": "1.65.2",
     "vue": "3.5.47"

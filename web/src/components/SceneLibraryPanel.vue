@@ -10,7 +10,12 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
 
 <template>
   <div class="bg-zinc-950">
-    <PanelSection title="Players · Live scene" icon="user">
+    <PanelSection
+      title="Players · Live scene"
+      icon="user"
+      section-id="players"
+      hint="Live players from /v1/status. Load, bookmark, or add a pose to the timeline."
+    >
       <div class="flex flex-wrap items-center gap-1.5">
         <IconButton
           id="players"
@@ -52,7 +57,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
 
       <ul id="players-body" class="mt-2 space-y-1.5" aria-label="Players in the scene">
         <li v-if="playerRows.length === 0" class="rounded-md border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-500">
-          No players reported yet. Choose Refresh (the camera body must be online).
+          No players yet — Refresh (camera body must be online).
         </li>
         <li
           v-for="(row, index) in playerRows"
@@ -93,15 +98,13 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
           </div>
         </li>
       </ul>
-      <p class="mt-2 text-[11px] text-zinc-600">
-        Hover / focus any icon button for what it does. Load a pose, then teleport or add it as a key.
-      </p>
     </PanelSection>
 
     <PanelSection
       title="Bookmarks · Saved poses"
       icon="bookmark"
-      hint="Non-secret poses kept only in this browser. Saving with an existing name overwrites it — that is how Edit works."
+      section-id="bookmarks"
+      hint="Non-secret poses kept only in this browser. Saving with an existing name overwrites it (that is Edit)."
     >
       <label class="mb-2 block">
         <span class="mb-1 block text-[10px] font-semibold tracking-widest text-zinc-500 uppercase">Bookmark name</span>
@@ -126,7 +129,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
 
       <ul id="bookmarks-list" class="mt-2.5 space-y-1.5" aria-label="Saved bookmarks">
         <li v-if="bookmarks.length === 0" class="rounded-md border border-dashed border-zinc-800 px-3 py-2.5 text-xs text-zinc-500">
-          No bookmarks yet. Frame a pose, name it above, and save — or bookmark a player row.
+          No bookmarks yet.
         </li>
         <li
           v-for="bookmark in bookmarks"

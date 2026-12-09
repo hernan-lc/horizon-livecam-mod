@@ -24,6 +24,7 @@ const keyCountTitle = computed(
 
 <template>
   <div
+    id="transport-bar"
     class="flex flex-wrap items-center gap-1.5 border-t border-zinc-800 bg-zinc-900 px-3 py-2"
     role="toolbar"
     aria-label="Camera transport controls"

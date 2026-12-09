@@ -126,7 +126,9 @@ pub fn is_authorized(headers: &[(String, String)], token: &str) -> bool {
 /// document, so `script-src`/`style-src` are pinned to `'self'` with no
 /// `'unsafe-inline'`: the tightest policy that still runs the built app
 /// (its templates avoid inline `style` attributes and the production
-/// Vue bundle needs no `eval`). It also pins: nothing loads by default
+/// Vue bundle needs no `eval`; dynamic layout widths and the bundled
+/// driver.js tour are positioned only through CSSOM style properties,
+/// which `'self'` without `'unsafe-inline'` still allows). It also pins: nothing loads by default
 /// (`default-src 'none'` on its own — `'none'` beside any other source
 /// is invalid and ignored), fetches stay same-origin (`/v1/*`), no
 /// objects/base-URI changes/form posts/workers, and framing the panel
@@ -150,6 +152,12 @@ pub const PANEL_JS_ROUTE: &str = "/assets/app.js";
 pub const PANEL_CSS_ROUTE: &str = "/assets/app.css";
 pub const PANEL_JS_CONTENT_TYPE: &str = "text/javascript; charset=utf-8";
 pub const PANEL_CSS_CONTENT_TYPE: &str = "text/css; charset=utf-8";
+
+/// Browsers automatically request `/favicon.ico` for every page; the
+/// `.svg` spelling is handled the same way for completeness. Both are
+/// answered with an empty 204 (see `dispatch_inner`).
+pub const FAVICON_ICO_ROUTE: &str = "/favicon.ico";
+pub const FAVICON_SVG_ROUTE: &str = "/favicon.svg";
 
 fn panel_security_headers() -> Vec<(String, String)> {
     vec![
@@ -694,6 +702,32 @@ fn dispatch_inner(request: &HttpRequest, route_path: &str, config: &LivecamConfi
             status: 200,
             content_type: content_type.to_owned(),
             body: body.to_owned(),
+            cors_origin: None,
+            extra_headers: panel_asset_headers(),
+        };
+    }
+
+    // Browsers automatically request /favicon.ico; the generic 404 below
+    // is logged by Chrome as a console error even though no icon is
+    // required. Answer an empty 204 instead: successful, so the console
+    // stays clean, and no icon (or external asset) is implied. Like the
+    // panel assets above it is unauthenticated, carries no secret, and
+    // reuses the asset headers (nosniff + revalidation) without adding
+    // the document CSP or framing headers. Query strings were already
+    // stripped from `route_path` in `dispatch`.
+    if route_path == FAVICON_ICO_ROUTE || route_path == FAVICON_SVG_ROUTE {
+        if method != "GET" {
+            return Response::error(405, "method not allowed");
+        }
+        let content_type = if route_path == FAVICON_ICO_ROUTE {
+            "image/x-icon"
+        } else {
+            "image/svg+xml"
+        };
+        return Response {
+            status: 204,
+            content_type: content_type.to_owned(),
+            body: String::new(),
             cors_origin: None,
             extra_headers: panel_asset_headers(),
         };
@@ -1317,6 +1351,95 @@ mod tests {
     }
 
     #[test]
+    fn favicon_is_empty_204_without_auth_or_security_leak() {
+        let mut config = LivecamConfig::default();
+        config.token = "0123456789abcdef-favicon-secret".to_owned();
+        config.cors_origin = Some("http://127.0.0.1:8080".to_owned());
+        assert!(config.enabled());
+
+        let dispatch_get = |path: &str| {
+            let request = HttpRequest {
+                method: "GET".to_owned(),
+                path: path.to_owned(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            dispatch_inner(&request, path, &config)
+        };
+
+        for (route, content_type) in [
+            (FAVICON_ICO_ROUTE, "image/x-icon"),
+            (FAVICON_SVG_ROUTE, "image/svg+xml"),
+        ] {
+            // No Authorization header: browsers fetch the favicon
+            // unauthenticated, like the panel assets. A successful
+            // empty 204 keeps Chrome from logging a console error.
+            let response = dispatch_get(route);
+            assert_eq!(response.status, 204, "{route}");
+            assert_eq!(response.content_type, content_type, "{route}");
+            assert!(response.body.is_empty(), "{route}");
+            assert!(response.cors_origin.is_none(), "{route}");
+            assert_eq!(
+                header_value(&response.extra_headers, "x-content-type-options"),
+                Some("nosniff"),
+                "{route}"
+            );
+            assert_eq!(
+                header_value(&response.extra_headers, "cache-control"),
+                Some("no-cache"),
+                "{route}"
+            );
+            // No document CSP/framing headers are added (or weakened)
+            // for this subresource response.
+            assert_eq!(
+                header_value(&response.extra_headers, "content-security-policy"),
+                None,
+                "{route}"
+            );
+            assert_eq!(
+                header_value(&response.extra_headers, "x-frame-options"),
+                None,
+                "{route}"
+            );
+
+            let wire = String::from_utf8(build_response(&response)).unwrap();
+            assert!(
+                wire.starts_with("HTTP/1.1 204 No Content"),
+                "{route}: {wire}"
+            );
+            assert!(wire.contains("Content-Length: 0"), "{route}: {wire}");
+            assert!(
+                !wire.contains("0123456789abcdef-favicon-secret"),
+                "{route}: {wire}"
+            );
+            assert!(!wire.contains("Content-Security-Policy"), "{route}: {wire}");
+            assert!(!wire.contains("X-Frame-Options"), "{route}: {wire}");
+            assert!(
+                !wire.contains("Access-Control-Allow-Origin"),
+                "{route}: {wire}"
+            );
+        }
+
+        // Wrong method, like the panel assets, is 405 rather than 204.
+        let post = HttpRequest {
+            method: "POST".to_owned(),
+            path: FAVICON_ICO_ROUTE.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert_eq!(
+            dispatch_inner(&post, FAVICON_ICO_ROUTE, &config).status,
+            405
+        );
+
+        // Arbitrary unknown paths keep the existing 404 behaviour; only
+        // the exact favicon routes above are special-cased.
+        for path in ["/favicon.png", "/definitely-not-here", "/favicon.ico/extra"] {
+            assert_eq!(dispatch_get(path).status, 404, "{path}");
+        }
+    }
+
+    #[test]
     fn vue_panel_shell_and_assets_preserve_cockpit_features() {
         let panel = control_panel_html();
         // The HTML is only a shell mounting the Vue app; the cockpit
@@ -1725,6 +1848,45 @@ mod tests {
             asset_wrong_method.starts_with("HTTP/1.1 405"),
             "{asset_wrong_method}"
         );
+
+        // Browsers automatically request /favicon.ico: an unauthenticated
+        // empty 204 (not the generic 404 Chrome logs as a console error),
+        // with asset sniffing/revalidation headers and no panel CSP,
+        // framing header, CORS header, or token leak.
+        let favicon = raw("GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(favicon.starts_with("HTTP/1.1 204 No Content"), "{favicon}");
+        assert!(favicon.contains("Content-Length: 0"), "{favicon}");
+        assert!(
+            favicon.contains("X-Content-Type-Options: nosniff"),
+            "{favicon}"
+        );
+        assert!(!favicon.contains("Content-Security-Policy"), "{favicon}");
+        assert!(!favicon.contains("X-Frame-Options"), "{favicon}");
+        assert!(
+            !favicon.contains("Access-Control-Allow-Origin"),
+            "{favicon}"
+        );
+        assert!(!favicon.contains("loopback-test-token-16"), "{favicon}");
+
+        let favicon_svg = raw("GET /favicon.svg HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            favicon_svg.starts_with("HTTP/1.1 204 No Content"),
+            "{favicon_svg}"
+        );
+        assert!(
+            favicon_svg.contains("Content-Type: image/svg+xml"),
+            "{favicon_svg}"
+        );
+
+        let favicon_wrong_method = raw("POST /favicon.ico HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            favicon_wrong_method.starts_with("HTTP/1.1 405"),
+            "{favicon_wrong_method}"
+        );
+
+        // Arbitrary unknown paths are unchanged.
+        let unknown = raw("GET /definitely-not-here HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
 
         let unauthenticated = raw("GET /v1/status HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
+import { startEditorGuide } from "../lib/guide";
 import { ICON_PATHS } from "../lib/icons";
 import IconButton from "./IconButton.vue";
 import StickyStatus from "./StickyStatus.vue";
@@ -48,10 +49,12 @@ const serverPill = computed(() => {
           </svg>
         </span>
         <div class="min-w-0">
-          <h1 class="truncate text-sm font-bold tracking-tight text-zinc-50">Livecam Editor</h1>
-          <p class="truncate text-[11px] text-zinc-500">
-            Replay-style camera editor · this page controls, the external viewer renders
-          </p>
+          <h1
+            class="truncate text-sm font-bold tracking-tight text-zinc-50"
+            title="This page controls the camera on the server; the external Horizon Web/native viewer renders video"
+          >
+            Livecam Editor
+          </h1>
         </div>
       </div>
 
@@ -100,6 +103,14 @@ const serverPill = computed(() => {
           size="sm"
           title="Refresh server status and the player list"
           @click="cockpit.refreshLive"
+        />
+        <IconButton
+          icon="help"
+          label="Guide"
+          size="sm"
+          variant="ghost"
+          title="Guide: short tour of the editor (hidden until requested)"
+          @click="startEditorGuide"
         />
       </div>
     </div>

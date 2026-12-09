@@ -25,10 +25,11 @@ function yawPitch(keyframe: (typeof keyframes.value)[number]): string {
 
 <template>
   <section
+    id="editor-timeline"
     aria-label="Camera timeline"
-    class="shrink-0 border-t border-zinc-800 bg-zinc-900"
+    class="editor-timeline shrink-0 border-t border-zinc-800 bg-zinc-900"
   >
-    <div class="flex flex-wrap items-center gap-2 px-3 pt-2.5">
+    <div class="flex shrink-0 flex-wrap items-center gap-2 px-3 pt-2.5">
       <h2 class="flex items-center gap-1.5 text-[11px] font-semibold tracking-widest text-zinc-400 uppercase">
         <svg
           class="h-3.5 w-3.5 text-sky-400"
@@ -100,13 +101,11 @@ function yawPitch(keyframe: (typeof keyframes.value)[number]): string {
       </div>
     </div>
 
-    <div class="overflow-x-auto px-3 pt-2.5 pb-2">
+    <div class="timeline-scroll overflow-x-auto px-3 pt-2.5 pb-2">
       <ol id="keyframes-list" class="flex min-w-max items-stretch gap-2" aria-label="Camera keyframes in playback order">
         <li v-if="keyframes.length === 0" class="w-full">
           <p class="rounded-lg border border-dashed border-zinc-700 bg-zinc-950/60 px-4 py-3 text-center text-xs text-zinc-400">
-            No camera keys yet — frame a pose in the inspector, then choose
-            <strong class="text-zinc-200">Add camera key</strong>, or add a bookmark/player pose from the scene library.
-            Two or more keys make a playable path.
+            No keys yet — frame a pose, then <strong class="text-zinc-200">Add camera key</strong>.
           </p>
         </li>
         <template v-for="(keyframe, index) in keyframes" :key="index">

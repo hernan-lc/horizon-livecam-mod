@@ -1,26 +1,76 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
+import { isCameraOnline, verificationChips, viewerEmbedState } from "../lib/editorLayout";
 import { ICON_PATHS } from "../lib/icons";
 import IconButton from "./IconButton.vue";
 
 const cockpit = useCockpitContext();
-const { viewerUrlInput, viewerUrl, viewerVisible, viewerStatus, saveViewer, persistViewerUrlFromInput, openViewer, toggleViewer } =
-  cockpit;
+const {
+  viewerUrlInput,
+  viewerUrl,
+  viewerVisible,
+  viewerStatus,
+  statusData,
+  players,
+  player,
+  saveViewer,
+  persistViewerUrlFromInput,
+  openViewer,
+  toggleViewer,
+} = cockpit;
 
 const showFrame = computed(() => Boolean(viewerVisible.value && viewerUrl.value));
-const stageHint = computed(() =>
-  viewerUrl.value
-    ? viewerVisible.value
-      ? "External viewer connected"
-      : "Preview hidden — show it below"
-    : "No viewer connected yet",
+
+// Iframe load state is only the `load` event: cross-origin pixels are
+// not inspectable from this page, and rendering stays external.
+const frameLoaded = ref(false);
+const frameKey = ref(0);
+watch(
+  () => [viewerUrl.value, viewerVisible.value] as const,
+  () => {
+    frameLoaded.value = false;
+  },
 );
+
+const chips = computed(() =>
+  verificationChips({
+    serverKnown: statusData.value !== null,
+    serverActive: Boolean(statusData.value?.server_active),
+    cameraPlayer: statusData.value?.camera_player || player.value || "",
+    cameraOnline: isCameraOnline(
+      players.value,
+      statusData.value?.camera_player || player.value || "",
+    ),
+    viewer: viewerEmbedState(viewerUrl.value, viewerVisible.value),
+    frameLoaded: frameLoaded.value,
+  }),
+);
+
+const chipClass: Record<string, string> = {
+  ok: "border-emerald-800 bg-emerald-950 text-emerald-300",
+  warn: "border-amber-800 bg-amber-950 text-amber-300",
+  muted: "border-zinc-700 bg-zinc-900 text-zinc-400",
+};
+const dotClass: Record<string, string> = {
+  ok: "bg-emerald-400",
+  warn: "bg-amber-400",
+  muted: "bg-zinc-500",
+};
+
+/** Verification = re-read /v1/status + reload the embedded frame. The
+ * power icon is an indicator/refresh control only: the mod cannot
+ * power its host server on from inside itself. */
+function verify(): void {
+  frameLoaded.value = false;
+  frameKey.value += 1;
+  cockpit.refreshLive();
+}
 </script>
 
 <template>
-  <section aria-label="Preview" class="flex min-h-0 flex-col bg-black">
-    <div class="flex items-center justify-between gap-2 border-b border-zinc-800 bg-zinc-950 px-3 py-1.5">
+  <section id="preview-stage" aria-label="Preview" class="flex min-h-0 flex-col bg-black">
+    <div class="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-zinc-800 bg-zinc-950 px-3 py-1.5">
       <span class="flex items-center gap-1.5 text-[11px] font-semibold tracking-widest text-zinc-400 uppercase">
         <svg
           class="h-3.5 w-3.5 text-sky-400"
@@ -37,20 +87,55 @@ const stageHint = computed(() =>
         </svg>
         Preview
       </span>
-      <span class="truncate text-xs text-zinc-500" title="External Horizon Web/native viewer renders the pixels; this editor only controls the camera">
-        {{ stageHint }} · external viewer renders video — this page does not render video
+      <span class="flex flex-wrap items-center gap-1.5" role="status" aria-label="Server, camera, and viewer verification">
+        <span
+          v-for="chip in chips"
+          :key="chip.id"
+          class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium"
+          :class="chipClass[chip.tone]"
+          :title="chip.title"
+        >
+          <svg
+            v-if="chip.id === 'server'"
+            class="h-3 w-3 shrink-0"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path v-for="(d, i) in ICON_PATHS.power" :key="i" :d="d" />
+          </svg>
+          <span class="h-1.5 w-1.5 rounded-full" :class="dotClass[chip.tone]"></span>
+          {{ chip.label }}
+        </span>
       </span>
+      <IconButton
+        id="preview-verify"
+        class="ml-auto"
+        icon="refresh"
+        label="Verify"
+        size="sm"
+        variant="ghost"
+        title="Re-read server status and reload the preview frame (verification only — this page cannot power the server on)"
+        @click="verify"
+      />
     </div>
 
     <div class="relative min-h-56 flex-1 bg-zinc-950 lg:min-h-0">
       <iframe
         v-if="showFrame"
+        :key="frameKey"
         id="viewer-frame"
         :src="viewerUrl"
         title="External Horizon Web/native viewer (rendering is external to this mod server)"
         referrerpolicy="no-referrer"
         allowfullscreen
         class="absolute inset-0 h-full w-full border-0 bg-black"
+        @load="frameLoaded = true"
       ></iframe>
       <div
         v-else
@@ -69,14 +154,9 @@ const stageHint = computed(() =>
         >
           <path v-for="(d, i) in ICON_PATHS.film" :key="i" :d="d" />
         </svg>
-        <p class="max-w-md text-sm font-medium text-zinc-200">
-          {{ viewerUrl && !viewerVisible ? "Preview is hidden." : "Connect the external viewer to see the camera here." }}
+        <p class="text-sm font-medium text-zinc-200">
+          {{ viewerUrl && !viewerVisible ? "Preview hidden." : "No viewer URL — paste below · external rendering" }}
         </p>
-        <ol class="max-w-md list-decimal space-y-1 pl-5 text-left text-xs text-zinc-400">
-          <li>Paste your Horizon Web / native viewer URL in the bar below and choose Save / Show.</li>
-          <li>Or choose “Open in new tab” and keep that viewer beside this editor.</li>
-          <li>Rendering happens in that external viewer — this editor page does not render video.</li>
-        </ol>
         <IconButton
           v-if="viewerUrl && !viewerVisible"
           icon="eye"
@@ -95,8 +175,8 @@ const stageHint = computed(() =>
           id="viewer-url"
           v-model="viewerUrlInput"
           type="url"
-          placeholder="Viewer URL — e.g. http://127.0.0.1:8080/ (optional, non-secret)"
-          title="URL of the external Horizon Web/native viewer. Saved locally (non-secret) so the preview can embed it. Leave blank to use your own viewer beside this tab."
+          placeholder="Viewer URL (optional, non-secret)"
+          title="External Horizon Web/native viewer URL, saved locally (non-secret). If the viewer refuses framing, use Open instead. Rendering is external — this page does not render video."
           aria-label="External viewer URL (non-secret, saved locally)"
           class="min-w-48 flex-1 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
           @change="persistViewerUrlFromInput"
@@ -112,7 +192,7 @@ const stageHint = computed(() =>
           id="viewer-open"
           icon="external"
           label="Open in new tab"
-          title="Open the external viewer in a new browser tab (noopener, noreferrer)"
+          title="Open the external viewer in a new browser tab (noopener, noreferrer). Use this if the viewer refuses framing."
           @click="openViewer"
         />
         <IconButton
@@ -124,9 +204,6 @@ const stageHint = computed(() =>
         />
       </div>
       <p class="mt-1.5 truncate text-xs text-zinc-500" :title="viewerStatus">{{ viewerStatus }}</p>
-      <p class="text-xs text-zinc-600">
-        If the viewer refuses framing, use “Open in new tab” instead.
-      </p>
     </div>
   </section>
 </template>

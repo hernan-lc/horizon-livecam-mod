@@ -20,7 +20,7 @@ describe("inline SVG icons", () => {
   });
 
   test("the transport/library action icons exist", () => {
-    for (const name of ["play", "stop", "refresh", "teleport", "diamond", "trash", "eye", "external", "bookmark", "user", "download", "upload", "copy", "save", "film", "camera", "clock", "grid", "center"] as const) {
+    for (const name of ["play", "stop", "refresh", "teleport", "diamond", "trash", "eye", "external", "bookmark", "user", "download", "upload", "copy", "save", "film", "camera", "clock", "grid", "center", "power", "help", "chevronDown", "chevronRight"] as const) {
       expect(isIconName(name), name).toBe(true);
     }
     expect(isIconName("nope")).toBe(false);

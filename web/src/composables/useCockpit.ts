@@ -10,6 +10,8 @@ import { computed, onUnmounted, reactive, ref, watch, type InjectionKey, inject 
 import { LivecamApi, type ApiResult, type PlayerJson, type StatusJson } from "../lib/api";
 import * as L from "../lib/panelLogic";
 import type { Bookmark, Keyframe, ValidatedPose } from "../lib/panelLogic";
+import * as EL from "../lib/editorLayout";
+import type { EditorLayout, PaneId } from "../lib/editorLayout";
 
 export interface PoseForm {
   x: string;
@@ -41,9 +43,38 @@ export function useCockpit() {
   // the hide/show control still works from there.
   const viewerVisible = ref(Boolean(viewerUrl.value));
   const selectedKeyframeIndex = ref(-1);
-  const viewerStatus = ref(
-    "No viewer URL saved yet. Entering one is optional — without it, use your usual Horizon Web/native viewer beside this tab.",
-  );
+  // Short one-liners only: detail lives in chip/button tooltips.
+  const viewerStatus = ref("No viewer URL saved.");
+
+  // Non-secret UI layout (pane sizes, rail/section collapse). Persisted
+  // field-by-field by editorLayout.saveLayout; the token is never part
+  // of it. Width setters do not persist (drag handlers persist on
+  // release); collapse toggles persist immediately.
+  const layout = ref<EditorLayout>(EL.loadLayout(storage));
+
+  function persistLayout(): void {
+    EL.saveLayout(storage, layout.value);
+  }
+  function setPaneSize(pane: PaneId, value: number): void {
+    const size = EL.clampPaneSize(pane, value);
+    layout.value =
+      pane === "left"
+        ? { ...layout.value, leftWidth: size }
+        : pane === "right"
+          ? { ...layout.value, rightWidth: size }
+          : { ...layout.value, timelineHeight: size };
+  }
+  function setRailCollapsed(side: "left" | "right", collapsed: boolean): void {
+    layout.value =
+      side === "left"
+        ? { ...layout.value, leftCollapsed: collapsed }
+        : { ...layout.value, rightCollapsed: collapsed };
+    persistLayout();
+  }
+  function setSectionCollapsed(sectionId: string, collapsed: boolean): void {
+    layout.value = EL.withSectionCollapsed(layout.value, sectionId, collapsed);
+    persistLayout();
+  }
 
   const statusData = ref<StatusJson | null>(null);
   const players = ref<PlayerJson[]>([]);
@@ -574,9 +605,7 @@ export function useCockpit() {
     try {
       persistViewerUrl();
       if (viewerUrl.value) viewerVisible.value = true;
-      viewerStatus.value = viewerUrl.value
-        ? "Saved viewer URL locally (non-secret). The viewer is external Horizon Web/native rendering — this mod page does not render video."
-        : "Viewer URL cleared. This mod page is the control/scouting cockpit and does not render video.";
+      viewerStatus.value = viewerUrl.value ? "Viewer saved (external rendering)." : "Viewer URL cleared.";
     } catch (e) {
       viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
     }
@@ -595,8 +624,7 @@ export function useCockpit() {
     try {
       const url = persistViewerUrl();
       if (!url) {
-        viewerStatus.value =
-          "Enter a viewer URL first (e.g. your Horizon Web page). This mod page does not render video — the viewer is external.";
+        viewerStatus.value = "Enter a viewer URL first.";
         return;
       }
       viewerStatus.value = L.openViewerInNewTab(url).message;
@@ -614,13 +642,11 @@ export function useCockpit() {
       }
       const url = persistViewerUrl();
       if (!url) {
-        viewerStatus.value =
-          "Enter a viewer URL first (e.g. your Horizon Web page). This mod page does not render video — the viewer is external.";
+        viewerStatus.value = "Enter a viewer URL first.";
         return;
       }
       viewerVisible.value = true;
-      viewerStatus.value =
-        "Showing the external viewer in an iframe. Rendering is done by that external Horizon Web/native viewer, not by this mod server. If cross-origin or mixed-content rules block it, use “Open in new tab” instead.";
+      viewerStatus.value = "Showing viewer (external rendering).";
     } catch (e) {
       viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
     }
@@ -629,8 +655,7 @@ export function useCockpit() {
   // Restore viewer field from storage (same as the vanilla panel init).
   if (viewerUrl.value) {
     viewerUrlInput.value = viewerUrl.value;
-    viewerStatus.value =
-      "Viewer URL restored from local storage. The viewer is external Horizon Web/native rendering — this mod page does not render video.";
+    viewerStatus.value = "Viewer URL restored.";
   }
 
   return {
@@ -661,6 +686,11 @@ export function useCockpit() {
     effectiveSelectedKeyframeIndex,
     selectedKeyframe,
     playerRows,
+    layout,
+    persistLayout,
+    setPaneSize,
+    setRailCollapsed,
+    setSectionCollapsed,
     setOut,
     refreshLive: () => void refreshLive(true),
     refreshPlayers,

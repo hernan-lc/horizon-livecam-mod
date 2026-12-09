@@ -38,6 +38,8 @@ export const ICON_NAMES = [
   "edit",
   "gauge",
   "zap",
+  "power",
+  "help",
 ] as const;
 
 export type IconName = (typeof ICON_NAMES)[number];
@@ -77,6 +79,8 @@ export const ICON_PATHS: Record<IconName, readonly string[]> = {
   edit: ["M4 20l1-4L16.5 4.5a2.12 2.12 0 0 1 3 3L8 19z", "M14.5 6.5l3 3"],
   gauge: ["M4 15a8 8 0 1 1 16 0", "M12 15l4.5-4.5", "M4 19h16"],
   zap: ["M13 2L4.5 13.5H11L10 22l8.5-11.5H12z"],
+  power: ["M12 2v10", "M18.36 6.64a9 9 0 1 1-12.73 0"],
+  help: [CIRCLE_7, "M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3", "M12 17h.01"],
 };
 
 export function iconPaths(name: IconName): readonly string[] {

@@ -165,8 +165,10 @@ Treat the control plane as **local-only operator tooling**, not a public API:
   the `Authorization` header with curl/the CLI) per session. The token lives
   only in that page input (and the requests it sends) for the session: the
   panel never stores it in `localStorage` or cookies and never prints it.
-  Bookmarks, keyframes, and the viewer URL are the only things kept in
-  browser `localStorage`, and they are non-secret by construction. The
+  Bookmarks, keyframes, the viewer URL, and non-secret editor layout
+  (pane sizes, rail/section collapse) are the only things kept in
+  browser `localStorage`, and they are non-secret by construction —
+  layout is saved field-by-field so no stray token can leak into it. The
   panel response also sends `X-Frame-Options: DENY` plus a CSP
   (`frame-ancestors 'none'`, same-origin fetches, http/https viewer
   framing; because JS/CSS are external same-origin assets now —
@@ -315,13 +317,19 @@ Web/native viewer's job. Paste the `livecam-server.toml` token into the
 header token field per session (kept only in page memory — never
 `localStorage`, cookies, or exports), optionally set the player name, and:
 
-- **Preview stage (center, first):** optionally paste your Horizon
-  Web/native viewer URL (stored locally, non-secret; http/https only,
-  blank allowed) and *Save*, *Open in new tab* (`noopener,noreferrer`;
-  reported as *requested*, since a severed opener makes `window.open`
-  return null even on success), or *Show/Hide* the embedded iframe. That
-  external viewer does all rendering — if framing/mixed-content rules
-  block the iframe, use the new-tab button beside this editor.
+- **Preview stage (center, first):** a compact verification strip
+  (server power-style status chip, camera-body presence, viewer
+  embedded/hidden/no-URL chip, and a *Verify* button that re-reads
+  `/v1/status` and reloads the frame — verification only; this page
+  cannot power the server on, and video rendering stays external).
+  Optionally paste your Horizon Web/native viewer URL (stored locally,
+  non-secret; http/https only, blank allowed) and *Save*, *Open in new
+  tab* (`noopener,noreferrer`; reported as *requested*, since a severed
+  opener makes `window.open` return null even on success), or
+  *Show/Hide* the embedded iframe (a saved URL shows by default; the
+  `load` event drives the viewer chip). That external viewer does all
+  rendering — if framing/mixed-content rules block the iframe, use the
+  new-tab button beside this editor.
 - **Transport bar (under the preview):** Teleport, Play path, Stop, Add
   key, Timelapse start/stop, and Refresh, plus a key-count/duration/
   readiness summary that accurately pluralizes how many keys are still
@@ -351,16 +359,29 @@ header token field per session (kept only in page memory — never
   coordinate limits) with Teleport/Stop, then *Automatic · Path &
   timelapse* (key/duration/readiness chips, optional key/bookmark name,
   Add key / Play path / Timelapse start/stop). Lower in the rail,
-  *Advanced · Server controls* holds the view-center set/clear,
-  chunk-area set/clear (radius 0–32), and tick-rate fields the core
-  actions do not need (timelapse start uses that tick rate); the rail
-  may scroll for those, but not for the core manual/automatic actions.
-- **Feedback & help:** actions are inline SVG icon buttons (no external
-  assets) with hover/focus tooltips (plus `title`/`aria-label`); every
+  *Advanced · Server controls* (collapsed by default) holds the
+  view-center set/clear, chunk-area set/clear (radius 0–32), and
+  tick-rate fields the core actions do not need (timelapse start uses
+  that tick rate); the rail may scroll for those, but not for the core
+  manual/automatic actions.
+- **Feedback & help:** the UI is minimalist — essential labels and
+  chips only, with explanations in hover/focus tooltips (inline SVG
+  icon buttons, no external assets) plus `title`/`aria-label`. Every
   result/error is mirrored as a one-line summary in the sticky “Last
   result” bar at the top, with full text in the collapsible output at
   the bottom. Auto-refresh updates status silently, without moving your
-  scroll. Token, CSP, and external-rendering constraints are unchanged
+  scroll. The header *Guide* button starts an optional short
+  [driver.js](https://driverjs.com) tour (bundled locally into
+  `app.js`/`app.css`; it positions via CSSOM styles, so the strict
+  panel CSP is unchanged) covering preview, transport, timeline,
+  library, inspector, and the token/viewer inputs — hidden until
+  requested. Pane sections are collapsible (chevron headers; Advanced
+  and Share·Export start collapsed), both rails collapse to an icon
+  strip, and on desktop the rail widths and timeline height are
+  drag-resizable (keyboard-adjustable splitters) within clamped
+  bounds. Pane sizes and collapse state persist in this browser's
+  `localStorage` as non-secret layout data only — never the token.
+  Token, CSP, and external-rendering constraints are unchanged
   (see [Security / trust boundary](#security--trust-boundary));
   browser/client recording is still required for timelapses.
 

@@ -13,7 +13,9 @@ const areaClass =
   <PanelSection
     title="Share · Export / import"
     icon="download"
-    hint="Scouting JSON with bookmarks, keys, and path points for your shot notes. Never includes the token. Import replaces the current bookmarks/keys (a token field is never imported)."
+    section-id="share-export"
+    default-collapsed
+    hint="Scouting JSON (bookmarks, keys, path points). Never includes a token; import never imports one."
   >
     <div class="flex flex-wrap gap-1.5">
       <IconButton
