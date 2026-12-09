@@ -139,6 +139,16 @@ describe("studio record answer parsing", () => {
     expect(answerIsError({ error: "boom" })).toBe(true);
     expect(answerIsError({ ok: true })).toBe(false);
     expect(answerIsError("error: nope")).toBe(true);
+    // Real `studio record status` success carries `error: null`; key
+    // presence alone must not be treated as failure (that misclassified
+    // every segment as a local_clock fallback and skewed its timing).
+    expect(answerIsError({ active: true, elapsed_ms: 1415, error: null, ok: true })).toBe(false);
+    expect(answerIsError({ error: null })).toBe(false);
+    expect(answerIsError({ error: "" })).toBe(false);
+    expect(answerIsError({})).toBe(false);
+    // Actual failures still fail, including `ok:false` with a null error.
+    expect(answerIsError({ ok: false, error: null })).toBe(true);
+    expect(answerIsError({ active: true, elapsed_ms: 1415, error: "boom", ok: true })).toBe(true);
   });
 });
 

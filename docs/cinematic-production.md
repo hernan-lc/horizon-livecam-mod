@@ -258,6 +258,17 @@ studio record stop                (client: finish; yields the .mcpr path)
 POST /v1/timelapse/stop           (mod: stop path, clear view center, rate -> 20)
 ```
 
+Real segment timing must come from the client's own recording clock:
+the harness reads each segment's start/end from the `elapsed_ms` in
+`studio record status` replies (manifest `start_elapsed_source` /
+`end_elapsed_source` = `studio_record_status`). The harness's local
+clock (`local_clock`) is a fallback only, used when a status reply
+yields no elapsed time; it can be hundreds of milliseconds adrift of
+the recording, which shifts exported segment boundaries and makes
+sound cues/music start late. If a manifest shows `local_clock` for
+every segment, treat its timing as suspect and check the status replies
+(a successful reply carries `error: null` — that is not a failure).
+
 For OBS/MediaRecorder, start the capture before timelapse-start, stop it
 after timelapse-stop, and slate the scene id in the file name or log (§8).
 To turn a `.mcpr` into video: replay it in the client and capture the
@@ -281,9 +292,9 @@ original path end, and the exported segment is the shot duration
 minus the pre-roll. Manifest `frames_expected` and the export frame
 count are computed from the actual segment duration
 (`segment.duration_ms`, via `segmentFrameCountForDurationMs`), not
-the full shot duration — e.g. at 12 fps a 7000 ms shot exports 82
-frames (6800 ms segment), not 84, and a 5000 ms shot exports 58, not
-60; old full-duration manifests are unaffected because their
+the full shot duration — e.g. at 12 fps a 10000 ms shot exports 118
+frames (9800 ms segment), not 120, and a 7000 ms shot exports 82, not
+84; old full-duration manifests are unaffected because their
 `duration_ms` is the full shot duration. The manifest `camera_path` metadata therefore
 records `preroll_ms` and a `start_pose` sampled from the orbit at
 the pre-roll time (not the path's first t=0 point); a shot too short
@@ -384,6 +395,122 @@ The dev harness
 above against an external web checkout and structurally validates the
 recovered file (zip with `metaData.json` + non-empty `recording.tmcpr`).
 
+**Opt-in audio (`--audio`) — pose export only.** Adding `--audio`
+(plus the production `--export-camera pose`; replay mode and
+`--record-only` reject it clearly) captures the export client's game
+audio and muxes it as an AAC track in `cinematic.mp4`
+(`--audio-bitrate`, default `160k`):
+
+- **Requirements:** PulseAudio running with a monitor source and
+  `ffmpeg` with PulseAudio input support. The source is auto-detected
+  with `pactl get-default-source` (fallback `devin_output.monitor`);
+  override it with `--audio-source SOURCE`.
+- **Environment handling:** the export client is launched with
+  `HORIZON_AUDIO=1` and no `HORIZON_NO_AUDIO`. Without
+  `PULSE_SERVER`, cpal/ALSA cannot reach the server, so the harness
+  resolves it from the real `~/.config/pulse/*-runtime` symlinks
+  (`<hash>-runtime -> /tmp/pulse-XXXX`, socket `native`) — discovery
+  uses the caller's env/HOME, not the isolated scratch
+  `XDG_CONFIG_HOME`. An explicit `PULSE_SERVER` you pass through is
+  preserved.
+- **Capture/alignment:** per segment, a raw s16le capture
+  (`44100Hz`, stereo, no header to corrupt) runs into
+  `audio/segment-NNN-<scene>.raw`, started just before `export start`
+  and stopped after the export drains. Wall-clock timestamps around
+  each `export step 1` trim the capture to the first/last kept frames
+  (after warmup + `trim_start_ms`); the `afterMs` timestamp is taken
+  at frame *completion* (after the held/idle wait returns), not when
+  the step command merely queues the frame, and a small ffmpeg `atempo`
+  adjustment makes each segment exactly match its post-trim video
+  duration; segments are concatenated in scene order and muxed with
+  `-map 0:v -map 1:a -c:a aac`. A capture that cannot start or
+  produces no bytes fails the export — audio is never silently
+  omitted.
+- **Sound assets:** prepare them first (`horizon-prepare sounds`).
+  Until then (the client logs `no sounds in the active resources`)
+  the muxed track is still valid but silent/quiet; `summary.json`'s
+  `audio` section reports the source, raw/processed/combined files,
+  per-segment trim/tempo/durations/peak, and a silent-segment warning
+  instead of pretending sound exists. Non-PulseAudio environments
+  should simply omit `--audio` (the default video-only encode).
+
+**Per-shot time (`time_set`) and scheduled sound cues (`sound_events`).**
+Each shot in `tools/cinematic_shots_seed1234.json` may set `time_set`
+(integer ticks 0..24000) to choose its lighting exactly — recording
+sends `time set <time_set>` for that scene, and omits the field to keep
+the historical default `time set day` unchanged. Production times are
+village 5000, forest 7000, ice 6000, cherry 9500, mountain 3500, and
+desert 10000.
+
+A shot may also schedule `playsound` cues while it records:
+
+```json
+{"at_ms": 0, "sound": "minecraft:music.overworld.meadow", "source": "music", "volume": 1, "min_volume": 0.35}
+```
+
+`at_ms` is a nonnegative offset from the segment-start capture and
+must not exceed the shot duration; `sound` is a resource location
+(no whitespace/control); `source` is a vanilla category (`master`,
+`music`, `record`, `weather`, `block`, `hostile`, `neutral`, `player`,
+`ambient`, `voice`; default `master`); `target` defaults to the
+recording `--name` player; `pos` is `[x,y,z]`; `volume`/`pitch` are
+finite positive (≤10); `min_volume` is finite 0..1 (vanilla
+`minVolume`). Unknown or malformed cue fields fail shot-config
+validation. During recording the harness sends
+`playsound <sound> <source> <target>` — plus the trailing
+`<x> <y> <z> <volume> <pitch>` group when
+pos/volume/pitch/min_volume are given (with a final `<minVolume>`
+argument when `min_volume` is supplied), using the scene center as
+pos when volume/pitch/min_volume lack one and `1` for a missing
+volume/pitch — through the server admin API, sorted by `at_ms` and
+chunked into the post-start hold sleep with admin execution time
+absorbed into later sleeps (real elapsed time via `nowFn`, so cue
+latency does not overrun the hold/path end). `min_volume` is the
+standard vanilla way to keep a cue audible beyond the 16-block base
+range — with `volume` ≤ 1 a target farther than 16 blocks hears
+nothing without it, while the camera body orbits ~23–50 blocks from
+the scene center — without making `volume` huge: out-of-range
+listeners hear the cue at that controlled quieter level near them.
+Commands and per-cue status land in
+`sceneLog["sound_events"]`, and a failed cue fails the scene: with
+production audio required, a silently dropped cue would ship as a
+mystery silent segment. When a shot has any `music` cue, the harness
+also automatically emits one end-of-scene `stopsound <target> music`
+(the music cue's `target`, else the recording player) 250 ms before
+the logical hold end — at 0 ms when the hold is no longer than
+250 ms — through the same checked admin path, with admin latency
+absorbed into the surrounding sleeps, logged as a cue entry in
+`sceneLog["sound_events"]`, and failing the scene on error exactly
+like a failed `playsound`. Shots without a music cue are unchanged
+(no stop is emitted).
+
+**Why cues stay inside the segment.** A sound is a transient packet:
+started before recording begins, or before the segment-start capture,
+it is not necessarily present when replay seeks to that segment, so
+the exported segment would be silent (or start mid-sound) even though
+the cue "played" on the server. Cues therefore fire only after
+`startCap` — do not move them earlier to "warm up" the audio. The
+same placement rule applies in reverse to the automatic music stop:
+vanilla/Horizon music is a long-lived client sound, and segmented
+replay export seeks forward through one continuous replay session
+without resetting/stopping client audio on ordinary forward seeks,
+so music started in one scene would keep playing underneath later
+scenes unless the recording itself contains a `stopsound` packet.
+The automatic `stopsound <target> music` therefore fires inside each
+music scene's own recorded segment, 250 ms before its hold end (see
+above); the finite one-shot accents need no stop. The
+production fixture follows this design for every scene: biome music
+at 0 ms at volume 1 with `min_volume` 0.35 (`music`: meadow, forest,
+snowy slopes, cherry grove, jagged peaks, desert) as the establishing
+bed, then one accent at 900 ms at volume 1 with `min_volume` 0.7
+(`master`: village bell, forest wolf, ice rabbit, cherry bee loop,
+mountain goat, desert camel), both relying
+on the scene-center pos and recording-player target defaults. The
+scene fixture pairs this with denser animal presence (without
+crowding) so the accents have visible sources. Re-export with
+`--audio --export-camera pose` (sound assets prepared) to capture the
+recorded cues; the default no-audio path is unchanged.
+
 ## 7. Multi-scene shot list
 
 Build the list from your scout cards. Template row:
@@ -473,6 +600,7 @@ Keep one folder per scene, named by scene id. Minimum per take:
 | `.mcpr` empty/invalid or too few packets | `studio record status` while rolling; capture stopped cleanly? | Client recording | Re-roll with status checks; use the dev harness to isolate client recording vs. mod timelapse. |
 | Browser terrain timeout at a biome jump (`browser terrain did not become ready`) | SwiftShader/CPU meshing stalls while recording in the browser | Browser recorder environment | Re-record with `--recorder native` (default); keep browser mode (`--browser-width`/`--browser-height` 320×180 default) for web validation only. |
 | Elevated tick rate left behind | Last take ended with camera-stop instead of timelapse-stop, or browser died | Operator reset | `POST /v1/timelapse/stop` (owner or omitted), verify `current_tick_rate: 20` in status. |
+| `--audio` export fails to start capture, or track is silent | PulseAudio monitor source/server unreachable (`PULSE_SERVER` unset and no `~/.config/pulse/*-runtime` socket), or sound assets not prepared | Export environment / prepared resources | Confirm `pactl get-default-source` (or pass `--audio-source`), set a reachable `PULSE_SERVER`, run `horizon-prepare sounds`, and re-export with `--audio --export-camera pose`; check the `audio` peak/warnings in `summary.json`. |
 
 ## See also
 

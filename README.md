@@ -312,12 +312,12 @@ Web/relay setup and follow
 it records **one** `.mcpr` across the six seed-1234 scenes
 (`tools/cinematic_scenes_seed1234.json`, summoning each scene's tagged
 entities and capturing exact per-scene elapsed-ms timing into a
-manifest; village records 7 s at tick rate 80, the other scenes 5 s at
+manifest; village records 10 s at tick rate 80, the other scenes 7 s at
 20). Per scene it also bakes the shot orbit into the recording as a
 server-driven camera path (`POST /v1/camera/path`, ~250 ms samples of
 `[x, y, z, yaw, pitch]` from `tools/cinematic_shots_seed1234.json` —
 radii/heights/angles per scene, yaw/pitch always aimed at the scene
-target; village starts at 5deg with radius 36 and height 26, and
+target; village starts at -20deg with radius 42 and height 32, and
 cherry meadow stays in its proven -105deg to -75deg visible
 band, high enough to clear the canopy/dirt wall), started with a 200 ms
 camera-path pre-roll
@@ -332,12 +332,12 @@ exported segment is the shot duration minus the pre-roll. Manifest
 `frames_expected` and the export frame count are computed from the
 actual segment duration (`segment.duration_ms`, via
 `segmentFrameCountForDurationMs`), not the full shot duration — e.g.
-at 12 fps a 7000 ms shot exports 82 frames (6800 ms segment), not 84,
-and a 5000 ms shot exports 58, not 60; old full-duration manifests
+at 12 fps a 10000 ms shot exports 118 frames (9800 ms segment), not 120,
+and a 7000 ms shot exports 82, not 84; old full-duration manifests
 are unaffected because their `duration_ms` is the full shot duration.
 The sent
 `duration_ms` is tick-rate-compensated (`wall_ms * tick_rate / 20`,
-e.g. village 7000 ms at 80 → 28000 ms) because the mod converts at
+e.g. village 10000 ms at 80 → 40000 ms) because the mod converts at
 nominal 20 TPS; the manifest segment records it as `camera_path`
 (wall/server durations, tick rate, sample interval, point count,
 `preroll_ms`, and a `start_pose` sampled at the pre-roll time, not
@@ -434,6 +434,105 @@ Prerequisites: a running server with this mod (`$LIVECAM_TOKEN` or
 resources, and `ffmpeg` on `PATH` (or `--ffmpeg-path`; the harness
 fails clearly if it is absent).
 
+**Opt-in audio (`--audio`, pose export only).** Add `--audio` (with
+`--export-camera pose`; replay mode and `--record-only` reject it) to
+capture real game audio during native playback and mux it as an AAC
+track (`--audio-bitrate`, default `160k`). Requirements: a PulseAudio
+server with a monitor source (`pactl` is probed via
+`pactl get-default-source`, falling back to `devin_output.monitor`;
+override with `--audio-source SOURCE`). The export client is launched
+with `HORIZON_AUDIO=1` and no `HORIZON_NO_AUDIO`; when `PULSE_SERVER`
+is unset the harness resolves it from the caller's
+`~/.config/pulse/*-runtime` symlinks (the client's isolated
+`XDG_CONFIG_HOME` is not used for discovery). Each segment records raw
+s16le PCM (`44100Hz`, stereo) into `audio/segment-NNN-<scene>.raw`
+just before `export start`, and per-`export step 1` wall-clock
+timestamps — recorded at frame *completion* (after the held/idle wait
+returns, not when the step merely queues the frame) — trim/tempo-adjust
+it to the kept frames before the AAC
+mux; a capture that cannot start or produces no bytes fails the
+export instead of silently omitting audio. Sound assets must be
+prepared first (`horizon-prepare sounds`) — without them the track is
+still a valid (silent/quiet) AAC track, reported via `peak`/
+warnings in the `audio` section of `summary.json`:
+
+```bash
+LIVECAM_TOKEN=... bun run tools/cinematic_video.ts \
+  --recorder native --export-camera pose --audio --audio-bitrate 160k \
+  --server HOST:PORT --server-api SERVER_DIR/.horizon/api.json \
+  --horizon-client /path/to/horizon-client --horizon-resources /path/to/horizon-client/26.3 \
+  --scene-config tools/cinematic_scenes_seed1234.json --shot-config tools/cinematic_shots_seed1234.json \
+  --out-dir /tmp/cinematic-video --width 640 --height 360
+```
+
+**Per-shot time and sound cues (`time_set` / `sound_events`).** A shot
+may set `time_set` (integer ticks, 0..24000) to record at an exact
+world time instead of the default; omitting it preserves the
+historical `time set day` exactly. A shot may also schedule
+`sound_events`: each cue has `at_ms` (nonnegative offset from the
+segment-start capture, not past the shot duration), a resource-location
+`sound` (e.g. `minecraft:music.overworld.meadow`, no whitespace/control),
+and optional `source` (vanilla category `master`/`music`/`record`/
+`weather`/`block`/`hostile`/`neutral`/`player`/`ambient`/`voice`,
+default `master`), `target` (default the recording `--name` player),
+`pos` `[x,y,z]`, `volume`, and `pitch` (finite positive, ≤10), and
+`min_volume` (finite, 0..1; vanilla `minVolume`). Unknown
+or malformed fields are rejected during shot-config validation:
+
+```json
+{
+  "record_seconds": 7,
+  "time_set": 7000,
+  "sound_events": [
+    {"at_ms": 0, "sound": "minecraft:music.overworld.forest", "source": "music", "volume": 1, "min_volume": 0.35},
+    {"at_ms": 900, "sound": "minecraft:entity.wolf.ambient", "source": "master", "volume": 1, "min_volume": 0.7}
+  ]
+}
+```
+
+Cues run through the server admin API as
+`playsound <sound> <source> <target>` (plus the trailing
+`<x> <y> <z> <volume> <pitch>` group when pos/volume/pitch/min_volume
+are given, with a final `<minVolume>` argument when `min_volume` is
+supplied; a volume/pitch/min_volume cue without `pos` uses the scene
+center as its pos, and a missing volume/pitch defaults to `1`).
+`min_volume` is the standard vanilla way to keep a cue audible beyond
+the 16-block base range — with `volume` ≤ 1 a target farther than
+16 blocks hears nothing without it, while the camera body orbits
+~23–50 blocks from the scene center — without making `volume` huge:
+out-of-range listeners hear the cue at that controlled quieter level
+near them. They execute only **after** the segment-start capture
+(`startCap`), chunked into the hold sleep that follows it with admin
+execution time absorbed into later sleeps (real elapsed time, so the
+hold/path end is not overrun by cue latency), and are logged with
+their command/status in `sceneLog["sound_events"]`; a failed cue
+fails the scene rather than being silently dropped. The
+placement is deliberate: sound is a transient packet, so a cue started
+before recording or before the segment start will not necessarily
+exist when seeking to that segment in replay — do not move cues
+earlier. When any cue in a shot has `source` `music`, the harness
+also automatically sends `stopsound <target> music` 250 ms before the
+end of the logical hold (at 0 ms when the hold is no longer than
+250 ms; target is the music cue's `target`, else the recording
+player), through the same checked admin path with the same
+real-elapsed absorption, logged as a cue entry in
+`sceneLog["sound_events"]` and failing the scene on error; shots
+without a music cue get no stop. This end-of-scene stop must be
+inside each recorded segment because vanilla/Horizon music is a
+long-lived client sound, while segmented replay export seeks forward
+through one continuous replay session and does not reset/stop client
+audio on ordinary forward seeks — without the recorded `stopsound`
+packet, music from earlier scenes (e.g. meadow/forest) would continue
+underneath later scenes. Finite one-shot accents (e.g. the 900 ms
+`master` cue) need no such stop. The production fixture (`tools/cinematic_shots_seed1234.json`)
+uses this for every scene: biome music at 0 ms (volume 1,
+`min_volume` 0.35, `music`) and one accent at 900 ms (volume 1,
+`min_volume` 0.7, `master` — village bell, forest
+wolf, ice rabbit, cherry bee loop, mountain goat, desert camel),
+relying on the center-pos and recording-player defaults; re-exporting
+with `--audio --export-camera pose` then captures those recorded cues
+aligned to the kept frames.
+
 Recording defaults to `--recorder native`: the `horizon-client` joins
 the server directly (no web root/resources, relay, browser, or OPFS)
 and `studio record` runs over its control socket — this is the
@@ -456,9 +555,14 @@ LIVECAM_TOKEN=... bun run tools/cinematic_video.ts \
   --out-dir /tmp/cinematic-video --name CameraBot --fps 8 --width 640 --height 360 --render-distance 6 --export-camera pose
 ```
 
-Artifacts in `--out-dir`: `cinematic.mp4` (the deliverable),
+Artifacts in `--out-dir`: `cinematic.mp4` (the deliverable; with
+`--audio` it carries the muxed AAC track),
 `multibiome.mcpr` + `recording-manifest.json` (reusable recording and
-its per-scene timing), `summary.json` (full run evidence), `frames/`
+its per-scene timing), `audio/` (with `--audio`: per-segment raw
+`.raw` captures, trimmed `.wav` files, and `combined.wav` behind the
+mux; `summary.json`'s `audio` section reports the source, files,
+per-segment trim/tempo/duration/peak, and warnings), `summary.json`
+(full run evidence), `frames/`
 (per-scene exported frames), `frames-sequence/` (the renumbered
 sequence fed to ffmpeg), `proof/` (first/last frame of every segment),
 `.native-scratch-*/` / `.native-record-scratch-*/` (isolated

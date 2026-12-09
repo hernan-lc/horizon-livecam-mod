@@ -1,7 +1,7 @@
 {
   "seed": 1234,
   "version": 1,
-  "description": "Seed-1234 multi-biome cinematic probe fixture. Coordinates were scouted on the test server; vantage yaw/pitch aim at each scene center. The village scene is the designated timelapse/.mcpr movement probe; other scenes use a short camera path. Summon offsets are [dx, dy, dz] around center (dy is used only by the direct-Y fallback; the motion_blocking form ignores it).",
+  "description": "Seed-1234 multi-biome cinematic probe fixture. Coordinates were scouted on the test server; vantage yaw/pitch aim at each scene center. The village scene is the designated timelapse/.mcpr movement probe; other scenes use a short camera path. Summon offsets are [dx, dy, dz] around center (dy is used only by the direct-Y fallback; the motion_blocking form ignores it). Summon counts give each scene visible animal presence without crowding: village villagers 4, iron_golem 1, cow 2, sheep 2, pig 2, chicken 3; forest wolf 2, fox 2, rabbit 3, bee 3, cow 1; ice rabbit 3, fox 2, polar_bear 2, stray 1; cherry sheep 3, horse 2, rabbit 3, bee 3; mountain goat 4, llama 3; desert camel 3, rabbit 3, husk 2.",
   "scenes": [
     {
       "id": "village_plains",
@@ -12,11 +12,18 @@
       "summons": [
         {"kind": "villager", "offset": [-3, 0, 2]},
         {"kind": "villager", "offset": [4, 0, -3]},
+        {"kind": "villager", "offset": [-5, 0, -1]},
+        {"kind": "villager", "offset": [2, 0, 4]},
         {"kind": "iron_golem", "offset": [3, 0, -2]},
         {"kind": "cow", "offset": [-6, 0, -4]},
+        {"kind": "cow", "offset": [6, 0, -5]},
         {"kind": "sheep", "offset": [5, 0, 4]},
+        {"kind": "sheep", "offset": [-4, 0, 5]},
         {"kind": "pig", "offset": [0, 0, 6]},
-        {"kind": "chicken", "offset": [-2, 0, -6]}
+        {"kind": "pig", "offset": [-1, 0, -7]},
+        {"kind": "chicken", "offset": [-2, 0, -6]},
+        {"kind": "chicken", "offset": [4, 0, 6]},
+        {"kind": "chicken", "offset": [-6, 0, 1]}
       ],
       "path": [
         [-920, 90, 125, 38.7, 32.0],
@@ -35,9 +42,15 @@
       "expected_kinds": ["wolf", "fox", "rabbit", "bee", "cow"],
       "summons": [
         {"kind": "wolf", "offset": [-4, 0, 1]},
+        {"kind": "wolf", "offset": [5, 0, 2]},
         {"kind": "fox", "offset": [4, 0, -3]},
+        {"kind": "fox", "offset": [-5, 0, -4]},
         {"kind": "rabbit", "offset": [-2, 0, 5]},
+        {"kind": "rabbit", "offset": [3, 0, -2]},
+        {"kind": "rabbit", "offset": [-3, 0, -6]},
         {"kind": "bee", "offset": [2, 2, 3]},
+        {"kind": "bee", "offset": [-2, 2, -3]},
+        {"kind": "bee", "offset": [4, 2, 5]},
         {"kind": "cow", "offset": [6, 0, 5]}
       ],
       "path": [
@@ -55,8 +68,12 @@
       "expected_kinds": ["rabbit", "fox", "polar_bear", "stray"],
       "summons": [
         {"kind": "rabbit", "offset": [-4, 0, 3]},
+        {"kind": "rabbit", "offset": [2, 0, 4]},
+        {"kind": "rabbit", "offset": [-3, 0, -5]},
         {"kind": "fox", "offset": [3, 0, -4]},
+        {"kind": "fox", "offset": [-5, 0, 5]},
         {"kind": "polar_bear", "offset": [0, 0, 6]},
+        {"kind": "polar_bear", "offset": [5, 0, 1]},
         {"kind": "stray", "offset": [-6, 0, -2]}
       ],
       "path": [
@@ -74,9 +91,16 @@
       "expected_kinds": ["sheep", "horse", "rabbit", "bee"],
       "summons": [
         {"kind": "sheep", "offset": [-5, 0, 2]},
+        {"kind": "sheep", "offset": [3, 0, 3]},
+        {"kind": "sheep", "offset": [-1, 0, -3]},
         {"kind": "horse", "offset": [4, 0, -4]},
+        {"kind": "horse", "offset": [-6, 0, -2]},
         {"kind": "rabbit", "offset": [1, 0, 6]},
-        {"kind": "bee", "offset": [-2, 2, -5]}
+        {"kind": "rabbit", "offset": [-4, 0, 6]},
+        {"kind": "rabbit", "offset": [5, 0, -1]},
+        {"kind": "bee", "offset": [-2, 2, -5]},
+        {"kind": "bee", "offset": [2, 2, 4]},
+        {"kind": "bee", "offset": [-4, 2, 1]}
       ],
       "path": [
         [-380, 88, 710, 37.6, 30.1],
@@ -94,8 +118,11 @@
       "summons": [
         {"kind": "goat", "offset": [-5, 0, 2]},
         {"kind": "goat", "offset": [5, 0, -3]},
+        {"kind": "goat", "offset": [3, 0, 4]},
+        {"kind": "goat", "offset": [-4, 0, -4]},
         {"kind": "llama", "offset": [0, 0, 6]},
-        {"kind": "llama", "offset": [-2, 0, -6]}
+        {"kind": "llama", "offset": [-2, 0, -6]},
+        {"kind": "llama", "offset": [6, 0, 1]}
       ],
       "path": [
         [380, 215, 1125, -36.5, 28.2],
@@ -112,8 +139,13 @@
       "expected_kinds": ["camel", "rabbit", "husk"],
       "summons": [
         {"kind": "camel", "offset": [-4, 0, 3]},
+        {"kind": "camel", "offset": [3, 0, -5]},
+        {"kind": "camel", "offset": [-2, 0, -4]},
         {"kind": "rabbit", "offset": [4, 0, -3]},
-        {"kind": "husk", "offset": [0, 0, 6]}
+        {"kind": "rabbit", "offset": [-5, 0, -2]},
+        {"kind": "rabbit", "offset": [2, 0, 5]},
+        {"kind": "husk", "offset": [0, 0, 6]},
+        {"kind": "husk", "offset": [5, 0, 2]}
       ],
       "path": [
         [4725, 85, -1435, -45.0, 22.7],

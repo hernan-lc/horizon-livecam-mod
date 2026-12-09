@@ -19,7 +19,8 @@
 
 import { describe, expect, test } from "bun:test";
 import { createServer, type Server } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -356,20 +357,86 @@ describe("shot fixture", () => {
     ]);
     const byId = cp.shotsBySceneId(shotConfig);
     const village = byId.get("village_plains") as cp.Shot;
-    expect(village.record_seconds).toBe(7);
+    expect(village.record_seconds).toBe(10);
     expect(village.tick_rate).toBe(80);
     // Editorial dark-opening trim: village only (1700ms, just after
     // the observed ~1583ms transition); all other scenes default 0.
     expect(village.trim_start_ms).toBe(1700);
+    // Per-shot world times (ticks) and scheduled sound cues.
+    const expectedTimeSetById: Record<string, number> = {
+      village_plains: 5000,
+      forest_river: 7000,
+      ice_spikes: 6000,
+      cherry_meadow: 9500,
+      mountain: 3500,
+      desert_longjump: 10000,
+    };
+    const expectedMusicById: Record<string, string> = {
+      village_plains: "minecraft:music.overworld.meadow",
+      forest_river: "minecraft:music.overworld.forest",
+      ice_spikes: "minecraft:music.overworld.snowy_slopes",
+      cherry_meadow: "minecraft:music.overworld.cherry_grove",
+      mountain: "minecraft:music.overworld.jagged_peaks",
+      desert_longjump: "minecraft:music.overworld.desert",
+    };
+    const expectedAccentById: Record<string, string> = {
+      village_plains: "minecraft:block.bell.use",
+      forest_river: "minecraft:entity.wolf.ambient",
+      ice_spikes: "minecraft:entity.rabbit.ambient",
+      cherry_meadow: "minecraft:entity.bee.loop",
+      mountain: "minecraft:entity.goat.ambient",
+      desert_longjump: "minecraft:entity.camel.ambient",
+    };
     for (const id of ["forest_river", "ice_spikes", "cherry_meadow", "mountain", "desert_longjump"]) {
       const shot = byId.get(id) as cp.Shot;
-      expect(shot.record_seconds).toBe(5);
+      expect(shot.record_seconds).toBe(7);
       expect(shot.tick_rate).toBe(20);
       expect(shot.trim_start_ms ?? 0).toBe(0);
     }
+    for (const [id, timeSet] of Object.entries(expectedTimeSetById)) {
+      const shot = byId.get(id) as cp.Shot;
+      expect(shot.time_set).toBe(timeSet);
+      expect(cp.buildTimeSetCommand(shot)).toBe(`time set ${timeSet}`);
+      // Biome music at 0ms (volume 1, min_volume 0.35, music source)
+      // plus one accent at 900ms (volume 1, min_volume 0.7, master
+      // source); no explicit pos or target, so the scene center /
+      // recording player defaults apply. min_volume keeps each cue
+      // audible (quieter) beyond the 16-block base range from the
+      // orbiting body (~23-50 blocks out) without a huge volume.
+      expect(shot.sound_events).toEqual([
+        { at_ms: 0, sound: expectedMusicById[id], source: "music", volume: 1, min_volume: 0.35 },
+        { at_ms: 900, sound: expectedAccentById[id], source: "master", volume: 1, min_volume: 0.7 },
+      ]);
+    }
+    expect(shotConfig.description).toContain("Village records 10s");
+    expect(shotConfig.description).not.toContain("records 5s");
+    expect(village.center_offset).toEqual([0, 2, 0]);
+    expect(byId.get("cherry_meadow")?.center_offset).toEqual([0, 3, 0]);
+    // Scene fixture animal presence (counts per kind, distinct offsets).
+    const expectedCountsByScene: Record<string, Record<string, number>> = {
+      village_plains: { villager: 4, iron_golem: 1, cow: 2, sheep: 2, pig: 2, chicken: 3 },
+      forest_river: { wolf: 2, fox: 2, rabbit: 3, bee: 3, cow: 1 },
+      ice_spikes: { rabbit: 3, fox: 2, polar_bear: 2, stray: 1 },
+      cherry_meadow: { sheep: 3, horse: 2, rabbit: 3, bee: 3 },
+      mountain: { goat: 4, llama: 3 },
+      desert_longjump: { camel: 3, rabbit: 3, husk: 2 },
+    };
+    for (const scene of sceneConfig.scenes) {
+      const counts: Record<string, number> = {};
+      const offsets = new Set<string>();
+      for (const summon of scene.summons) {
+        if (typeof summon === "string") throw new Error(`scene ${scene.id} summon must be an object spec`);
+        const kind = String(summon.kind);
+        counts[kind] = (counts[kind] ?? 0) + 1;
+        const key = (summon.offset as unknown[]).join(",");
+        expect(offsets.has(key)).toBe(false);
+        offsets.add(key);
+      }
+      expect(counts).toEqual(expectedCountsByScene[scene.id]);
+    }
     // Exact tuned orbits from the real pose-mode export review: village
-    // starts at 5deg / radius 36 / height 26 (about x=-904.14 y=97
-    // z=153.14). The village dark opening is NOT the deterministic
+    // starts at -20deg / radius 42 / height 32 above a [0,2,0] target
+    // offset (about x=-900.53 y=104 z=135.64). The village dark opening is NOT the deterministic
     // pose being inside terrain: a control experiment with a
     // radically higher camera produced the exact same first
     // kept-frame brightness (mean 7.695), and frames before the
@@ -385,45 +452,45 @@ describe("shot fixture", () => {
     // other scene defaults to 0. Cherry is constrained to the
     // -105deg to -75deg band at higher clearance (not the old
     // -120deg to -60deg ends / lower heights), and the other scenes
-    // are modestly closer/narrower (fov 48-50, smaller radii) so
+    // are modestly closer/narrower (fov 50-52, smaller radii) so
     // animals read larger without flying into terrain/canopy.
     const expectedOrbitById: Record<string, cp.Shot["orbit"]> = {
       village_plains: {
-        radius_start: 36, radius_end: 30, height_start: 26, height_end: 28,
-        angle_start_deg: 5, angle_end_deg: 50, keyframes: 4, fov: 48, roll: 0,
+        radius_start: 42, radius_end: 30, height_start: 32, height_end: 24,
+        angle_start_deg: -20, angle_end_deg: 45, keyframes: 6, fov: 50, roll: 0,
       },
       forest_river: {
-        radius_start: 30, radius_end: 26, height_start: 20, height_end: 24,
-        angle_start_deg: 120, angle_end_deg: 185, keyframes: 4, fov: 48, roll: 0,
+        radius_start: 27, radius_end: 23, height_start: 22, height_end: 19,
+        angle_start_deg: 120, angle_end_deg: 180, keyframes: 5, fov: 50, roll: 0,
       },
       ice_spikes: {
-        radius_start: 36, radius_end: 30, height_start: 24, height_end: 20,
-        angle_start_deg: 200, angle_end_deg: 260, keyframes: 4, fov: 50, roll: 0,
+        radius_start: 34, radius_end: 27, height_start: 22, height_end: 17,
+        angle_start_deg: 200, angle_end_deg: 265, keyframes: 5, fov: 52, roll: 0,
       },
       cherry_meadow: {
-        radius_start: 55, radius_end: 48, height_start: 42, height_end: 38,
-        angle_start_deg: -105, angle_end_deg: -75, keyframes: 5, fov: 50, roll: 0,
+        radius_start: 50, radius_end: 42, height_start: 38, height_end: 32,
+        angle_start_deg: -105, angle_end_deg: -75, keyframes: 5, fov: 52, roll: 0,
       },
       mountain: {
-        radius_start: 48, radius_end: 40, height_start: 26, height_end: 31,
-        angle_start_deg: 80, angle_end_deg: 140, keyframes: 4, fov: 50, roll: 0,
+        radius_start: 42, radius_end: 34, height_start: 24, height_end: 20,
+        angle_start_deg: 80, angle_end_deg: 145, keyframes: 5, fov: 52, roll: 0,
       },
       desert_longjump: {
-        radius_start: 44, radius_end: 36, height_start: 20, height_end: 16,
-        angle_start_deg: -160, angle_end_deg: -100, keyframes: 4, fov: 50, roll: 0,
+        radius_start: 40, radius_end: 30, height_start: 18, height_end: 13,
+        angle_start_deg: -160, angle_end_deg: -100, keyframes: 5, fov: 52, roll: 0,
       },
     };
     for (const [id, orbit] of Object.entries(expectedOrbitById)) {
       expect(byId.get(id)?.orbit).toEqual(orbit);
     }
     // Village's first keyframe pose arithmetic (center [-940,70,150]
-    // + offset [0,1,0], angle 5deg, radius 36, height 26). This pose
+    // + offset [0,2,0], angle -20deg, radius 42, height 32). This pose
     // tuning does not fix the dark opening (see the trim note
     // above) — production trims that opening via trim_start_ms.
     const villageFirst = cp.generateShotKeyframes(village, sceneConfig.scenes[0]?.center ?? [], shotConfig.defaults ?? {})[0];
-    expect(villageFirst?.x).toBeCloseTo(-904.14, 2);
-    expect(villageFirst?.y).toBeCloseTo(97, 2);
-    expect(villageFirst?.z).toBeCloseTo(153.14, 2);
+    expect(villageFirst?.x).toBeCloseTo(-900.53, 2);
+    expect(villageFirst?.y).toBeCloseTo(104, 2);
+    expect(villageFirst?.z).toBeCloseTo(135.64, 2);
     // Every generated keyframe aims at its target within sane pitch bounds.
     for (const scene of sceneConfig.scenes) {
       const shot = byId.get(scene.id) as cp.Shot;
@@ -474,11 +541,11 @@ describe("shot fixture", () => {
     const sceneData = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_scenes_seed1234.json"), "utf-8")) as unknown;
     const sceneConfig = validateSceneConfig(sceneData);
     const fixture = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_shots_seed1234.json"), "utf-8")) as { shots: Array<Record<string, any>> };
-    // Village is a 7000ms shot: 1700 (fixture), 0, fractional, and
+    // Village is a 10000ms shot: 1700 (fixture), 0, fractional, and
     // just-below-duration values are valid; absent defaults to 0
     // downstream (resolveTrimStartMs).
     expect(cp.validateShotConfig(fixture, sceneConfig).shots[0]?.trim_start_ms).toBe(1700);
-    for (const ok of [0, 1700, 6999.5]) {
+    for (const ok of [0, 1700, 9999.5]) {
       const valid = structuredClone(fixture);
       valid.shots[0]!.trim_start_ms = ok;
       expect(() => cp.validateShotConfig(valid, sceneConfig)).not.toThrow();
@@ -488,17 +555,493 @@ describe("shot fixture", () => {
     expect(() => cp.validateShotConfig(absent, sceneConfig)).not.toThrow();
     // Negative, non-finite, non-number, and not-below-duration
     // values are rejected clearly.
-    for (const bad of [-1, -0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "1700", 7000, 7001, 60_000]) {
+    for (const bad of [-1, -0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, "1700", 10000, 10001, 60_000]) {
       const invalid = structuredClone(fixture);
       invalid.shots[0]!.trim_start_ms = bad;
       expect(() => cp.validateShotConfig(invalid, sceneConfig)).toThrow(/trim_start_ms/);
-      expect(() => cp.validateShotConfig(invalid, sceneConfig)).toThrow(/less than the shot duration \(7000ms\)/);
+      expect(() => cp.validateShotConfig(invalid, sceneConfig)).toThrow(/less than the shot duration \(10000ms\)/);
     }
     // The pure helper agrees and carries the same bound.
-    expect(cp.validateTrimStartMs(1700, 7000)).toBe(1700);
+    expect(cp.validateTrimStartMs(1700, 10000)).toBe(1700);
     expect(() => cp.validateTrimStartMs(-1)).toThrow(/trim_start_ms must be a nonnegative finite number/);
     expect(() => cp.validateTrimStartMs(Number.NaN)).toThrow(/trim_start_ms/);
     expect(() => cp.validateTrimStartMs(7000, 7000)).toThrow(/must be less than the shot duration/);
+  });
+
+  test("validateShotConfig validates time_set ticks (0..24000) and preserves 'time set day' when absent", () => {
+    const sceneData = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_scenes_seed1234.json"), "utf-8")) as unknown;
+    const sceneConfig = validateSceneConfig(sceneData);
+    const fixture = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_shots_seed1234.json"), "utf-8")) as { shots: Array<Record<string, any>> };
+    for (const ok of [0, 5000, 24000]) {
+      const valid = structuredClone(fixture);
+      valid.shots[0]!.time_set = ok;
+      expect(() => cp.validateShotConfig(valid, sceneConfig)).not.toThrow();
+      expect(cp.validateTimeSet(ok)).toBe(ok);
+    }
+    const absent = structuredClone(fixture);
+    delete absent.shots[0]!.time_set;
+    expect(() => cp.validateShotConfig(absent, sceneConfig)).not.toThrow();
+    // Default/backwards-compatible command is exactly `time set day`.
+    expect(cp.buildTimeSetCommand({})).toBe("time set day");
+    expect(cp.buildTimeSetCommand(baseShot())).toBe("time set day");
+    expect(cp.buildTimeSetCommand({ time_set: 5000 })).toBe("time set 5000");
+    expect(cp.buildTimeSetCommand(0)).toBe("time set 0");
+    expect(cp.resolveTimeSetCommand).toBe(cp.buildTimeSetCommand);
+    for (const bad of [-1, 24001, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "5000", null]) {
+      const invalid = structuredClone(fixture);
+      invalid.shots[0]!.time_set = bad;
+      expect(() => cp.validateShotConfig(invalid, sceneConfig)).toThrow(/time_set/);
+      expect(() => cp.validateTimeSet(bad as number)).toThrow(/time_set must be an integer in 0\.\.24000/);
+    }
+  });
+
+  test("validateShotConfig validates sound_events strictly against the shot duration", () => {
+    const sceneData = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_scenes_seed1234.json"), "utf-8")) as unknown;
+    const sceneConfig = validateSceneConfig(sceneData);
+    const fixture = JSON.parse(readFileSync(path.join(TOOLS_DIR, "cinematic_shots_seed1234.json"), "utf-8")) as { shots: Array<Record<string, any>> };
+    // Village fixture: 10000ms shot, cues at 0ms and 900ms are valid.
+    expect(cp.validateShotConfig(fixture, sceneConfig).shots[0]?.sound_events).toHaveLength(2);
+    const absent = structuredClone(fixture);
+    delete absent.shots[0]!.sound_events;
+    expect(() => cp.validateShotConfig(absent, sceneConfig)).not.toThrow();
+    const empty = structuredClone(fixture);
+    empty.shots[0]!.sound_events = [];
+    expect(() => cp.validateShotConfig(empty, sceneConfig)).not.toThrow();
+    // Defaults: at_ms 0 and source master when omitted.
+    expect(cp.validateSoundEvent({ sound: "minecraft:entity.wolf.ambient" })).toEqual({
+      at_ms: 0,
+      sound: "minecraft:entity.wolf.ambient",
+      source: "master",
+    });
+    expect(cp.validateSoundEvents([{ sound: "block.bell.use", at_ms: 5 }], 10000)).toEqual([
+      { at_ms: 5, sound: "block.bell.use", source: "master" },
+    ]);
+    // min_volume: finite 0..1 inclusive (vanilla minVolume), preserved
+    // when supplied and omitted (not defaulted) when absent.
+    expect(cp.validateSoundEvent({ sound: "minecraft:music.overworld.meadow", volume: 1, min_volume: 0.35 })).toEqual({
+      at_ms: 0,
+      sound: "minecraft:music.overworld.meadow",
+      source: "master",
+      volume: 1,
+      min_volume: 0.35,
+    });
+    expect(cp.validateSoundEvent({ sound: "minecraft:block.bell.use", min_volume: 0 })).toMatchObject({ min_volume: 0 });
+    expect(cp.validateSoundEvent({ sound: "minecraft:block.bell.use", min_volume: 1 })).toMatchObject({ min_volume: 1 });
+    // A cue exactly at the shot duration is allowed; after it is not.
+    const atEnd = structuredClone(fixture);
+    atEnd.shots[0]!.sound_events = [{ at_ms: 10000, sound: "minecraft:block.bell.use" }];
+    expect(() => cp.validateShotConfig(atEnd, sceneConfig)).not.toThrow();
+    const malformed: Array<[unknown, RegExp]> = [
+      [{ sound: "minecraft:block.bell.use", at_ms: 10001 }, /at_ms.*must not exceed the shot duration \(10000ms\)/],
+      [{ sound: "minecraft:block.bell.use", at_ms: -1 }, /at_ms.*nonnegative/],
+      [{ sound: "Bad Sound" }, /sound.*resource location/],
+      [{ sound: "minecraft:Bad Sound" }, /sound.*resource location/],
+      [{ sound: "has space" }, /sound/],
+      [{ sound: "bad\nsound" }, /sound/],
+      [{ sound: "" }, /sound/],
+      [{ sound: 123 }, /sound/],
+      [{}, /sound/],
+      [{ sound: "minecraft:block.bell.use", source: "loud" }, /source.*must be one of/],
+      [{ sound: "minecraft:block.bell.use", source: "MUSIC" }, /source/],
+      [{ sound: "minecraft:block.bell.use", target: "has space" }, /target.*whitespace/],
+      [{ sound: "minecraft:block.bell.use", target: "bad\u0001target" }, /target/],
+      [{ sound: "minecraft:block.bell.use", target: "" }, /target/],
+      [{ sound: "minecraft:block.bell.use", pos: [1, 2] }, /pos.*\[x, y, z\]/],
+      [{ sound: "minecraft:block.bell.use", pos: [1, "x", 3] }, /pos/],
+      [{ sound: "minecraft:block.bell.use", pos: [1, Number.NaN, 3] }, /pos/],
+      [{ sound: "minecraft:block.bell.use", volume: 0 }, /volume.*finite positive/],
+      [{ sound: "minecraft:block.bell.use", volume: -1 }, /volume/],
+      [{ sound: "minecraft:block.bell.use", volume: 11 }, /volume.*<= 10/],
+      [{ sound: "minecraft:block.bell.use", volume: Number.POSITIVE_INFINITY }, /volume/],
+      [{ sound: "minecraft:block.bell.use", pitch: 0 }, /pitch.*finite positive/],
+      [{ sound: "minecraft:block.bell.use", pitch: -0.5 }, /pitch/],
+      [{ sound: "minecraft:block.bell.use", pitch: 42 }, /pitch.*<= 10/],
+      [{ sound: "minecraft:block.bell.use", min_volume: -0.1 }, /min_volume.*0\.\.1/],
+      [{ sound: "minecraft:block.bell.use", min_volume: 1.1 }, /min_volume.*0\.\.1/],
+      [{ sound: "minecraft:block.bell.use", min_volume: 2 }, /min_volume/],
+      [{ sound: "minecraft:block.bell.use", min_volume: Number.NaN }, /min_volume.*finite/],
+      [{ sound: "minecraft:block.bell.use", min_volume: Number.POSITIVE_INFINITY }, /min_volume/],
+      [{ sound: "minecraft:block.bell.use", min_volume: "0.5" }, /min_volume/],
+      [{ sound: "minecraft:block.bell.use", min_volume: null }, /min_volume/],
+      [{ sound: "minecraft:block.bell.use", bogus: 1 }, /unknown field/],
+      ["not-an-object", /sound_events.*must be an object/],
+    ];
+    for (const [event, pattern] of malformed) {
+      const invalid = structuredClone(fixture);
+      invalid.shots[0]!.sound_events = [event];
+      expect(() => cp.validateShotConfig(invalid, sceneConfig)).toThrow(/sound_events/);
+      expect(() => cp.validateShotConfig(invalid, sceneConfig)).toThrow(pattern);
+      expect(() => cp.validateSoundEvent(event, { shotDurationMs: 10000 })).toThrow(pattern);
+    }
+    const notArray = structuredClone(fixture);
+    notArray.shots[0]!.sound_events = { sound: "minecraft:block.bell.use" };
+    expect(() => cp.validateShotConfig(notArray, sceneConfig)).toThrow(/sound_events.*must be an array/);
+  });
+
+  test("playsound command construction: defaults, center pos for volume/pitch, and validation", () => {
+    // Bare cue: no trailing group.
+    expect(cp.buildPlaysoundCommand({ sound: "minecraft:music.overworld.meadow", source: "music" }, { defaultTarget: "CameraBot" })).toBe(
+      "playsound minecraft:music.overworld.meadow music CameraBot",
+    );
+    // Default source is master, default target is the recording player.
+    expect(cp.buildPlaysoundCommand({ sound: "entity.wolf.ambient" }, { defaultTarget: "CameraBot" })).toBe(
+      "playsound entity.wolf.ambient master CameraBot",
+    );
+    // Volume without pos uses the scene center; missing pitch defaults to 1.
+    expect(
+      cp.buildPlaysoundCommand(
+        { sound: "minecraft:music.overworld.meadow", source: "music", volume: 0.35 },
+        { defaultTarget: "CameraBot", center: [-940, 70, 150] },
+      ),
+    ).toBe("playsound minecraft:music.overworld.meadow music CameraBot -940 70 150 0.35 1");
+    // Pitch without pos/volume uses the center and vanilla volume 1.
+    expect(
+      cp.buildPlaysoundCommand(
+        { sound: "minecraft:entity.bee.loop", pitch: 1.5 },
+        { defaultTarget: "CameraBot", center: [1, 2, 3] },
+      ),
+    ).toBe("playsound minecraft:entity.bee.loop master CameraBot 1 2 3 1 1.5");
+    // Explicit pos/volume/pitch and explicit target win over defaults.
+    expect(
+      cp.buildPlaysoundCommand(
+        { sound: "minecraft:block.bell.use", source: "master", target: "Alex", pos: [10.5, 64, -3], volume: 0.7, pitch: 2 },
+        { defaultTarget: "CameraBot", center: [0, 70, 0] },
+      ),
+    ).toBe("playsound minecraft:block.bell.use master Alex 10.5 64 -3 0.7 2");
+    // min_volume appends the full vanilla <minVolume> argument; pos
+    // still defaults to the scene center and missing volume/pitch to 1.
+    // This is the production form: audible beyond the 16-block base
+    // range (quieter) from an orbiting body ~23-50 blocks out.
+    expect(
+      cp.buildPlaysoundCommand(
+        { sound: "minecraft:music.overworld.meadow", source: "music", volume: 1, min_volume: 0.35 },
+        { defaultTarget: "CameraBot", center: [-940, 70, 150] },
+      ),
+    ).toBe("playsound minecraft:music.overworld.meadow music CameraBot -940 70 150 1 1 0.35");
+    // min_volume alone also triggers the full trailing group.
+    expect(
+      cp.buildPlaysoundCommand(
+        { sound: "minecraft:block.bell.use", min_volume: 0.7 },
+        { defaultTarget: "CameraBot", center: [0, 70, 0] },
+      ),
+    ).toBe("playsound minecraft:block.bell.use master CameraBot 0 70 0 1 1 0.7");
+    // Explicit pos/volume/pitch/min_volume (including min_volume 0).
+    expect(
+      cp.buildPlaysoundCommand(
+        { sound: "minecraft:block.bell.use", target: "Alex", pos: [10.5, 64, -3], volume: 0.7, pitch: 2, min_volume: 0 },
+        { defaultTarget: "CameraBot", center: [0, 70, 0] },
+      ),
+    ).toBe("playsound minecraft:block.bell.use master Alex 10.5 64 -3 0.7 2 0");
+    // min_volume without pos and without any center cannot be built.
+    expect(() => cp.buildPlaysoundCommand({ sound: "minecraft:block.bell.use", min_volume: 0.7 }, { defaultTarget: "CameraBot" })).toThrow(
+      /requires a cue 'pos'.*scene center/,
+    );
+    // Out-of-range min_volume is rejected by the builder too.
+    expect(() => cp.buildPlaysoundCommand({ sound: "minecraft:block.bell.use", min_volume: 1.5 }, { defaultTarget: "CameraBot", center: [0, 70, 0] })).toThrow(
+      /min_volume.*0\.\.1/,
+    );
+    // Aliases agree.
+    expect(cp.buildSoundEventCommand).toBe(cp.buildPlaysoundCommand);
+    expect(cp.buildSoundCueCommand).toBe(cp.buildPlaysoundCommand);
+    // Volume without pos and without any center cannot be built.
+    expect(() => cp.buildPlaysoundCommand({ sound: "minecraft:block.bell.use", volume: 0.7 }, { defaultTarget: "CameraBot" })).toThrow(
+      /requires a cue 'pos'.*scene center/,
+    );
+    // No target anywhere cannot be built.
+    expect(() => cp.buildPlaysoundCommand({ sound: "minecraft:block.bell.use" })).toThrow(/playsound target is required/);
+    // Malformed cues are rejected by the builder too.
+    expect(() => cp.buildPlaysoundCommand({ sound: "Bad Sound" }, { defaultTarget: "CameraBot" })).toThrow(/sound/);
+    expect(() => cp.buildPlaysoundCommand({ sound: "minecraft:block.bell.use", target: "a b" })).toThrow(/target/);
+  });
+
+  test("runSoundEventsDuringHold chunks the hold deterministically, sorts by at_ms, and logs status", async () => {
+    const events: string[] = [];
+    let now = 0;
+    const logs = await cp.runSoundEventsDuringHold({
+      events: [
+        { at_ms: 900, sound: "minecraft:block.bell.use", source: "master", volume: 0.7 },
+        { at_ms: 0, sound: "minecraft:music.overworld.meadow", source: "music", volume: 0.35 },
+        { at_ms: 900, sound: "minecraft:entity.wolf.ambient", pitch: 1.25 },
+      ],
+      holdMs: 4800,
+      execute: async (command) => {
+        events.push(`exec:${command}@${now}`);
+      },
+      sleepFn: async (ms) => {
+        events.push(`sleep:${ms}`);
+        now += ms;
+      },
+      nowFn: () => now,
+      defaultTarget: "CameraBot",
+      center: [10, 70, 20],
+      sceneId: "village_plains",
+      shotDurationMs: 5000,
+    });
+    // Sorted (stable for the two 900ms cues); execute does not advance
+    // the fake clock here, so total sleep == hold. The music cue also
+    // schedules an automatic stopsound 250ms before the hold end
+    // (4550 of 4800), then only the remaining 250ms is slept.
+    expect(events).toEqual([
+      "exec:playsound minecraft:music.overworld.meadow music CameraBot 10 70 20 0.35 1@0",
+      "sleep:900",
+      "exec:playsound minecraft:block.bell.use master CameraBot 10 70 20 0.7 1@900",
+      "exec:playsound minecraft:entity.wolf.ambient master CameraBot 10 70 20 1 1.25@900",
+      "sleep:3650",
+      "exec:stopsound CameraBot music@4550",
+      "sleep:250",
+    ]);
+    expect(now).toBe(4800);
+    expect(logs.map((entry) => [entry.at_ms, entry.command, entry.status])).toEqual([
+      [0, "playsound minecraft:music.overworld.meadow music CameraBot 10 70 20 0.35 1", "ok"],
+      [900, "playsound minecraft:block.bell.use master CameraBot 10 70 20 0.7 1", "ok"],
+      [900, "playsound minecraft:entity.wolf.ambient master CameraBot 10 70 20 1 1.25", "ok"],
+      [4550, "stopsound CameraBot music", "ok"],
+    ]);
+    expect(logs[0]).toMatchObject({ sound: "minecraft:music.overworld.meadow", source: "music", target: "CameraBot", error: null });
+    // A cue in the pre-roll tail fires at the hold end, still inside.
+    const tailEvents: string[] = [];
+    await cp.runSoundEventsDuringHold({
+      events: [{ at_ms: 5000, sound: "minecraft:block.bell.use" }],
+      holdMs: 4800,
+      execute: async (command) => {
+        tailEvents.push(command);
+      },
+      sleepFn: async () => {},
+      nowFn: () => now,
+      defaultTarget: "CameraBot",
+      shotDurationMs: 5000,
+    });
+    expect(tailEvents).toEqual(["playsound minecraft:block.bell.use master CameraBot"]);
+    // Aliases agree.
+    expect(cp.runSoundCuesDuringHold).toBe(cp.runSoundEventsDuringHold);
+    expect(cp.executeSoundEventsDuringHold).toBe(cp.runSoundEventsDuringHold);
+  });
+
+  test("runSoundEventsDuringHold logs and throws on a failed cue (never silently ignored)", async () => {
+    const logs: cp.SoundCueLogEntry[] = [];
+    const sleeps: number[] = [];
+    let now = 0;
+    await expect(
+      cp.runSoundEventsDuringHold({
+        events: [
+          { at_ms: 0, sound: "minecraft:entity.wolf.ambient" },
+          { at_ms: 100, sound: "minecraft:block.bell.use" },
+        ],
+        holdMs: 1000,
+        execute: async (command) => {
+          if (command.includes("bell")) throw new Error("admin boom");
+        },
+        sleepFn: async (ms) => {
+          sleeps.push(ms);
+          now += ms;
+        },
+        nowFn: () => now,
+        defaultTarget: "CameraBot",
+        log: logs,
+      }),
+    ).rejects.toThrow(/sound cue failed.*playsound minecraft:block\.bell\.use.*admin boom/s);
+    expect(logs.map((entry) => entry.status)).toEqual(["ok", "failed"]);
+    expect(logs[1]?.command).toBe("playsound minecraft:block.bell.use master CameraBot");
+    expect(logs[1]?.error).toContain("admin boom");
+    expect(sleeps).toEqual([100]);
+  });
+
+  test("runSoundEventsDuringHold absorbs execute latency via nowFn (real elapsed, no hold overrun)", async () => {
+    const events: string[] = [];
+    let now = 0;
+    const logs = await cp.runSoundEventsDuringHold({
+      events: [
+        { at_ms: 0, sound: "minecraft:music.overworld.meadow", source: "music", volume: 1, min_volume: 0.35 },
+        { at_ms: 900, sound: "minecraft:block.bell.use", source: "master", volume: 1, min_volume: 0.7 },
+        { at_ms: 1000, sound: "minecraft:entity.wolf.ambient", pitch: 1.25 },
+      ],
+      holdMs: 2000,
+      execute: async (command) => {
+        events.push(`exec:${command}@${now}`);
+        now += 200; // admin command latency advances the real clock
+      },
+      sleepFn: async (ms) => {
+        events.push(`sleep:${ms}`);
+        now += ms;
+      },
+      nowFn: () => now,
+      defaultTarget: "CameraBot",
+      center: [10, 70, 20],
+      sceneId: "village_plains",
+      shotDurationMs: 5000,
+    });
+    // First cue takes 200ms of real time, so only 700ms is slept to
+    // reach 900ms. Bell takes another 200ms (clock 1100), past the
+    // wolf's 1000ms slot, so the wolf fires late with no sleep. The
+    // wolf's 200ms leaves 450ms to the automatic music stopsound at
+    // 1750 (250ms before the 2000ms hold end); its own 200ms of
+    // latency then leaves only 50ms — not 2000ms of sleeps plus
+    // 800ms of execution latency on top.
+    expect(events).toEqual([
+      "exec:playsound minecraft:music.overworld.meadow music CameraBot 10 70 20 1 1 0.35@0",
+      "sleep:700",
+      "exec:playsound minecraft:block.bell.use master CameraBot 10 70 20 1 1 0.7@900",
+      "exec:playsound minecraft:entity.wolf.ambient master CameraBot 10 70 20 1 1.25@1100",
+      "sleep:450",
+      "exec:stopsound CameraBot music@1750",
+      "sleep:50",
+    ]);
+    expect(now).toBe(2000);
+    // Log entries carry the actual elapsed execution times.
+    expect(logs.map((entry) => [entry.at_ms, entry.scheduled_at_ms, entry.elapsed_ms, entry.executed_at_ms])).toEqual([
+      [0, 0, 0, 0],
+      [900, 900, 900, 900],
+      [1000, 1000, 1100, 1100],
+      [1750, 1750, 1750, 1750],
+    ]);
+    expect(logs[3]).toMatchObject({ command: "stopsound CameraBot music", source: "music", target: "CameraBot", status: "ok", error: null });
+    expect(logs[0]).toMatchObject({ volume: 1, min_volume: 0.35 });
+    expect(logs[1]).toMatchObject({ volume: 1, min_volume: 0.7 });
+    // A fake sleepFn that does not advance nowFn cannot hang the
+    // runner: exactly one sleep is computed per cue/hold boundary.
+    const stuckSleeps: number[] = [];
+    const stuckLogs = await cp.runSoundEventsDuringHold({
+      events: [
+        { at_ms: 0, sound: "minecraft:music.overworld.meadow" },
+        { at_ms: 900, sound: "minecraft:block.bell.use" },
+      ],
+      holdMs: 1000,
+      execute: async () => {},
+      sleepFn: async (ms) => {
+        stuckSleeps.push(ms);
+      },
+      nowFn: () => 0,
+      defaultTarget: "CameraBot",
+    });
+    expect(stuckLogs.map((entry) => entry.status)).toEqual(["ok", "ok"]);
+    expect(stuckSleeps).toEqual([900, 1000]);
+  });
+
+  test("runSoundEventsDuringHold auto-stops music near the hold end (custom target, latency absorbed, failure propagates)", async () => {
+    expect(cp.buildStopsoundCommand("Alex")).toBe("stopsound Alex music");
+    expect(cp.stopsoundCommand).toBe(cp.buildStopsoundCommand);
+    // Music cue with an explicit target: the stop uses that target,
+    // fires 250ms before the hold end, and fake execute latency is
+    // absorbed into the sleeps before it and the remainder after it.
+    const events: string[] = [];
+    let now = 0;
+    const logs = await cp.runSoundEventsDuringHold({
+      events: [
+        { at_ms: 0, sound: "minecraft:music.overworld.meadow", source: "music", target: "Alex" },
+        { at_ms: 900, sound: "minecraft:block.bell.use", source: "master" },
+      ],
+      holdMs: 2000,
+      execute: async (command) => {
+        events.push(`exec:${command}@${now}`);
+        now += 200; // admin command latency advances the real clock
+      },
+      sleepFn: async (ms) => {
+        events.push(`sleep:${ms}`);
+        now += ms;
+      },
+      nowFn: () => now,
+      defaultTarget: "CameraBot",
+      sceneId: "village_plains",
+    });
+    expect(events).toEqual([
+      "exec:playsound minecraft:music.overworld.meadow music Alex@0",
+      "sleep:700",
+      "exec:playsound minecraft:block.bell.use master CameraBot@900",
+      "sleep:650",
+      "exec:stopsound Alex music@1750",
+      "sleep:50",
+    ]);
+    expect(now).toBe(2000);
+    expect(logs[2]).toMatchObject({
+      at_ms: 1750,
+      scheduled_at_ms: 1750,
+      elapsed_ms: 1750,
+      executed_at_ms: 1750,
+      sound: "minecraft:music.overworld.meadow",
+      source: "music",
+      target: "Alex",
+      command: "stopsound Alex music",
+      status: "ok",
+      error: null,
+    });
+    // No music cue => no stopsound (finite accents are untouched).
+    const accentEvents: string[] = [];
+    let accentNow = 0;
+    const accentLogs = await cp.runSoundEventsDuringHold({
+      events: [{ at_ms: 100, sound: "minecraft:block.bell.use", source: "master" }],
+      holdMs: 1000,
+      execute: async (command) => {
+        accentEvents.push(`exec:${command}@${accentNow}`);
+      },
+      sleepFn: async (ms) => {
+        accentEvents.push(`sleep:${ms}`);
+        accentNow += ms;
+      },
+      nowFn: () => accentNow,
+      defaultTarget: "CameraBot",
+    });
+    expect(accentEvents).toEqual([
+      "sleep:100",
+      "exec:playsound minecraft:block.bell.use master CameraBot@100",
+      "sleep:900",
+    ]);
+    expect(accentLogs.map((entry) => entry.command)).toEqual(["playsound minecraft:block.bell.use master CameraBot"]);
+    // A hold no longer than the 250ms lead schedules the stop at 0,
+    // still after the playsound it stops.
+    const shortEvents: string[] = [];
+    let shortNow = 0;
+    const shortLogs = await cp.runSoundEventsDuringHold({
+      events: [{ at_ms: 0, sound: "minecraft:music.overworld.meadow", source: "music" }],
+      holdMs: 200,
+      execute: async (command) => {
+        shortEvents.push(`exec:${command}@${shortNow}`);
+      },
+      sleepFn: async (ms) => {
+        shortEvents.push(`sleep:${ms}`);
+        shortNow += ms;
+      },
+      nowFn: () => shortNow,
+      defaultTarget: "CameraBot",
+    });
+    expect(shortEvents).toEqual([
+      "exec:playsound minecraft:music.overworld.meadow music CameraBot@0",
+      "exec:stopsound CameraBot music@0",
+      "sleep:200",
+    ]);
+    expect(shortLogs[1]).toMatchObject({ at_ms: 0, scheduled_at_ms: 0, elapsed_ms: 0, executed_at_ms: 0, status: "ok" });
+    // A failed stopsound is logged with its actual elapsed time and
+    // fails the shot exactly like a failed playsound.
+    const failLogs: cp.SoundCueLogEntry[] = [];
+    let failNow = 0;
+    await expect(
+      cp.runSoundEventsDuringHold({
+        events: [
+          { at_ms: 0, sound: "minecraft:music.overworld.meadow", source: "music", target: "Alex" },
+          { at_ms: 900, sound: "minecraft:block.bell.use", source: "master" },
+        ],
+        holdMs: 1000,
+        execute: async (command) => {
+          if (command.startsWith("stopsound")) throw new Error("admin stopsound boom");
+        },
+        sleepFn: async (ms) => {
+          failNow += ms;
+        },
+        nowFn: () => failNow,
+        defaultTarget: "CameraBot",
+        sceneId: "village_plains",
+        log: failLogs,
+      }),
+    ).rejects.toThrow(/sound cue failed for scene 'village_plains'.*stopsound Alex music.*admin stopsound boom/s);
+    expect(failLogs.map((entry) => entry.status)).toEqual(["ok", "ok", "failed"]);
+    expect(failLogs[2]).toMatchObject({
+      at_ms: 750,
+      scheduled_at_ms: 750,
+      elapsed_ms: 900,
+      executed_at_ms: 900,
+      command: "stopsound Alex music",
+      target: "Alex",
+    });
+    expect(failLogs[2]?.error).toContain("admin stopsound boom");
   });
 });
 
@@ -687,6 +1230,8 @@ describe("timeline / manifest calculations", () => {
 
   test("extractRecordingElapsedMs tolerates status shapes", () => {
     expect(cp.extractRecordingElapsedMs({ elapsed_ms: 1234 })).toBe(1234);
+    // Real record-status success shape (`error: null` present).
+    expect(cp.extractRecordingElapsedMs({ active: true, elapsed_ms: 1415, error: null, ok: true })).toBe(1415);
     expect(cp.extractRecordingElapsedMs({ nested: { elapsedMs: 42 } })).toBe(42);
     expect(cp.extractRecordingElapsedMs("elapsed 987ms")).toBe(987);
     expect(cp.extractRecordingElapsedMs({ active: true })).toBeNull();
@@ -977,6 +1522,30 @@ describe("native control reply parsing", () => {
     expect(() => cp.parseNativeReply('{"error":"boom"}', "studio replay open")).toThrow(/studio replay open.*boom/);
     expect(() => cp.parseNativeReply('{"ok":false,"error":"bad"}', "export start")).toThrow(HarnessError);
     expect(() => cp.parseNativeReply("error: nope", "export step")).toThrow(/export step/);
+  });
+
+  test("parseNativeReply accepts record-status success with error:null (elapsed consumable)", () => {
+    // Regression: real `studio record status` returns
+    // `{active:true, elapsed_ms:1415, error:null, ok:true}`. Treating key
+    // presence as an error made captureRecordingElapsed fall back to
+    // local_clock for every segment, misaligning segment timing.
+    const status = { active: true, elapsed_ms: 1415, error: null, ok: true };
+    const parsed = cp.parseNativeReply(JSON.stringify(status), "studio record status");
+    expect(parsed).toEqual(status);
+    expect(cp.extractRecordingElapsedMs(parsed)).toBe(1415);
+    // Same payload inside a reply envelope also reaches the extractor.
+    const enveloped = cp.parseNativeReply(
+      JSON.stringify({ line: "studio record status", reply: status }),
+      "studio record status",
+    );
+    expect(cp.extractRecordingElapsedMs(enveloped)).toBe(1415);
+    // Actual errors in the same shape still fail the parse.
+    expect(() =>
+      cp.parseNativeReply(JSON.stringify({ ...status, error: "boom" }), "studio record status"),
+    ).toThrow(/studio record status.*boom/);
+    expect(() =>
+      cp.parseNativeReply(JSON.stringify({ ...status, ok: false, error: null }), "studio record status"),
+    ).toThrow(HarnessError);
   });
 
   test("exportStatusIsIdle tolerates reply shapes", () => {
@@ -4479,12 +5048,1173 @@ describe("native recording scene sequencing (fake clients)", () => {
     expect(result.segments[0]?.camera_path?.preroll_ms).toBe(cp.CAMERA_PATH_PREROLL_MS);
     expect(result.cleanupErrors).toContain("village_plains: camera/stop after segment: HTTP 500: stop broke");
   });
+
+  test("recordScenes uses time_set and fires sound cues only after startCap, during the hold", async () => {
+    const clock = fakeClock();
+    const events: string[] = [];
+    let statusCalls = 0;
+    const control = cp.adaptNativeControl(
+      new FakeNativeControl(async (line) => {
+        events.push(`control:${line}`);
+        if (line === "mobs 100000") return { near: [{ id: 1, kind: "cow", pos: [1, 70, 0] }] };
+        if (line === "studio record status") {
+          statusCalls += 1;
+          return { elapsed_ms: statusCalls === 1 ? 1000 : 6000 };
+        }
+        return { ok: true };
+      }),
+    );
+    // Deliberately unsorted cues: execution must sort by at_ms.
+    const shot = baseShot({
+      scene_id: "village_plains",
+      record_seconds: 5,
+      tick_rate: 20,
+      time_set: 6000,
+      sound_events: [
+        { at_ms: 900, sound: "minecraft:block.bell.use", source: "master", volume: 1, min_volume: 0.7 },
+        { at_ms: 0, sound: "minecraft:music.overworld.meadow", source: "music", volume: 1, min_volume: 0.35 },
+      ],
+    });
+    const result = await cp.recordScenes(nativeArgs(), [scene], new Map([["village_plains", shot]]), 8, {
+      control,
+      waitSceneReady: async (_s, log) => {
+        events.push("wait:village_plains");
+        log["loaded"] = { passed: true };
+      },
+      adminChecked: async (line) => {
+        events.push(`admin:${line}`);
+      },
+      modChecked: async (_method, reqPath, _body, label) => {
+        events.push(`mod:${label}:${reqPath}`);
+        return { ok: true };
+      },
+      modSoft: async (_method, reqPath, _body, _sink, label) => {
+        events.push(`soft:${label}:${reqPath}`);
+        return { ok: true };
+      },
+      stageEntities: async () => true,
+      killTagged: async () => ({ http_status: 200, success: true }),
+      recordStartedAt: clock.nowFn(),
+      nowFn: clock.nowFn,
+      sleepFn: async (ms: number) => {
+        events.push(`sleep:${ms}`);
+        clock.advance(ms);
+      },
+    });
+    expect(result.segments).toHaveLength(1);
+    expect(result.sceneLogs[0]?.["time_set"]).toBe(6000);
+    expect(result.sceneLogs[0]?.["time_command"]).toBe("time set 6000");
+    expect(events).toContain("admin:time set 6000");
+    expect(events).not.toContain("admin:time set day");
+    const musicCommand = "admin:playsound minecraft:music.overworld.meadow music CameraBot 0 70 0 1 1 0.35";
+    const bellCommand = "admin:playsound minecraft:block.bell.use master CameraBot 0 70 0 1 1 0.7";
+    const stopCommand = "admin:stopsound CameraBot music";
+    expect(events).toContain(musicCommand);
+    expect(events).toContain(bellCommand);
+    expect(events).toContain(stopCommand);
+    const firstStatus = events.indexOf("control:studio record status");
+    const secondStatus = events.indexOf("control:studio record status", firstStatus + 1);
+    const musicIndex = events.indexOf(musicCommand);
+    const bellIndex = events.indexOf(bellCommand);
+    const stopIndex = events.indexOf(stopCommand);
+    // Both cues and the automatic music stop run after startCap
+    // (first status) and before endCap (second status), in at_ms
+    // order, using the scene center as pos.
+    expect(musicIndex).toBeGreaterThan(firstStatus);
+    expect(bellIndex).toBeGreaterThan(musicIndex);
+    expect(bellIndex).toBeLessThan(secondStatus);
+    expect(stopIndex).toBeGreaterThan(bellIndex);
+    expect(stopIndex).toBeLessThan(secondStatus);
+    // The hold is chunked: 900ms to the accent, 3650ms more to the
+    // stopsound 250ms before the 4800ms hold end, then the remaining
+    // 250ms; no single 4800ms hold sleep.
+    expect(events.indexOf("sleep:900")).toBeGreaterThan(musicIndex);
+    expect(events.indexOf("sleep:900")).toBeLessThan(bellIndex);
+    expect(events.indexOf("sleep:3650")).toBeGreaterThan(bellIndex);
+    expect(events.indexOf("sleep:3650")).toBeLessThan(stopIndex);
+    expect(events.indexOf("sleep:250")).toBeGreaterThan(stopIndex);
+    expect(events.indexOf("sleep:250")).toBeLessThan(secondStatus);
+    expect(events).not.toContain(`sleep:${5000 - cp.CAMERA_PATH_PREROLL_MS}`);
+    // Cue commands/status are recorded in the scene log, including
+    // the automatic stopsound entry at 4550ms of the 4800ms hold.
+    const cueLog = result.sceneLogs[0]?.["sound_events"] as Array<Record<string, unknown>>;
+    expect(cueLog.map((entry) => [entry["at_ms"], entry["status"]])).toEqual([
+      [0, "ok"],
+      [900, "ok"],
+      [4550, "ok"],
+    ]);
+    expect(cueLog[0]?.["command"]).toBe("playsound minecraft:music.overworld.meadow music CameraBot 0 70 0 1 1 0.35");
+    expect(cueLog[1]?.["command"]).toBe("playsound minecraft:block.bell.use master CameraBot 0 70 0 1 1 0.7");
+    expect(cueLog[2]?.["command"]).toBe("stopsound CameraBot music");
+    expect(result.sceneLogs[0]?.["sound_cues"]).toBe(result.sceneLogs[0]?.["sound_events"]);
+  });
+
+  test("recordScenes fails the scene clearly when a sound cue fails (path stopped, cue logged)", async () => {
+    const clock = fakeClock();
+    const events: string[] = [];
+    let capturedLog: Record<string, any> | undefined;
+    const control = cp.adaptNativeControl(
+      new FakeNativeControl(async (line) => {
+        events.push(`control:${line}`);
+        if (line === "mobs 100000") return { near: [{ id: 1, kind: "cow", pos: [1, 70, 0] }] };
+        if (line === "studio record status") return { elapsed_ms: 1000 };
+        return { ok: true };
+      }),
+    );
+    const shot = baseShot({
+      scene_id: "village_plains",
+      record_seconds: 5,
+      tick_rate: 20,
+      sound_events: [{ at_ms: 0, sound: "minecraft:block.bell.use", source: "master", volume: 1, min_volume: 0.7 }],
+    });
+    await expect(
+      cp.recordScenes(nativeArgs(), [scene], new Map([["village_plains", shot]]), 8, {
+        control,
+        waitSceneReady: async (_s, log) => {
+          capturedLog = log as Record<string, any>;
+          log["loaded"] = { passed: true };
+        },
+        adminChecked: async (line) => {
+          events.push(`admin:${line}`);
+          if (line.startsWith("playsound")) throw new Error("admin playsound boom");
+        },
+        modChecked: async (_method, reqPath, _body, label) => {
+          events.push(`mod:${label}:${reqPath}`);
+          return { ok: true };
+        },
+        modSoft: async (_method, reqPath, _body, _sink, label) => {
+          events.push(`soft:${label}:${reqPath}`);
+          return { ok: true };
+        },
+        stageEntities: async () => true,
+        killTagged: async () => ({ http_status: 200, success: true }),
+        recordStartedAt: 0,
+        nowFn: clock.nowFn,
+        sleepFn: async (ms: number) => {
+          events.push(`sleep:${ms}`);
+          clock.advance(ms);
+        },
+      }),
+    ).rejects.toThrow(/sound cue failed for scene 'village_plains'.*playsound minecraft:block\.bell\.use.*admin playsound boom/s);
+    // The failed cue is logged in the scene log and the started path
+    // is stopped by the error cleanup instead of leaking onward.
+    const cueLog = capturedLog?.["sound_events"] as Array<Record<string, unknown>>;
+    expect(cueLog).toHaveLength(1);
+    expect(cueLog[0]?.["status"]).toBe("failed");
+    expect(cueLog[0]?.["command"]).toBe("playsound minecraft:block.bell.use master CameraBot 0 70 0 1 1 0.7");
+    expect(cueLog[0]?.["error"]).toContain("admin playsound boom");
+    expect(events).toContain("soft:camera/stop error cleanup:/v1/camera/stop");
+    const cueIndex = events.findIndex((e) => e.startsWith("admin:playsound"));
+    const firstStatus = events.indexOf("control:studio record status");
+    expect(cueIndex).toBeGreaterThan(firstStatus);
+  });
 });
 
 describe("error-helper sanity", () => {
   test("answerIsError shapes used by the segment wrapper", () => {
     expect(answerIsError({ error: "x" })).toBe(true);
     expect(answerIsError({ ok: true })).toBe(false);
+    expect(answerIsError({ active: true, elapsed_ms: 1415, error: null, ok: true })).toBe(false);
+    expect(answerIsError({ error: "" })).toBe(false);
+    expect(answerIsError({ ok: false, error: null })).toBe(true);
+  });
+});
+
+describe("opt-in audio: CLI parsing & validation", () => {
+  const FULL = [
+    "--server", "HOST:25565",
+    "--server-api", "/srv/.horizon/api.json",
+    "--web-root", "/web",
+    "--resources", "/res.zip",
+    "--horizon-client", "/bin/horizon-client",
+    "--horizon-resources", "/bin/26.3",
+    "--out-dir", "/tmp/cinematic-video",
+    "--fps", "8",
+    "--width", "640",
+    "--height", "360",
+  ];
+
+  test("audio defaults off with a 160k bitrate default and no source", () => {
+    const args = cp.parseCinematicVideoArgs(FULL);
+    expect(args.audio).toBe(false);
+    expect(args.audioEnabled).toBe(false);
+    expect(args.audioSource).toBeUndefined();
+    expect(args.audioBitrate).toBe("160k");
+    expect(cp.DEFAULT_AUDIO_BITRATE).toBe("160k");
+    expect(cp.DEFAULT_AUDIO_ENABLED).toBe(false);
+    expect(cp.CINEMATIC_VIDEO_USAGE).toContain("[--audio]");
+    expect(cp.CINEMATIC_VIDEO_USAGE).toContain("[--audio-source SOURCE]");
+    const noAudio = cp.parseCinematicVideoArgs([...FULL, "--no-audio"]);
+    expect(noAudio.audioEnabled).toBe(false);
+  });
+
+  test("--audio with pose export enables capture with source/bitrate options", () => {
+    const args = cp.parseCinematicVideoArgs([
+      ...FULL, "--audio", "--export-camera", "pose",
+      "--audio-source", "devin_output.monitor", "--audio-bitrate", "128k",
+    ]);
+    expect(args.audio).toBe(true);
+    expect(args.audioEnabled).toBe(true);
+    expect(args.audioSource).toBe("devin_output.monitor");
+    expect(args.audioBitrate).toBe("128k");
+    // Bitrate spellings normalize to kbps.
+    expect(cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "pose", "--audio-bitrate", "160"]).audioBitrate).toBe("160k");
+    expect(cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "pose", "--audio-bitrate=192kbps"]).audioBitrate).toBe("192k");
+    expect(cp.validateAudioBitrate(96)).toBe("96k");
+    expect(cp.normalizeAudioBitrate).toBe(cp.validateAudioBitrate);
+  });
+
+  test("audio conflicts and invalid values are early usage errors", () => {
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--no-audio", "--export-camera", "pose"]))
+      .toThrow(/--audio and --no-audio cannot be combined/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio-source", "devin_output.monitor"]))
+      .toThrow(/--audio-source requires --audio/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio-bitrate", "128k"]))
+      .toThrow(/--audio-bitrate requires --audio/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--no-audio", "--audio-source", "x.monitor"]))
+      .toThrow(/--audio-source requires --audio/);
+    for (const bad of ["0k", "999k", "abc", "160.5k", "-5"]) {
+      expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "pose", "--audio-bitrate", bad]))
+        .toThrow(/--audio-bitrate/);
+    }
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "pose", "--audio-source", "bad source"]))
+      .toThrow(/--audio-source/);
+    expect(() => cp.validateAudioSource("")).toThrow(/--audio-source/);
+    expect(() => cp.validateAudioSource("has space")).toThrow(/--audio-source/);
+  });
+
+  test("--audio is rejected in replay mode (default and explicit) and with --record-only", () => {
+    // Default export camera is replay, so bare --audio must fail clearly.
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio"]))
+      .toThrow(/--audio requires --export-camera pose.*replay-mode audio capture is unsupported/s);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "replay"]))
+      .toThrow(/--audio requires --export-camera pose/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--export-camera", "pose", "--record-only"]))
+      .toThrow(/--audio cannot be combined with --record-only/);
+    expect(() => cp.validateAudioExportOptions({ audioEnabled: true, exportCamera: "replay" }))
+      .toThrow(/--export-camera pose/);
+    expect(cp.validateAudioExportOptions({ audioEnabled: true, exportCamera: "pose" }))
+      .toEqual({ enabled: true, source: undefined, bitrate: "160k" });
+  });
+});
+
+describe("opt-in audio: source resolution & PULSE_SERVER resolver", () => {
+  test("pactl output parsing falls back to devin_output.monitor", () => {
+    expect(cp.DEFAULT_AUDIO_SOURCE_FALLBACK).toBe("devin_output.monitor");
+    expect(cp.audioSourceFromPactlOutput("  alsa_output.pci.monitor\n")).toBe("alsa_output.pci.monitor");
+    expect(cp.audioSourceFromPactlOutput("")).toBe("devin_output.monitor");
+    expect(cp.audioSourceFromPactlOutput(undefined)).toBe("devin_output.monitor");
+    expect(cp.audioSourceFromPactlOutput("two words")).toBe("devin_output.monitor");
+    expect(cp.audioSourceFromPactlOutput("", "custom.monitor")).toBe("custom.monitor");
+  });
+
+  test("resolveAudioSource: explicit wins without pactl, pactl result next, fallback on failure", async () => {
+    let calls = 0;
+    const runner: cp.CommandRunnerFn = async () => {
+      calls += 1;
+      return { code: 0, stdout: "pactl.monitor\n", stderr: "" };
+    };
+    expect(await cp.resolveAudioSource({ audioSource: "explicit.monitor", runner })).toBe("explicit.monitor");
+    expect(calls).toBe(0);
+    expect(await cp.resolveAudioSource({ runner })).toBe("pactl.monitor");
+    expect(calls).toBe(1);
+    const failing: cp.CommandRunnerFn = async () => {
+      throw new Error("spawn pactl ENOENT");
+    };
+    expect(await cp.resolveAudioSource({ runner: failing })).toBe("devin_output.monitor");
+    const badCode: cp.CommandRunnerFn = async () => ({ code: 1, stdout: "", stderr: "no" });
+    expect(await cp.resolveAudioSource({ runner: badCode })).toBe("devin_output.monitor");
+    expect(await cp.resolveAudioSource("direct.monitor")).toBe("direct.monitor");
+  });
+
+  test("PULSE_SERVER env/explicit wins; runtime symlinks prefer the first existing native socket", () => {
+    expect(cp.resolvePulseServer({ env: { PULSE_SERVER: "/tmp/pulse-x/native", HOME: "/h" } })).toBe("/tmp/pulse-x/native");
+    expect(
+      cp.resolvePulseServer({ pulseServer: " /explicit/native ", env: { PULSE_SERVER: "/env/native" } }),
+    ).toBe("/explicit/native");
+    const links: Record<string, string> = {
+      "a-runtime": "/tmp/pulse-a",
+      "b-runtime": "/tmp/pulse-b",
+    };
+    const resolved = cp.resolvePulseServer({
+      env: { HOME: "/home/tester" },
+      readdirFn: () => ["b-runtime", "notes.txt", "a-runtime"],
+      readlinkFn: (link) => links[link.split("/").pop() as string] as string,
+      existsFn: (candidate) => candidate === "/tmp/pulse-b/native",
+    });
+    // Sorted: a-runtime is tried first but its socket is missing, so b wins.
+    expect(resolved).toBe("/tmp/pulse-b/native");
+    // Nothing exists -> undefined (never a dead socket), unless XDG runtime exists.
+    expect(
+      cp.resolvePulseServer({
+        env: { HOME: "/home/tester" },
+        readdirFn: () => ["a-runtime"],
+        readlinkFn: () => "/tmp/pulse-a",
+        existsFn: () => false,
+      }),
+    ).toBeUndefined();
+    expect(
+      cp.resolvePulseServer({
+        env: { HOME: "/home/tester", XDG_RUNTIME_DIR: "/run/user/1000" },
+        readdirFn: () => [],
+        existsFn: (candidate) => candidate === "/run/user/1000/pulse/native",
+      }),
+    ).toBe("/run/user/1000/pulse/native");
+    // A target already ending in /native is used as-is.
+    expect(
+      cp.resolvePulseServer({
+        env: { HOME: "/home/tester" },
+        readdirFn: () => ["x-runtime"],
+        readlinkFn: () => "/tmp/pulse-x/native",
+        existsFn: () => true,
+      }),
+    ).toBe("/tmp/pulse-x/native");
+    expect(cp.resolvePulseServerFromEnv).toBe(cp.resolvePulseServer);
+  });
+
+  test("PULSE_SERVER resolves through a real ~/.config/pulse/*-runtime symlink", () => {
+    const home = mkdtempSync(path.join(tmpdir(), "cinevid-home-"));
+    const pulseTarget = mkdtempSync(path.join(tmpdir(), "pulse-"));
+    try {
+      writeFileSync(path.join(pulseTarget, "native"), "socket-placeholder");
+      mkdirSync(path.join(home, ".config", "pulse"), { recursive: true });
+      symlinkSync(pulseTarget, path.join(home, ".config", "pulse", "abc123-runtime"));
+      expect(cp.resolvePulseServer({ env: { HOME: home } })).toBe(path.join(pulseTarget, "native"));
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      rmSync(pulseTarget, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("opt-in audio: native client launch env", () => {
+  const base = {
+    binary: "/bin/horizon-client",
+    gameDir: "/scratch/game",
+    homeDir: "/scratch/home",
+    resourcesDir: "/res/26.3",
+    socketPath: "/scratch/control.sock",
+  };
+
+  test("audio enabled: HORIZON_AUDIO=1, HORIZON_NO_AUDIO removed, PULSE_SERVER preserved/resolved", () => {
+    const preserved = cp.buildNativeClientCommand({
+      ...base,
+      audio: true,
+      baseEnv: { HOME: "/real/home", HORIZON_NO_AUDIO: "1", PULSE_SERVER: "/tmp/pulse-keep/native" },
+    });
+    expect(preserved.env["HORIZON_AUDIO"]).toBe("1");
+    expect(preserved.env["HORIZON_NO_AUDIO"]).toBeUndefined();
+    expect(preserved.env["PULSE_SERVER"]).toBe("/tmp/pulse-keep/native");
+    // Isolation env is preserved alongside the audio env.
+    expect(preserved.env["HOME"]).toBe("/real/home");
+    expect(preserved.env["HORIZON_HOME"]).toBe("/scratch/home");
+    expect(preserved.env["XDG_CONFIG_HOME"]).toBe("/scratch/xdg-config");
+
+    // Resolver runs from the caller's original HOME even though the
+    // launch overrides XDG_CONFIG_HOME with the scratch dir.
+    const home = mkdtempSync(path.join(tmpdir(), "cinevid-home-"));
+    const pulseTarget = mkdtempSync(path.join(tmpdir(), "pulse-"));
+    try {
+      writeFileSync(path.join(pulseTarget, "native"), "socket-placeholder");
+      mkdirSync(path.join(home, ".config", "pulse"), { recursive: true });
+      symlinkSync(pulseTarget, path.join(home, ".config", "pulse", "hash-runtime"));
+      const resolvedLaunch = cp.buildNativeClientCommand({
+        ...base,
+        audioEnabled: true,
+        baseEnv: { HOME: home, HORIZON_NO_AUDIO: "1" },
+      });
+      expect(resolvedLaunch.env["HORIZON_AUDIO"]).toBe("1");
+      expect(resolvedLaunch.env["HORIZON_NO_AUDIO"]).toBeUndefined();
+      expect(resolvedLaunch.env["PULSE_SERVER"]).toBe(path.join(pulseTarget, "native"));
+      expect(resolvedLaunch.env["XDG_CONFIG_HOME"]).toBe("/scratch/xdg-config");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      rmSync(pulseTarget, { recursive: true, force: true });
+    }
+  });
+
+  test("audio disabled (default): legacy HORIZON_NO_AUDIO=1 and no HORIZON_AUDIO", () => {
+    const launch = cp.buildNativeClientCommand({
+      ...base,
+      baseEnv: { HOME: "/real/home", HORIZON_AUDIO: "1", HORIZON_NO_AUDIO: "0" },
+    });
+    expect(launch.env["HORIZON_NO_AUDIO"]).toBe("1");
+    expect(launch.env["HORIZON_AUDIO"]).toBeUndefined();
+    const explicit = cp.buildNativeClientCommand({ ...base, audio: false, baseEnv: { HOME: "/real/home" } });
+    expect(explicit.env["HORIZON_NO_AUDIO"]).toBe("1");
+  });
+});
+
+describe("opt-in audio: tempo/alignment math (pure)", () => {
+  test("atempo chains stay within [0.5, 2] per filter and multiply to the tempo", () => {
+    expect(cp.atempoChainForTempo(1)).toEqual(["atempo=1"]);
+    expect(cp.atempoChainForTempo(1.05)).toEqual(["atempo=1.05"]);
+    expect(cp.atempoChainForTempo(0.5)).toEqual(["atempo=0.5"]);
+    expect(cp.atempoChainForTempo(2)).toEqual(["atempo=2"]);
+    expect(cp.atempoChainForTempo(4)).toEqual(["atempo=2", "atempo=2"]);
+    expect(cp.atempoChainForTempo(0.25)).toEqual(["atempo=0.5", "atempo=0.5"]);
+    expect(cp.atempoChainForTempo(0.4)).toEqual(["atempo=0.5", "atempo=0.8"]);
+    for (const tempo of [0.03, 0.37, 1.5, 3.7, 12.5, 99]) {
+      const chain = cp.atempoChainForTempo(tempo);
+      const product = chain.reduce((acc, entry) => acc * Number(entry.replace("atempo=", "")), 1);
+      expect(product).toBeCloseTo(tempo, 4);
+      for (const entry of chain) {
+        const factor = Number(entry.replace("atempo=", ""));
+        expect(factor).toBeGreaterThanOrEqual(0.5);
+        expect(factor).toBeLessThanOrEqual(2);
+      }
+    }
+    expect(cp.buildAtempoFilter(4)).toBe("atempo=2,atempo=2");
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => cp.atempoChainForTempo(bad)).toThrow(/tempo/);
+    }
+    expect(() => cp.atempoChainForTempo(1000)).toThrow(/tempo.*outside/);
+    expect(cp.atempoFiltersForTempo).toBe(cp.atempoChainForTempo);
+  });
+
+  test("alignment trims from the first kept step to the last kept step and tempos to frames/fps", () => {
+    const steps = Array.from({ length: 6 }, (_, i) => ({
+      index: i,
+      beforeMs: 1000 + i * 200,
+      afterMs: 1000 + i * 200 + 50,
+    }));
+    // warmup 2 + trim 1 -> first kept is step 3 (before 1600ms);
+    // 2 kept frames -> last is step 4 (after 1850ms). Capture start
+    // 1000ms, so the window is 0.6s..0.85s = 0.25s == 2 frames at 8fps.
+    const aligned = cp.computeAudioAlignment({
+      captureStartedAtMs: 1000,
+      stepTimestamps: steps,
+      warmupFrames: 2,
+      trimStartFrames: 1,
+      framesFound: 2,
+      fps: 8,
+    });
+    expect(aligned.firstKeptFrameIndex).toBe(3);
+    expect(aligned.first_kept_frame_index).toBe(3);
+    expect(aligned.lastFrameIndex).toBe(4);
+    expect(aligned.trimStartSec).toBeCloseTo(0.6, 9);
+    expect(aligned.trimEndSec).toBeCloseTo(0.85, 9);
+    expect(aligned.capturedDurationSec).toBeCloseTo(0.25, 9);
+    expect(aligned.targetDurationSec).toBeCloseTo(0.25, 9);
+    expect(aligned.videoDurationSec).toBeCloseTo(0.25, 9);
+    expect(aligned.tempo).toBeCloseTo(1, 9);
+    expect(aligned.atempoChain).toEqual(["atempo=1"]);
+
+    // 4 kept frames would need step index 6, but only 6 steps
+    // (indices 0..5) were recorded: alignment fails clearly.
+    expect(() =>
+      cp.computeAudioAlignment({
+        captureStartedAtMs: 1000,
+        stepTimestamps: steps,
+        warmupFrames: 2,
+        trimStartFrames: 1,
+        framesFound: 4,
+        fps: 8,
+      }),
+    ).toThrow(/needs step timestamps/);
+  });
+
+  test("alignment tempo reflects captured-vs-video duration and fails clearly on bad inputs", () => {
+    const steps = Array.from({ length: 6 }, (_, i) => ({
+      index: i,
+      beforeMs: 1000 + i * 300,
+      afterMs: 1000 + i * 300 + 60,
+    }));
+    // First kept step 3 at 1900ms (trim 0.9s), last kept (3 frames)
+    // step 5 after 2560ms (trim end 1.56s): captured 0.66s onto
+    // 3/8=0.375s of video -> tempo 1.76.
+    const aligned = cp.computeAudioAlignment({
+      captureStartedAtMs: 1000,
+      stepTimestamps: steps,
+      warmupFrames: 2,
+      trimStartFrames: 1,
+      framesFound: 3,
+      fps: 8,
+    });
+    expect(aligned.capturedDurationSec).toBeCloseTo(0.66, 9);
+    expect(aligned.targetDurationSec).toBeCloseTo(0.375, 9);
+    expect(aligned.tempo).toBeCloseTo(1.76, 9);
+    expect(aligned.atempoFilter).toBe("atempo=1.76");
+    expect(() =>
+      cp.computeAudioAlignment({
+        captureStartedAtMs: 1000, stepTimestamps: steps, warmupFrames: 2, trimStartFrames: 1, framesFound: 4, fps: 8,
+      }),
+    ).toThrow(/needs step timestamps/);
+    expect(() =>
+      cp.computeAudioAlignment({
+        captureStartedAtMs: 1000, stepTimestamps: steps, warmupFrames: 0, trimStartFrames: 0, framesFound: 0, fps: 8,
+      }),
+    ).toThrow(/framesFound/);
+    expect(() =>
+      cp.computeAudioAlignment({
+        captureStartedAtMs: 1000, stepTimestamps: steps, warmupFrames: 0, trimStartFrames: 0, framesFound: 1, fps: 0,
+      }),
+    ).toThrow(/fps/);
+    expect(cp.computeAudioTrim).toBe(cp.computeAudioAlignment);
+  });
+});
+
+describe("opt-in audio: ffmpeg argv construction", () => {
+  test("capture args are raw s16le PulseAudio, spawned argv (no shell)", () => {
+    expect(
+      cp.buildAudioCaptureArgs({ ffmpegPath: "ffmpeg", source: "devin_output.monitor", rawPath: "/out/audio/segment-000-village.raw" }),
+    ).toEqual([
+      "ffmpeg", "-y", "-f", "pulse", "-i", "devin_output.monitor",
+      "-f", "s16le", "-ac", "2", "-ar", "44100", "/out/audio/segment-000-village.raw",
+    ]);
+    expect(() => cp.buildAudioCaptureArgs({ ffmpegPath: "ffmpeg", source: "bad source", rawPath: "/x.raw" }))
+      .toThrow(/--audio-source/);
+    expect(cp.buildPulseAudioCaptureArgs).toBe(cp.buildAudioCaptureArgs);
+  });
+
+  test("segment processing args trim/tempo/resample to wav", () => {
+    const argv = cp.buildAudioSegmentProcessingArgs({
+      ffmpegPath: "ffmpeg",
+      rawPath: "/out/audio/segment-000-village.raw",
+      outPath: "/out/audio/segment-000-village.wav",
+      alignment: { trimStartSec: 0.6, trimEndSec: 0.85, tempo: 1 },
+    });
+    expect(argv).toEqual([
+      "ffmpeg", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2",
+      "-i", "/out/audio/segment-000-village.raw",
+      "-af", "atrim=start=0.6:end=0.85,asetpts=PTS-STARTPTS,aresample=44100,atempo=1,aresample=44100",
+      "-c:a", "pcm_s16le", "/out/audio/segment-000-village.wav",
+    ]);
+    const fast = cp.buildAudioSegmentProcessingArgs({
+      ffmpegPath: "ffmpeg", rawPath: "/r.raw", outPath: "/o.wav",
+      alignment: { trimStartSec: 0, trimEndSec: 4, tempo: 4 },
+    });
+    expect(fast).toContain("atrim=start=0:end=4,asetpts=PTS-STARTPTS,aresample=44100,atempo=2,atempo=2,aresample=44100");
+  });
+
+  test("concat args chain per-segment wavs in order", () => {
+    expect(cp.buildAudioConcatArgs({ ffmpegPath: "ffmpeg", inputs: ["/a.wav"], outPath: "/combined.wav" }))
+      .toEqual(["ffmpeg", "-y", "-i", "/a.wav", "-c:a", "pcm_s16le", "/combined.wav"]);
+    expect(cp.buildAudioConcatArgs({ ffmpegPath: "ffmpeg", inputs: ["/a.wav", "/b.wav", "/c.wav"], outPath: "/combined.wav" }))
+      .toEqual([
+        "ffmpeg", "-y", "-i", "/a.wav", "-i", "/b.wav", "-i", "/c.wav",
+        "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[aout]",
+        "-map", "[aout]", "-c:a", "pcm_s16le", "/combined.wav",
+      ]);
+    expect(() => cp.buildAudioConcatArgs({ ffmpegPath: "ffmpeg", inputs: [], outPath: "/c.wav" })).toThrow(/at least one/);
+  });
+
+  test("encode args with audio map 0:v/1:a as AAC; without audio argv is unchanged", () => {
+    expect(
+      cp.buildFfmpegEncodeArgs({ ffmpegPath: "ffmpeg", fps: 8, pattern: "/seq/frame-%06d.png", crf: 21, outPath: "/out/cinematic.mp4" }),
+    ).toEqual([
+      "ffmpeg", "-y", "-framerate", "8", "-i", "/seq/frame-%06d.png",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "21", "-r", "8", "/out/cinematic.mp4",
+    ]);
+    expect(
+      cp.buildFfmpegEncodeArgs({
+        ffmpegPath: "ffmpeg", fps: 8, pattern: "/seq/frame-%06d.png", crf: 21,
+        outPath: "/out/cinematic.mp4", audioPath: "/out/audio/combined.wav",
+      }),
+    ).toEqual([
+      "ffmpeg", "-y", "-framerate", "8", "-i", "/seq/frame-%06d.png", "-i", "/out/audio/combined.wav",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "21", "-r", "8",
+      "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "160k", "/out/cinematic.mp4",
+    ]);
+    expect(() =>
+      cp.buildFfmpegEncodeArgs({
+        ffmpegPath: "ffmpeg", fps: 8, pattern: "/s.png", crf: 18, outPath: "/o.mp4", audioPath: "/a.wav", audioBitrate: "999k",
+      }),
+    ).toThrow(/--audio-bitrate/);
+    expect(() =>
+      cp.buildFfmpegEncodeArgs({
+        ffmpegPath: "ffmpeg", fps: 8, pattern: "/s.png", crf: 18, outPath: "/o.mp4", audioPath: "  ",
+      }),
+    ).toThrow(/audio path/);
+  });
+
+  test("raw PCM peak analysis reads s16le slices", () => {
+    const samples = [0, 16384, -32768, 8192];
+    const buffer = Buffer.alloc(samples.length * 2);
+    samples.forEach((value, i) => buffer.writeInt16LE(value, i * 2));
+    const all = cp.analyzeRawS16lePeak(buffer);
+    expect(all.peak).toBe(1);
+    expect(all.peak_dbfs).toBe(0);
+    expect(all.samples).toBe(4);
+    const slice = cp.analyzeRawS16lePeak(buffer, { offsetBytes: 6, byteLength: 2 });
+    expect(slice.peak).toBeCloseTo(8192 / 32768, 9);
+    const silent = cp.analyzeRawS16lePeak(Buffer.alloc(8));
+    expect(silent.peak).toBe(0);
+    expect(silent.peak_dbfs).toBeNull();
+    expect(cp.computeRawPcmPeak).toBe(cp.analyzeRawS16lePeak);
+  });
+});
+
+describe("opt-in audio: segment processing with a fake runner", () => {
+  function pcmBuffer(values: number[]): Buffer {
+    const buffer = Buffer.alloc(values.length * 2);
+    values.forEach((value, i) => buffer.writeInt16LE(value, i * 2));
+    return buffer;
+  }
+
+  test("processAudioSegments trims, measures peaks (silent segment warns), and concatenates", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-proc-"));
+    try {
+      const rawA = path.join(dir, "segment-000-a.raw");
+      const rawB = path.join(dir, "segment-001-b.raw");
+      writeFileSync(rawA, pcmBuffer([0, 12000, -12000, 6000]));
+      writeFileSync(rawB, pcmBuffer([0, 0, 0, 0]));
+      const steps = [
+        { index: 0, beforeMs: 0, afterMs: 250 },
+        { index: 1, beforeMs: 250, afterMs: 500 },
+      ];
+      const alignment = cp.computeAudioAlignment({
+        captureStartedAtMs: 0, stepTimestamps: steps, warmupFrames: 0, trimStartFrames: 0, framesFound: 2, fps: 8,
+      });
+      const calls: string[][] = [];
+      const runner: cp.CommandRunnerFn = async (cmd) => {
+        calls.push([...cmd]);
+        writeFileSync(cmd[cmd.length - 1] as string, "wav-bytes");
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      const combined = path.join(dir, "combined.wav");
+      const outcome = await cp.processAudioSegments(runner, {
+        ffmpegPath: "ffmpeg",
+        segments: [
+          {
+            sceneId: "a", segmentIndex: 0, source: "devin_output.monitor",
+            rawPath: rawA, processedPath: path.join(dir, "segment-000-a.wav"), alignment,
+          },
+          {
+            sceneId: "b", segmentIndex: 1, source: "devin_output.monitor",
+            rawPath: rawB, processedPath: path.join(dir, "segment-001-b.wav"), alignment,
+          },
+        ],
+        combinedPath: combined,
+      });
+      expect(calls).toHaveLength(3);
+      expect((calls[2] ?? []).join(" ")).toContain("concat=n=2:v=0:a=1[aout]");
+      expect(outcome.enabled).toBe(true);
+      expect(outcome.source).toBe("devin_output.monitor");
+      expect(outcome.bitrate).toBe("160k");
+      expect(outcome.combined_path).toBe(combined);
+      expect(outcome.final_audio_path).toBe(combined);
+      expect(outcome.duration_sec).toBeCloseTo(0.5, 9);
+      expect(outcome.segments[0]?.peak).toBeGreaterThan(0);
+      expect(outcome.segments[1]?.peak).toBe(0);
+      expect(outcome.segments[1]?.warnings.join(" ")).toMatch(/silent audio.*horizon-prepare sounds/s);
+      expect(outcome.warnings.join(" ")).toMatch(/silent/);
+      expect(outcome.raw_files).toEqual([rawA, rawB]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("processAudioSegments fails clearly on ffmpeg errors and missing alignment", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-proc-"));
+    try {
+      const raw = path.join(dir, "segment-000-a.raw");
+      writeFileSync(raw, pcmBuffer([100, 200]));
+      const alignment = cp.computeAudioAlignment({
+        captureStartedAtMs: 0,
+        stepTimestamps: [{ index: 0, beforeMs: 0, afterMs: 125 }],
+        warmupFrames: 0, trimStartFrames: 0, framesFound: 1, fps: 8,
+      });
+      const badRunner: cp.CommandRunnerFn = async () => ({ code: 2, stdout: "", stderr: "boom processing" });
+      await expect(
+        cp.processAudioSegments(badRunner, {
+          ffmpegPath: "ffmpeg",
+          segments: [{ sceneId: "a", segmentIndex: 0, source: "s.monitor", rawPath: raw, processedPath: path.join(dir, "a.wav"), alignment }],
+          combinedPath: path.join(dir, "combined.wav"),
+        }),
+      ).rejects.toThrow(/audio processing failed.*boom processing/s);
+      await expect(
+        cp.processAudioSegments(badRunner, {
+          ffmpegPath: "ffmpeg",
+          segments: [{
+            sceneId: "a", segmentIndex: 0, source: "s.monitor", rawPath: raw,
+            processedPath: path.join(dir, "a.wav"),
+            alignment: undefined as unknown as cp.AudioAlignment,
+          }],
+          combinedPath: path.join(dir, "combined.wav"),
+        }),
+      ).rejects.toThrow(/alignment is missing/);
+      await expect(
+        cp.processAudioSegments(badRunner, { ffmpegPath: "ffmpeg", segments: [], combinedPath: path.join(dir, "c.wav") }),
+      ).rejects.toThrow(/at least one captured segment/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("opt-in audio: PulseAudioCapture wrapper (fake spawn)", () => {
+  function fakeProc(onKill?: (proc: EventEmitter) => void) {
+    const proc = new EventEmitter() as EventEmitter & {
+      pid: number;
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+      killedWith: string | null;
+    };
+    proc.pid = 4242;
+    proc.stdout = new EventEmitter();
+    proc.stderr = new EventEmitter();
+    proc.killedWith = null;
+    (proc as unknown as { kill: (signal: string) => boolean }).kill = (signal: string) => {
+      proc.killedWith = signal;
+      setTimeout(() => proc.emit("exit", null), 0);
+      onKill?.(proc);
+      return true;
+    };
+    return proc;
+  }
+
+  test("stop() terminates, reports bytes from the raw file, and never uses a shell", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
+    try {
+      const rawPath = path.join(dir, "segment-000-a.raw");
+      writeFileSync(rawPath, Buffer.alloc(1764));
+      const proc = fakeProc();
+      let seenCmd: string[] = [];
+      const capture = await cp.startPulseAudioCapture({
+        ffmpegPath: "ffmpeg",
+        source: "devin_output.monitor",
+        rawPath,
+        startupGraceMs: 0,
+        nowFn: () => 5000,
+        spawnFn: (cmd) => {
+          seenCmd = [...cmd];
+          return proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>;
+        },
+      });
+      expect(seenCmd).toEqual([
+        "ffmpeg", "-y", "-f", "pulse", "-i", "devin_output.monitor",
+        "-f", "s16le", "-ac", "2", "-ar", "44100", rawPath,
+      ]);
+      expect(capture.startedAtMs).toBe(5000);
+      const stopped = await capture.stop();
+      expect(proc.killedWith).toBe("SIGTERM");
+      expect(stopped.bytes).toBe(1764);
+      expect(stopped.rawPath).toBe(rawPath);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("stop() fails clearly when the capture produced no bytes", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
+    try {
+      const rawPath = path.join(dir, "segment-000-a.raw");
+      const proc = fakeProc();
+      const capture = new cp.PulseAudioCapture({
+        ffmpegPath: "ffmpeg",
+        source: "devin_output.monitor",
+        rawPath,
+        nowFn: () => 1000,
+        spawnFn: () =>
+          proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>,
+      });
+      await expect(capture.stop()).rejects.toThrow(/produced no bytes.*devin_output\.monitor/s);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("startup failure (ffmpeg exits during the grace window) fails the start", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-cap-"));
+    try {
+      const proc = fakeProc();
+      proc.stderr.emit("data", Buffer.from("Connection refused"));
+      await expect(
+        cp.startPulseAudioCapture({
+          ffmpegPath: "ffmpeg",
+          source: "devin_output.monitor",
+          rawPath: path.join(dir, "x.raw"),
+          startupGraceMs: 30,
+          spawnFn: () => {
+            setTimeout(() => proc.emit("exit", 1), 0);
+            return proc as unknown as ReturnType<NonNullable<cp.AudioCaptureStartOptions["spawnFn"]>>;
+          },
+        }),
+      ).rejects.toThrow(/exited during startup/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("opt-in audio: exportSceneSegment capture integration (fake native client)", () => {
+  function audioSegmentInput(overrides: Partial<cp.ExportSegmentInput> = {}): cp.ExportSegmentInput {
+    return {
+      exportCamera: "pose",
+      warmupMs: 0,
+      sceneId: "test_scene",
+      segmentIndex: 0,
+      seekMs: 5000,
+      durationMs: 4000,
+      frames: 2,
+      fps: 8,
+      width: 640,
+      height: 360,
+      shot: baseShot(),
+      center: CENTER,
+      shotDefaults: { fov: 55, roll: 0 },
+      expectedPlayerPosition: [10, 80, 0],
+      replaySpeed: 1,
+      ...overrides,
+    };
+  }
+
+  function poseAudioClient(totalFrames: number, opts: { failExportStart?: boolean } = {}) {
+    const state = { started: false, stepped: 0, polls: 0 };
+    const client = new FakeNativeControl(async (line) => {
+      if (line.startsWith("export start")) {
+        if (opts.failExportStart) throw new Error("export start boom");
+        state.started = true;
+        state.stepped = 0;
+        state.polls = 0;
+        return { state: "held", held: true, queued: false };
+      }
+      if (line.startsWith("camera pose")) return { ok: true };
+      if (line === "export step 1") {
+        state.stepped += 1;
+        state.polls = 0;
+        return { ok: true };
+      }
+      if (line === "export status") {
+        if (!state.started) return { state: "idle" };
+        if (state.stepped === 0) return { state: "held", held: true, queued: false };
+        state.polls += 1;
+        if (state.polls === 1) {
+          return { state: "queued", queued: true, held: false, frames_done: state.stepped, frames_total: totalFrames };
+        }
+        if (state.stepped >= totalFrames) {
+          return { state: "idle", held: false, queued: false, frames_done: state.stepped, frames_total: totalFrames };
+        }
+        return { state: "held", held: true, queued: false, frames_done: state.stepped, frames_total: totalFrames };
+      }
+      if (line === "studio replay status") return { position_ms: 5000 };
+      if (line === "status") return WORLD_READY;
+      return { ok: true };
+    });
+    return { client, state };
+  }
+
+  function fakeAudioFactory(behavior: { bytes?: number; failStart?: boolean } = {}) {
+    const calls: Array<cp.AudioCaptureStartOptions & { ffmpegPath: string }> = [];
+    let stopCalls = 0;
+    const factory: cp.AudioCaptureFactory = async (opts) => {
+      calls.push(opts);
+      if (behavior.failStart) throw new Error("pulse boom");
+      const startedAtMs = opts.nowFn?.() ?? 0;
+      return {
+        rawPath: opts.rawPath,
+        source: opts.source,
+        startedAtMs,
+        stop: async () => {
+          stopCalls += 1;
+          const stoppedAtMs = opts.nowFn?.() ?? startedAtMs;
+          return {
+            rawPath: opts.rawPath,
+            raw_path: opts.rawPath,
+            source: opts.source,
+            startedAtMs,
+            started_at_ms: startedAtMs,
+            stoppedAtMs,
+            stopped_at_ms: stoppedAtMs,
+            bytes: behavior.bytes ?? 4096,
+          };
+        },
+      };
+    };
+    return { factory, calls, stopCalls: () => stopCalls };
+  }
+
+  test("pose mode captures around export start, timestamps each step, stops after drain, and aligns", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
+    try {
+      const clock = fakeClock();
+      const { client } = poseAudioClient(2);
+      const fake = fakeAudioFactory();
+      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        minWaitMs: 0,
+        pollMs: 10,
+        timeoutMs: 5000,
+        snapshotFrames: async () => new Set<string>(),
+        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
+        audio: true,
+        audioSource: "devin_output.monitor",
+        audioDir: dir,
+        ffmpegPath: "ffmpeg-custom",
+        pulseServer: "/tmp/pulse-test/native",
+        audioCaptureFactory: fake.factory,
+      });
+      expect(result.passed).toBe(true);
+      expect(result.error).toBeNull();
+      expect(fake.calls).toHaveLength(1);
+      expect(fake.stopCalls()).toBe(1);
+      const started = fake.calls[0] as cp.AudioCaptureStartOptions;
+      expect(started.ffmpegPath).toBe("ffmpeg-custom");
+      expect(started.source).toBe("devin_output.monitor");
+      expect(started.env?.["PULSE_SERVER"]).toBe("/tmp/pulse-test/native");
+      expect(started.env?.["HORIZON_NO_AUDIO"]).toBeUndefined();
+      expect(result.audio?.enabled).toBe(true);
+      expect(result.audio?.source).toBe("devin_output.monitor");
+      expect(result.audio?.raw_path).toBe(path.join(dir, "segment-000-test_scene.raw"));
+      expect(result.audio?.bytes).toBe(4096);
+      expect(result.audio?.step_timestamps).toHaveLength(2);
+      expect(result.audio?.step_timestamps.map((s) => s.index)).toEqual([0, 1]);
+      for (const step of result.audio?.step_timestamps ?? []) {
+        expect(step.afterMs).toBeGreaterThanOrEqual(step.beforeMs);
+      }
+      expect(result.audio?.alignment).toBeTruthy();
+      expect(result.audio?.alignment?.firstKeptFrameIndex).toBe(0);
+      expect(result.audio?.alignment?.framesFound).toBe(2);
+      expect(result.audio?.trim_start_sec).toBeCloseTo(result.audio?.alignment?.trimStartSec ?? -1, 9);
+      expect(result.audio?.tempo).toBeCloseTo(
+        (result.audio?.captured_duration_sec ?? 0) / (result.audio?.target_duration_sec ?? 1),
+        9,
+      );
+      expect(result.audio?.error).toBeNull();
+      // Recorder started before `export start` was sent.
+      const exportStartIndex = result.commands.findIndex((line) => line.startsWith("export start"));
+      expect(exportStartIndex).toBeGreaterThan(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("step timestamps use completion time (after the held/idle wait), including the final drained frame", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-ts-"));
+    try {
+      const clock = fakeClock();
+      const stepReturnTimes: number[] = [];
+      const completionTimes: number[] = [];
+      const state = { started: false, stepped: 0, polls: 0 };
+      const client = new FakeNativeControl(async (line) => {
+        if (line.startsWith("export start")) {
+          state.started = true;
+          state.stepped = 0;
+          state.polls = 0;
+          return { state: "held", held: true, queued: false };
+        }
+        if (line.startsWith("camera pose")) return { ok: true };
+        if (line === "export step 1") {
+          state.stepped += 1;
+          state.polls = 0;
+          // The step command returns as soon as the frame is queued.
+          stepReturnTimes.push(clock.nowFn());
+          return { ok: true };
+        }
+        if (line === "export status") {
+          if (!state.started) return { state: "idle" };
+          if (state.stepped === 0) return { state: "held", held: true, queued: false };
+          state.polls += 1;
+          if (state.polls === 1) {
+            // Frame rendering time passes while the harness waits:
+            // the clock jumps well past the step-return time before
+            // the next poll reports completion.
+            clock.advance(777);
+            return { state: "queued", queued: true, held: false, frames_done: state.stepped, frames_total: 2 };
+          }
+          if (state.polls === 2) completionTimes.push(clock.nowFn());
+          if (state.stepped >= 2) {
+            return { state: "idle", held: false, queued: false, frames_done: state.stepped, frames_total: 2 };
+          }
+          return { state: "held", held: true, queued: false, frames_done: state.stepped, frames_total: 2 };
+        }
+        if (line === "studio replay status") return { position_ms: 5000 };
+        if (line === "status") return WORLD_READY;
+        return { ok: true };
+      });
+      const fake = fakeAudioFactory();
+      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        minWaitMs: 0,
+        pollMs: 10,
+        timeoutMs: 5000,
+        snapshotFrames: async () => new Set<string>(),
+        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
+        audio: true,
+        audioSource: "devin_output.monitor",
+        audioDir: dir,
+        audioCaptureFactory: fake.factory,
+      });
+      expect(result.passed).toBe(true);
+      expect(stepReturnTimes).toHaveLength(2);
+      expect(completionTimes).toHaveLength(2);
+      const steps = result.audio?.step_timestamps ?? [];
+      expect(steps.map((s) => s.index)).toEqual([0, 1]);
+      for (let i = 0; i < steps.length; i += 1) {
+        const step = steps[i] as cp.AudioStepTimestamp;
+        // beforeMs is the step-issue time; afterMs is completion
+        // (held/idle poll after the 777ms render jump + poll sleep),
+        // strictly later than when `export step 1` merely queued.
+        expect(step.beforeMs).toBe(stepReturnTimes[i]);
+        expect(step.afterMs).toBeGreaterThan(stepReturnTimes[i] as number);
+        expect(step.afterMs).toBe(completionTimes[i]);
+      }
+      // The final drained frame is timestamped too (its afterMs is
+      // the idle-completion time, and alignment uses it as trim end).
+      expect(steps[1]?.afterMs).toBe(completionTimes[1]);
+      expect(result.audio?.trim_end_sec).toBeCloseTo(
+        ((completionTimes[1] as number) - (result.audio?.capture_started_at_ms ?? 0)) / 1000,
+        9,
+      );
+      // Poses/steps were still issued in order before each wait.
+      const poseCount = result.commands.filter((line) => line.startsWith("camera pose")).length;
+      expect(poseCount).toBe(2);
+      expect(result.commands.filter((line) => line === "export step 1")).toHaveLength(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("default (no --audio) never starts a capture and leaves result.audio absent", async () => {
+    const clock = fakeClock();
+    const { client } = poseAudioClient(2);
+    const fake = fakeAudioFactory();
+    const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
+      sleepFn: clock.sleepFn,
+      nowFn: clock.nowFn,
+      minWaitMs: 0,
+      pollMs: 10,
+      timeoutMs: 5000,
+      snapshotFrames: async () => new Set<string>(),
+      collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
+      audioCaptureFactory: fake.factory,
+    });
+    expect(result.passed).toBe(true);
+    expect(fake.calls).toHaveLength(0);
+    expect(result.audio).toBeUndefined();
+  });
+
+  test("audio in replay mode is rejected in the segment before any export command", async () => {
+    const clock = fakeClock();
+    const { client } = poseAudioClient(2);
+    const fake = fakeAudioFactory();
+    const result = await cp.exportSceneSegment(
+      client,
+      audioSegmentInput({ exportCamera: "replay", shot: undefined, center: undefined }),
+      {
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        minWaitMs: 0,
+        pollMs: 10,
+        audioEnabled: true,
+        audioCaptureFactory: fake.factory,
+      },
+    );
+    expect(result.passed).toBe(false);
+    expect(result.error).toMatch(/audio capture requires --export-camera pose.*replay-mode audio capture is unsupported/s);
+    expect(result.commands).toHaveLength(0);
+    expect(fake.calls).toHaveLength(0);
+    expect(result.audio?.error).toMatch(/requires --export-camera pose/);
+  });
+
+  test("capture start failure fails the segment clearly and sends no export start", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
+    try {
+      const clock = fakeClock();
+      const { client } = poseAudioClient(2);
+      const fake = fakeAudioFactory({ failStart: true });
+      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        minWaitMs: 0,
+        pollMs: 10,
+        timeoutMs: 5000,
+        snapshotFrames: async () => new Set<string>(),
+        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
+        audio: true,
+        audioDir: dir,
+        audioCaptureFactory: fake.factory,
+      });
+      expect(result.passed).toBe(false);
+      expect(result.error).toMatch(/audio capture failed to start.*pulse boom/s);
+      expect(result.commands.some((line) => line.startsWith("export start"))).toBe(false);
+      expect(fake.stopCalls()).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("zero-byte capture fails the segment instead of silently dropping audio", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
+    try {
+      const clock = fakeClock();
+      const { client } = poseAudioClient(2);
+      const fake = fakeAudioFactory({ bytes: 0 });
+      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        minWaitMs: 0,
+        pollMs: 10,
+        timeoutMs: 5000,
+        snapshotFrames: async () => new Set<string>(),
+        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
+        audio: true,
+        audioDir: dir,
+        audioCaptureFactory: fake.factory,
+      });
+      expect(result.passed).toBe(false);
+      expect(result.error).toMatch(/produced no bytes/);
+      expect(fake.stopCalls()).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a failing export still stops the recorder (no process left running)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
+    try {
+      const clock = fakeClock();
+      const { client } = poseAudioClient(2, { failExportStart: true });
+      const fake = fakeAudioFactory();
+      const result = await cp.exportSceneSegment(client, audioSegmentInput(), {
+        sleepFn: clock.sleepFn,
+        nowFn: clock.nowFn,
+        minWaitMs: 0,
+        pollMs: 10,
+        timeoutMs: 5000,
+        snapshotFrames: async () => new Set<string>(),
+        collectFrames: async () => ["/frames/frame2.png", "/frames/frame10.png"],
+        audio: true,
+        audioDir: dir,
+        audioCaptureFactory: fake.factory,
+      });
+      expect(result.passed).toBe(false);
+      expect(result.error).toMatch(/export start boom/);
+      expect(fake.stopCalls()).toBe(1);
+      expect(result.audio?.bytes).toBe(4096);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("colliding scene ids still get unique raw paths via the segment index", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-audio-seg-"));
+    try {
+      const clock = fakeClock();
+      const { client } = poseAudioClient(2);
+      const fake = fakeAudioFactory();
+      const result = await cp.exportSceneSegment(
+        client,
+        audioSegmentInput({ sceneId: "a/b", segmentIndex: 7 }),
+        {
+          sleepFn: clock.sleepFn,
+          nowFn: clock.nowFn,
+          minWaitMs: 0,
+          pollMs: 10,
+          timeoutMs: 5000,
+          audio: true,
+          audioDir: dir,
+          audioCaptureFactory: fake.factory,
+        },
+      );
+      expect(result.audio?.raw_path).toBe(path.join(dir, "segment-007-a_b.raw"));
+      expect(fake.calls[0]?.rawPath).toBe(path.join(dir, "segment-007-a_b.raw"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 {}

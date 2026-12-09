@@ -8,7 +8,9 @@
  *     (default `native`, the reliable production recorder):
  *     start ONE `studio record start multibiome` before the first
  *     scene transition, then for each seed-1234 scene: clear weather
- *     for a very long duration, set day, place the spectator body
+ *     for a very long duration, set the shot's world time
+ *     (`time set <time_set>` ticks 0..24000, or the historical
+ *     `time set day` when `time_set` is omitted), place the spectator body
  *     near the scene (teleport + view-center + ticking chunk-area
  *     via the livecam mod), wait for terrain readiness, summon the
  *     scene's tagged entities, verify expected entity kinds are
@@ -25,7 +27,16 @@
  *     `shot_ms - preroll_ms` (village at an accelerated tick rate,
  *     reset to 20 afterwards), so the end capture still aligns with
  *     the original path end and the exported segment is the shot
- *     duration minus the pre-roll. Capture the elapsed-ms as the
+ *     duration minus the pre-roll. Scheduled `sound_events` cues fire
+ *     (server admin `playsound ...`) only after that start capture,
+ *     chunked into the hold with real-elapsed absorption of admin
+ *     execution time, so their transient packets are
+ *     inside the exported segment; a sound started earlier would not
+ *     necessarily exist when seeking in replay. Music cues also get
+ *     an automatic `stopsound <target> music` 250ms before the hold
+ *     end, inside the segment, because long-lived music is not reset
+ *     by forward replay seeks and would otherwise leak into later
+ *     scenes. Capture the elapsed-ms as the
  *     segment end, then stop the path (`POST /v1/camera/stop`, best
  *     effort, also on error cleanup). The server teleports the
  *     spectator body every tick along the path, so the real camera
@@ -173,11 +184,23 @@
  * Secrets are never printed (all log/error text is scrubbed).
  * `--horizon-args "extra flags"` appends launch flags to the native
  * client when its CLI differs from the built-in defaults.
+ *
+ * Opt-in real audio (`--audio`, pose export only): the export client
+ * is launched with `HORIZON_AUDIO=1` (no `HORIZON_NO_AUDIO`, and a
+ * resolvable `PULSE_SERVER`), a raw s16le PulseAudio capture runs per
+ * segment just before `export start` into `<out-dir>/audio/`, and
+ * per-`export step 1` wall-clock timestamps (each `afterMs` taken at
+ * completion, after the held/idle wait) align/tempo-adjust each
+ * segment to its kept frames before the AAC mux. Replay mode and
+ * `--record-only` reject `--audio`; a capture that cannot start or
+ * produces no bytes fails the export instead of silently omitting
+ * audio. Sound assets must be prepared (`horizon-prepare sounds`) or
+ * the track may be valid but silent (reported via peak/warnings).
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -765,6 +788,21 @@ export interface Shot {
   center_offset?: number[];
   replay_speed?: number;
   /**
+   * Per-shot world time in ticks (optional, integer 0..24000):
+   * recorded with `time set <time_set>` instead of the default
+   * `time set day`. Omit to preserve the historical `time set day`
+   * behaviour exactly.
+   */
+  time_set?: number;
+  /**
+   * Scheduled per-shot `playsound` cues (optional). Each cue is
+   * executed through the server admin API only *after* the segment
+   * start capture, while the shot hold sleep proceeds, so the
+   * transient sound packets are inside the exported segment. See
+   * {@link SoundEvent} and {@link validateSoundEvent}.
+   */
+  sound_events?: SoundEvent[];
+  /**
    * Editorial head trim in ms (default 0): production frames
    * discarded after the warmup head, before proof/copy/encode.
    * Must be a nonnegative finite number below the shot duration.
@@ -774,6 +812,652 @@ export interface Shot {
   trim_start_ms?: number;
   orbit: OrbitShotParams;
 }
+
+/** Vanilla day length: `time_set` ticks run 0..24000 (inclusive). */
+export const MIN_TIME_SET_TICKS = 0;
+export const MAX_TIME_SET_TICKS = 24000;
+export const TIME_SET_MIN_TICKS = MIN_TIME_SET_TICKS;
+export const TIME_SET_MAX_TICKS = MAX_TIME_SET_TICKS;
+
+/**
+ * Validate a per-shot `time_set` value: an integer tick count in
+ * 0..24000. Throws clearly (`time_set ...`) on any other shape.
+ */
+export function validateTimeSet(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < MIN_TIME_SET_TICKS || value > MAX_TIME_SET_TICKS) {
+    throw new UsageError(
+      `time_set must be an integer in ${MIN_TIME_SET_TICKS}..${MAX_TIME_SET_TICKS} (ticks), got ${reprValue(value)}`,
+    );
+  }
+  return value;
+}
+
+export const validateTimeSetTicks = validateTimeSet;
+export const validateShotTimeSet = validateTimeSet;
+
+/**
+ * Server command that sets a shot's world time: `time set <ticks>`
+ * when the shot carries a valid `time_set`, otherwise the historical
+ * `time set day` exactly (backwards compatibility for fixtures that
+ * omit `time_set`).
+ */
+export function buildTimeSetCommand(shot?: Pick<Shot, "time_set"> | number | null): string {
+  if (typeof shot === "number") return `time set ${validateTimeSet(shot)}`;
+  if (shot && shot.time_set !== undefined) return `time set ${validateTimeSet(shot.time_set)}`;
+  return "time set day";
+}
+
+export const timeSetCommandForShot = buildTimeSetCommand;
+export const shotTimeSetCommand = buildTimeSetCommand;
+export const buildShotTimeSetCommand = buildTimeSetCommand;
+export const resolveTimeSetCommand = buildTimeSetCommand;
+export const timeSetCommand = buildTimeSetCommand;
+
+/**
+ * Resolve just the tick value for a shot: the validated `time_set`,
+ * or `undefined` when the shot omits it (meaning `time set day`).
+ */
+export function resolveTimeSetTicks(shot?: Pick<Shot, "time_set"> | number | null): number | undefined {
+  if (typeof shot === "number") return validateTimeSet(shot);
+  if (shot && shot.time_set !== undefined) return validateTimeSet(shot.time_set);
+  return undefined;
+}
+
+/** Vanilla sound categories accepted for `playsound <source>`. */
+export const SOUND_EVENT_SOURCES = [
+  "master",
+  "music",
+  "record",
+  "weather",
+  "block",
+  "hostile",
+  "neutral",
+  "player",
+  "ambient",
+  "voice",
+] as const;
+export type SoundEventSource = (typeof SOUND_EVENT_SOURCES)[number];
+export const SOUND_SOURCES = SOUND_EVENT_SOURCES;
+export const VANILLA_SOUND_SOURCES = SOUND_EVENT_SOURCES;
+/** Default `playsound` category when a cue omits `source` (vanilla default). */
+export const DEFAULT_SOUND_EVENT_SOURCE: SoundEventSource = "master";
+export const DEFAULT_SOUND_SOURCE = DEFAULT_SOUND_EVENT_SOURCE;
+/** Reasonable bounds for cue volume/pitch: strictly positive, at most 10. */
+export const MAX_SOUND_EVENT_VOLUME = 10;
+export const MAX_SOUND_EVENT_PITCH = 10;
+export const SOUND_EVENT_VOLUME_MAX = MAX_SOUND_EVENT_VOLUME;
+export const SOUND_EVENT_PITCH_MAX = MAX_SOUND_EVENT_PITCH;
+/** Vanilla bounds for cue `minVolume`: finite, 0..1 inclusive. */
+export const MIN_SOUND_EVENT_MIN_VOLUME = 0;
+export const MAX_SOUND_EVENT_MIN_VOLUME = 1;
+export const SOUND_EVENT_MIN_VOLUME_MAX = MAX_SOUND_EVENT_MIN_VOLUME;
+
+/**
+ * One scheduled per-shot sound cue (`sound_events[]` entry).
+ *
+ * - `at_ms`: nonnegative offset in ms from the segment-start capture
+ *   (`startCap`) — i.e. the cue's position in the exported segment.
+ *   Defaults to 0. Must not exceed the shot duration
+ *   (`record_seconds * 1000`); cues in the final pre-roll tail
+ *   (between the hold end and the shot duration) fire at the end of
+ *   the hold, still before the segment-end capture.
+ * - `sound`: resource location, e.g.
+ *   `minecraft:music.overworld.meadow` (lowercase namespace/path;
+ *   no whitespace or control characters).
+ * - `source`: vanilla sound category (see
+ *   {@link SOUND_EVENT_SOURCES}); defaults to `master`.
+ * - `target`: playsound target selector/player; defaults to the
+ *   recording player (`args.name`). No whitespace/control allowed.
+ * - `pos`: optional `[x, y, z]` source position. When `pos` is
+ *   omitted but `volume`/`pitch`/`min_volume` are supplied, the
+ *   scene center is used as the position (documented default).
+ * - `volume`/`pitch`: optional finite positive values (<= 10).
+ * - `min_volume`: optional vanilla `minVolume`, finite in 0..1.
+ *   This is the standard vanilla way to keep a cue audible beyond
+ *   the 16-block base range (at `volume` <= 1, targets farther
+ *   than 16 blocks hear nothing without it) without resorting to
+ *   a huge `volume`: out-of-range listeners hear the cue at this
+ *   controlled quieter level near them. The orbiting camera body
+ *   is typically ~23-50 blocks from the scene center, so
+ *   production cues set `volume` 1 plus a `min_volume`.
+ *   When any of `pos`/`volume`/`pitch`/`min_volume` is supplied
+ *   the command carries the full trailing group
+ *   `<x> <y> <z> <volume> <pitch>` plus `<minVolume>` when
+ *   `min_volume` is supplied, with a missing volume/pitch
+ *   defaulting to vanilla's `1`.
+ */
+export interface SoundEvent {
+  at_ms?: number;
+  sound: string;
+  source?: SoundEventSource | string;
+  target?: string;
+  pos?: number[];
+  volume?: number;
+  pitch?: number;
+  min_volume?: number;
+}
+
+export type ShotSoundEvent = SoundEvent;
+export type SoundCue = SoundEvent;
+export type ShotSoundCue = SoundEvent;
+
+/** A validated sound cue with defaults applied (`at_ms` 0, `source` master). */
+export interface NormalizedSoundEvent {
+  at_ms: number;
+  sound: string;
+  source: SoundEventSource;
+  target?: string;
+  pos?: number[];
+  volume?: number;
+  pitch?: number;
+  min_volume?: number;
+}
+
+export type NormalizedSoundCue = NormalizedSoundEvent;
+
+export interface ValidateSoundEventOptions {
+  sceneId?: string;
+  index?: number;
+  /** Shot duration bound: `at_ms` must not exceed it. */
+  shotDurationMs?: number;
+  durationMs?: number;
+  shot_duration_ms?: number;
+  defaultTarget?: string;
+}
+
+const SOUND_EVENT_ALLOWED_KEYS = new Set(["at_ms", "sound", "source", "target", "pos", "volume", "pitch", "min_volume"]);
+const SOUND_RESOURCE_LOCATION_RE = /^(?:[a-z0-9_.-]+:)?[a-z0-9_./-]+$/;
+
+/** True when a string carries whitespace or C0/C1-style control characters. */
+export function hasWhitespaceOrControl(value: unknown): boolean {
+  return typeof value === "string" && /[\s\u0000-\u001F\u007F-\u009F]/.test(value);
+}
+
+/** Validate a playsound resource location (charset: lowercase, no whitespace/control). */
+export function validateSoundEventSound(value: unknown, label = "sound_events sound"): string {
+  if (typeof value !== "string" || value === "" || hasWhitespaceOrControl(value) || !SOUND_RESOURCE_LOCATION_RE.test(value)) {
+    throw new UsageError(
+      `${label} must be a resource location like 'minecraft:music.overworld.meadow' ` +
+        `(lowercase letters/digits/_/./- and optional namespace, no whitespace or control characters), got ${reprValue(value)}`,
+    );
+  }
+  return value;
+}
+
+export const validateSoundResourceLocation = validateSoundEventSound;
+export const validateSoundSound = validateSoundEventSound;
+
+/** Validate a playsound target (nonempty, no whitespace/control). */
+export function validateSoundEventTarget(value: unknown, label = "sound_events target"): string {
+  if (typeof value !== "string" || value === "" || hasWhitespaceOrControl(value)) {
+    throw new UsageError(`${label} must be a nonempty target without whitespace or control characters, got ${reprValue(value)}`);
+  }
+  return value;
+}
+
+export const validateSoundTarget = validateSoundEventTarget;
+export const validatePlaysoundTarget = validateSoundEventTarget;
+
+function soundEventLabel(options: ValidateSoundEventOptions): string {
+  const where = options.index === undefined ? "sound_events" : `sound_events[${options.index}]`;
+  return options.sceneId ? `shot ${reprValue(options.sceneId)}: ${where}` : where;
+}
+
+/**
+ * Validate one `sound_events[]` entry strictly and return it with
+ * defaults applied (`at_ms` 0, `source` `master`). Unknown fields
+ * are rejected, as are malformed sound/source/target/pos/volume/
+ * pitch/min_volume values and cues after the shot duration.
+ */
+export function validateSoundEvent(value: unknown, options: ValidateSoundEventOptions = {}): NormalizedSoundEvent {
+  const label = soundEventLabel(options);
+  if (!isPlainObject(value)) {
+    throw new Error(`${label} must be an object, got ${reprValue(value)}`);
+  }
+  const unknownKeys = Object.keys(value).filter((key) => !SOUND_EVENT_ALLOWED_KEYS.has(key));
+  if (unknownKeys.length > 0) {
+    throw new Error(
+      `${label} has unknown field(s) ${unknownKeys.map((key) => reprValue(key)).join(", ")}: ` +
+        `allowed fields are at_ms, sound, source, target, pos, volume, pitch, min_volume`,
+    );
+  }
+  let sound: string;
+  try {
+    sound = validateSoundEventSound(value["sound"], `${label} 'sound'`);
+  } catch (error) {
+    throw new Error(scrub(error));
+  }
+  let atMs = 0;
+  if (value["at_ms"] !== undefined) {
+    const rawAt = value["at_ms"];
+    if (!isFiniteNumber(rawAt) || Number(rawAt) < 0) {
+      throw new Error(`${label} 'at_ms' must be a nonnegative finite number, got ${reprValue(rawAt)}`);
+    }
+    atMs = Number(rawAt);
+  }
+  const shotDurationMs = options.shotDurationMs ?? options.durationMs ?? options.shot_duration_ms;
+  if (shotDurationMs !== undefined) {
+    if (!isFiniteNumber(shotDurationMs) || Number(shotDurationMs) <= 0) {
+      throw new Error(`${label} shot duration must be a positive finite number, got ${reprValue(shotDurationMs)}`);
+    }
+    if (atMs > Number(shotDurationMs)) {
+      throw new Error(
+        `${label} 'at_ms' (${atMs}) must not exceed the shot duration (${Number(shotDurationMs)}ms): ` +
+          `cues after the shot duration would never be heard inside the exported segment`,
+      );
+    }
+  }
+  let source: SoundEventSource = DEFAULT_SOUND_EVENT_SOURCE;
+  if (value["source"] !== undefined) {
+    const rawSource = value["source"];
+    if (typeof rawSource !== "string" || !(SOUND_EVENT_SOURCES as readonly string[]).includes(rawSource)) {
+      throw new Error(
+        `${label} 'source' must be one of ${SOUND_EVENT_SOURCES.join(", ")}, got ${reprValue(rawSource)}`,
+      );
+    }
+    source = rawSource as SoundEventSource;
+  }
+  let target: string | undefined;
+  const rawTarget = value["target"] ?? options.defaultTarget;
+  if (rawTarget !== undefined) {
+    try {
+      target = validateSoundEventTarget(rawTarget, `${label} 'target'`);
+    } catch (error) {
+      throw new Error(scrub(error));
+    }
+  }
+  let pos: number[] | undefined;
+  if (value["pos"] !== undefined) {
+    const rawPos = value["pos"];
+    if (!Array.isArray(rawPos) || rawPos.length !== 3 || !rawPos.every(isFiniteNumber)) {
+      throw new Error(`${label} 'pos' must be [x, y, z] finite numbers, got ${reprValue(rawPos)}`);
+    }
+    pos = rawPos.map((entry) => Number(entry));
+  }
+  let volume: number | undefined;
+  if (value["volume"] !== undefined) {
+    const rawVolume = value["volume"];
+    if (!isFiniteNumber(rawVolume) || Number(rawVolume) <= 0 || Number(rawVolume) > MAX_SOUND_EVENT_VOLUME) {
+      throw new Error(
+        `${label} 'volume' must be a finite positive number <= ${MAX_SOUND_EVENT_VOLUME}, got ${reprValue(rawVolume)}`,
+      );
+    }
+    volume = Number(rawVolume);
+  }
+  let pitch: number | undefined;
+  if (value["pitch"] !== undefined) {
+    const rawPitch = value["pitch"];
+    if (!isFiniteNumber(rawPitch) || Number(rawPitch) <= 0 || Number(rawPitch) > MAX_SOUND_EVENT_PITCH) {
+      throw new Error(
+        `${label} 'pitch' must be a finite positive number <= ${MAX_SOUND_EVENT_PITCH}, got ${reprValue(rawPitch)}`,
+      );
+    }
+    pitch = Number(rawPitch);
+  }
+  let minVolume: number | undefined;
+  if (value["min_volume"] !== undefined) {
+    const rawMinVolume = value["min_volume"];
+    if (
+      !isFiniteNumber(rawMinVolume) ||
+      Number(rawMinVolume) < MIN_SOUND_EVENT_MIN_VOLUME ||
+      Number(rawMinVolume) > MAX_SOUND_EVENT_MIN_VOLUME
+    ) {
+      throw new Error(
+        `${label} 'min_volume' must be a finite number in ${MIN_SOUND_EVENT_MIN_VOLUME}..${MAX_SOUND_EVENT_MIN_VOLUME}, ` +
+          `got ${reprValue(rawMinVolume)}`,
+      );
+    }
+    minVolume = Number(rawMinVolume);
+  }
+  return {
+    at_ms: atMs,
+    sound,
+    source,
+    ...(target !== undefined ? { target } : {}),
+    ...(pos !== undefined ? { pos } : {}),
+    ...(volume !== undefined ? { volume } : {}),
+    ...(pitch !== undefined ? { pitch } : {}),
+    ...(minVolume !== undefined ? { min_volume: minVolume } : {}),
+  };
+}
+
+export const validateSoundCue = validateSoundEvent;
+export const normalizeSoundEvent = validateSoundEvent;
+
+/**
+ * Validate a shot's whole `sound_events` array (absent => `[]`).
+ * The second argument may be a shot duration in ms or an options
+ * object (see {@link validateSoundEvent}).
+ */
+export function validateSoundEvents(
+  value: unknown,
+  optionsOrShotDurationMs: ValidateSoundEventOptions | number = {},
+): NormalizedSoundEvent[] {
+  if (value === undefined) return [];
+  const options: ValidateSoundEventOptions =
+    typeof optionsOrShotDurationMs === "number"
+      ? { shotDurationMs: optionsOrShotDurationMs }
+      : optionsOrShotDurationMs;
+  if (!Array.isArray(value)) {
+    const label = options.sceneId ? `shot ${reprValue(options.sceneId)}: 'sound_events'` : "'sound_events'";
+    throw new Error(`${label} must be an array of sound cue objects, got ${reprValue(value)}`);
+  }
+  return value.map((entry, index) => validateSoundEvent(entry, { ...options, index }));
+}
+
+export const validateSoundCues = validateSoundEvents;
+export const normalizeSoundEvents = validateSoundEvents;
+
+export interface SoundEventCommandOptions {
+  /** Target used when the cue omits `target` (the recording `args.name`). */
+  defaultTarget?: string;
+  target?: string;
+  /** Scene center used as pos when volume/pitch/min_volume are given without pos. */
+  center?: readonly number[];
+  sceneCenter?: readonly number[];
+  defaultCenter?: readonly number[];
+  scene_center?: readonly number[];
+}
+
+/**
+ * Build the vanilla `playsound` command for one cue:
+ * `playsound <sound> <source> <target>` plus, when any of
+ * pos/volume/pitch/min_volume is supplied, the full trailing group
+ * `<x> <y> <z> <volume> <pitch>` and, when `min_volume` is
+ * supplied, the final `<minVolume>` argument (pos defaults to the
+ * scene center, missing volume/pitch default to vanilla's `1`).
+ * `min_volume` is the standard vanilla way to keep a cue audible
+ * beyond the 16-block base range without making `volume` huge.
+ * Accepts either an options object or `(center, defaultTarget)`
+ * positionally.
+ */
+export function buildPlaysoundCommand(
+  event: SoundEvent | NormalizedSoundEvent,
+  options?: SoundEventCommandOptions,
+): string;
+export function buildPlaysoundCommand(
+  event: SoundEvent | NormalizedSoundEvent,
+  center?: readonly number[],
+  defaultTarget?: string,
+): string;
+export function buildPlaysoundCommand(
+  event: SoundEvent | NormalizedSoundEvent,
+  optionsOrCenter?: SoundEventCommandOptions | readonly number[],
+  defaultTargetArg?: string,
+): string {
+  const options: SoundEventCommandOptions = Array.isArray(optionsOrCenter)
+    ? { center: optionsOrCenter as readonly number[], defaultTarget: defaultTargetArg }
+    : ((optionsOrCenter ?? {}) as SoundEventCommandOptions);
+  const normalized = validateSoundEvent(event, {
+    defaultTarget: options.defaultTarget ?? options.target ?? defaultTargetArg,
+  });
+  const target = normalized.target;
+  if (target === undefined) {
+    throw new UsageError(
+      `playsound target is required for sound ${reprValue(normalized.sound)}: ` +
+        `set the cue 'target' or pass the recording player as the default target (args.name)`,
+    );
+  }
+  let command = `playsound ${normalized.sound} ${normalized.source} ${target}`;
+  if (
+    normalized.pos !== undefined ||
+    normalized.volume !== undefined ||
+    normalized.pitch !== undefined ||
+    normalized.min_volume !== undefined
+  ) {
+    const center = options.center ?? options.sceneCenter ?? options.defaultCenter ?? options.scene_center;
+    const pos = normalized.pos ?? (center ? [...center] : undefined);
+    if (pos === undefined || pos.length !== 3 || !pos.every(isFiniteNumber)) {
+      throw new UsageError(
+        `playsound pos/volume/pitch/min_volume for sound ${reprValue(normalized.sound)} requires a cue 'pos' [x, y, z] ` +
+          `or a scene center to use as the default pos, got ${reprValue(pos)}`,
+      );
+    }
+    const volume = normalized.volume ?? 1;
+    const pitch = normalized.pitch ?? 1;
+    command += ` ${fmtNum(pos[0])} ${fmtNum(pos[1])} ${fmtNum(pos[2])} ${fmtNum(volume)} ${fmtNum(pitch)}`;
+    if (normalized.min_volume !== undefined) {
+      command += ` ${fmtNum(normalized.min_volume)}`;
+    }
+  }
+  return command;
+}
+
+export const buildSoundEventCommand = buildPlaysoundCommand;
+export const buildSoundCueCommand = buildPlaysoundCommand;
+export const playsoundCommand = buildPlaysoundCommand;
+export const soundEventCommand = buildPlaysoundCommand;
+export const playsoundCommandForEvent = buildPlaysoundCommand;
+
+/** How far before the hold end the automatic music `stopsound` fires (ms). */
+export const MUSIC_STOP_LEAD_MS = 250;
+export const END_OF_HOLD_MUSIC_STOP_LEAD_MS = MUSIC_STOP_LEAD_MS;
+
+/**
+ * Build the vanilla `stopsound <target> music` command that ends a
+ * scene's long-lived music inside its recorded segment (see
+ * {@link runSoundEventsDuringHold}).
+ */
+export function buildStopsoundCommand(target: string): string {
+  return `stopsound ${validateSoundEventTarget(target, "stopsound target")} music`;
+}
+
+export const stopsoundCommand = buildStopsoundCommand;
+
+/** Recorded outcome of one executed sound cue (in `sceneLog["sound_events"]`). */
+export interface SoundCueLogEntry {
+  at_ms: number;
+  /** Hold-relative time the cue was scheduled for (ms into the hold). */
+  scheduled_at_ms: number;
+  /** Hold-relative elapsed time when the cue executed (ms). */
+  elapsed_ms: number;
+  executed_at_ms: number;
+  sound: string;
+  source: SoundEventSource;
+  target: string;
+  command: string;
+  status: "ok" | "failed";
+  error: string | null;
+  pos?: number[];
+  volume?: number;
+  pitch?: number;
+  min_volume?: number;
+}
+
+export type SoundEventExecutionLog = SoundCueLogEntry;
+export type ExecutedSoundCue = SoundCueLogEntry;
+
+export interface RunSoundEventsInput {
+  events: readonly SoundEvent[];
+  holdMs: number;
+  hold_ms?: number;
+  /** Executes one built `playsound ...` command (server admin API). */
+  execute?: (command: string, event: NormalizedSoundEvent) => Promise<unknown> | unknown;
+  executeCommand?: (command: string, event: NormalizedSoundEvent) => Promise<unknown> | unknown;
+  adminChecked?: (command: string) => Promise<unknown> | unknown;
+  runCommand?: (command: string, event: NormalizedSoundEvent) => Promise<unknown> | unknown;
+  commandFn?: (command: string, event: NormalizedSoundEvent) => Promise<unknown> | unknown;
+  sleepFn?: (ms: number) => Promise<void> | void;
+  nowFn?: () => number;
+  defaultTarget?: string;
+  target?: string;
+  center?: readonly number[];
+  sceneCenter?: readonly number[];
+  sceneId?: string;
+  label?: string;
+  shotDurationMs?: number;
+  /** Existing array to append log entries to (also returned). */
+  log?: SoundCueLogEntry[];
+  logs?: SoundCueLogEntry[];
+}
+
+type SoundCueExecutor = (command: string, event: NormalizedSoundEvent) => Promise<unknown> | unknown;
+
+/**
+ * Fire a shot's sound cues *during* the hold that follows the
+ * segment-start capture: cues are sorted by `at_ms` (stable) and
+ * each is fired after sleeping only until its scheduled hold-relative
+ * time in *real* elapsed time (measured with `nowFn` from when this
+ * runner starts). Admin command execution time is therefore absorbed
+ * by shortening later sleeps — a slow cue may fire a following cue
+ * late, but execution latency is not added on top of the whole hold
+ * when there is slack — and the remainder of the hold is slept last
+ * for only the real time still left to `holdMs`. Each boundary
+ * sleeps at most once (no loop waiting for `nowFn` to advance), so a
+ * fake `sleepFn` that does not advance `nowFn` cannot hang the
+ * runner. Every cue packet lands inside the exported segment (never
+ * before `startCap`, where a transient sound would not exist when
+ * seeking in replay). A cue in the final pre-roll tail (`at_ms`
+ * between the hold end and the shot duration) fires at the hold end.
+ * A failed cue is logged and then fails the scene by throwing —
+ * production audio is required, so failures are never silently
+ * ignored. Log entries record the actual elapsed time at execution.
+ *
+ * Music cues (`source` `music`) additionally get one automatic
+ * end-of-hold `stopsound <target> music` (target: the music cue's
+ * target, else the runner default) fired {@link MUSIC_STOP_LEAD_MS}
+ * before the logical hold end (at 0 when `holdMs` is no longer than
+ * the lead), slept to with the same real-elapsed absorption, then
+ * only the real time left to `holdMs` is slept. Vanilla/Horizon
+ * music is a long-lived client sound and segmented replay export
+ * seeks forward through one continuous session without resetting
+ * client audio on ordinary forward seeks, so without a `stopsound`
+ * packet inside the segment the music would continue underneath
+ * later scenes. Finite one-shot accents need no stop and get none.
+ * The stop is logged as a cue entry (command + actual elapsed) and
+ * a failed stop fails the scene exactly like a failed `playsound`.
+ */
+export async function runSoundEventsDuringHold(input: RunSoundEventsInput): Promise<SoundCueLogEntry[]> {
+  const nowFn = input.nowFn ?? Date.now;
+  const startedAtMs = nowFn();
+  const actualElapsedMs = (): number => Math.max(0, Math.round(nowFn() - startedAtMs));
+  const holdMs = Math.round(Number(input.holdMs ?? input.hold_ms));
+  if (!Number.isFinite(holdMs) || holdMs < 0) {
+    throw new UsageError(`sound cue hold duration must be a nonnegative number, got ${reprValue(input.holdMs ?? input.hold_ms)}`);
+  }
+  const execute: SoundCueExecutor | undefined =
+    input.execute ?? input.executeCommand ?? input.adminChecked ?? input.runCommand ?? input.commandFn;
+  if (!execute) {
+    throw new UsageError("sound cue execution requires an execute/adminChecked command function");
+  }
+  const sleepFn: (ms: number) => Promise<void> | void =
+    input.sleepFn ?? ((ms: number) => sleep(ms));
+  const center = input.center ?? input.sceneCenter;
+  const defaultTarget = input.defaultTarget ?? input.target;
+  const sceneId = input.sceneId ?? input.label;
+  const normalized = (input.events ?? []).map((entry, index) =>
+    validateSoundEvent(entry, { sceneId, index, shotDurationMs: input.shotDurationMs, defaultTarget }),
+  );
+  const ordered = normalized
+    .map((event, index) => ({ event, index }))
+    .sort((a, b) => a.event.at_ms - b.event.at_ms || a.index - b.index)
+    .map(({ event }) => event);
+  const logs: SoundCueLogEntry[] = input.log ?? input.logs ?? [];
+  for (const event of ordered) {
+    const target = normalizedTargetForSoundEventCommand(event, defaultTarget);
+    const command = buildPlaysoundCommand(event, { defaultTarget, center });
+    const scheduledAtMs = Math.min(Math.max(0, Math.round(event.at_ms)), holdMs);
+    const remainingBeforeCueMs = scheduledAtMs - actualElapsedMs();
+    if (remainingBeforeCueMs > 0) {
+      await sleepFn(remainingBeforeCueMs);
+    }
+    const elapsedMs = actualElapsedMs();
+    const entry: SoundCueLogEntry = {
+      at_ms: event.at_ms,
+      scheduled_at_ms: scheduledAtMs,
+      elapsed_ms: elapsedMs,
+      executed_at_ms: elapsedMs,
+      sound: event.sound,
+      source: event.source,
+      target: target as string,
+      command,
+      status: "ok",
+      error: null,
+      ...(event.pos !== undefined
+        ? { pos: [...event.pos] }
+        : center && (event.volume !== undefined || event.pitch !== undefined || event.min_volume !== undefined)
+          ? { pos: [...center] }
+          : {}),
+      ...(event.volume !== undefined ? { volume: event.volume } : {}),
+      ...(event.pitch !== undefined ? { pitch: event.pitch } : {}),
+      ...(event.min_volume !== undefined ? { min_volume: event.min_volume } : {}),
+    };
+    try {
+      await execute(command, event);
+    } catch (error) {
+      entry.status = "failed";
+      entry.error = scrub(error);
+      logs.push(entry);
+      throw new HarnessError(
+        `sound cue failed${sceneId ? ` for scene ${reprValue(sceneId)}` : ""} at_ms=${event.at_ms} ` +
+          `command ${reprValue(command)}: ${scrub(error)}`,
+      );
+    }
+    logs.push(entry);
+  }
+  // Automatic end-of-scene music stop: one `stopsound` 250ms before
+  // the logical hold end (at 0 for holds no longer than the lead),
+  // executed through the same checked function as the playsounds
+  // and slept to in real elapsed time, so admin latency on earlier
+  // cues is absorbed instead of shifting the stop past the end.
+  // Running it after every playsound also keeps it after a music
+  // cue scheduled in the pre-roll tail. Accents are finite one-shots
+  // and fixtures without a music cue are unaffected.
+  const musicEvent = ordered.find((event) => event.source === "music");
+  if (musicEvent !== undefined) {
+    const stopTarget = normalizedTargetForSoundEventCommand(musicEvent, defaultTarget);
+    // The playsound loop above already required a target for this
+    // cue (buildPlaysoundCommand throws without one), so the stop
+    // target is defined here and passes the same validation.
+    const stopCommand = buildStopsoundCommand(stopTarget as string);
+    const stopAtMs = holdMs <= MUSIC_STOP_LEAD_MS ? 0 : holdMs - MUSIC_STOP_LEAD_MS;
+    const remainingBeforeStopMs = stopAtMs - actualElapsedMs();
+    if (remainingBeforeStopMs > 0) {
+      await sleepFn(remainingBeforeStopMs);
+    }
+    const stopElapsedMs = actualElapsedMs();
+    const stopEntry: SoundCueLogEntry = {
+      at_ms: stopAtMs,
+      scheduled_at_ms: stopAtMs,
+      elapsed_ms: stopElapsedMs,
+      executed_at_ms: stopElapsedMs,
+      sound: musicEvent.sound,
+      source: "music",
+      target: stopTarget as string,
+      command: stopCommand,
+      status: "ok",
+      error: null,
+    };
+    try {
+      await execute(stopCommand, musicEvent);
+    } catch (error) {
+      stopEntry.status = "failed";
+      stopEntry.error = scrub(error);
+      logs.push(stopEntry);
+      throw new HarnessError(
+        `sound cue failed${sceneId ? ` for scene ${reprValue(sceneId)}` : ""} at_ms=${stopAtMs} ` +
+          `command ${reprValue(stopCommand)}: ${scrub(error)}`,
+      );
+    }
+    logs.push(stopEntry);
+  }
+  const remainingHoldMs = holdMs - actualElapsedMs();
+  if (remainingHoldMs > 0) {
+    await sleepFn(remainingHoldMs);
+  }
+  return logs;
+}
+
+function normalizedTargetForSoundEventCommand(event: NormalizedSoundEvent, defaultTarget?: string): string | undefined {
+  return event.target ?? defaultTarget;
+}
+
+export const executeSoundEventsDuringHold = runSoundEventsDuringHold;
+export const scheduleSoundEventsDuringHold = runSoundEventsDuringHold;
+export const runSoundCuesDuringHold = runSoundEventsDuringHold;
+export const executeSoundCuesDuringHold = runSoundEventsDuringHold;
+export const scheduleSoundCuesDuringHold = runSoundEventsDuringHold;
+
 
 export interface ShotConfigDefaults {
   width?: number;
@@ -1419,12 +2103,14 @@ export const exportNameForSegment = resolveSegmentExportName;
 export const EXPORT_FRAMES_DIRNAME = "frames";
 export const EXPORT_PROOF_DIRNAME = "proof";
 export const EXPORT_SEQUENCE_DIRNAME = "frames-sequence";
+export const EXPORT_AUDIO_DIRNAME = "audio";
 
 /** The harness-owned export directory names cleaned before each export. */
 export const EXPORT_OUTPUT_DIRNAMES = [
   EXPORT_FRAMES_DIRNAME,
   EXPORT_PROOF_DIRNAME,
   EXPORT_SEQUENCE_DIRNAME,
+  EXPORT_AUDIO_DIRNAME,
 ] as const;
 
 /**
@@ -1482,14 +2168,17 @@ export async function cleanExportOutputDirs(outDir: string): Promise<{
   framesDir: string;
   proofDir: string;
   sequenceDir: string;
+  audioDir: string;
 }> {
   const framesDir = path.join(outDir, EXPORT_FRAMES_DIRNAME);
   const proofDir = path.join(outDir, EXPORT_PROOF_DIRNAME);
   const sequenceDir = path.join(outDir, EXPORT_SEQUENCE_DIRNAME);
+  const audioDir = path.join(outDir, EXPORT_AUDIO_DIRNAME);
   await resetDirectory(framesDir);
   await resetDirectory(proofDir);
   await resetDirectory(sequenceDir);
-  return { framesDir, proofDir, sequenceDir };
+  await resetDirectory(audioDir);
+  return { framesDir, proofDir, sequenceDir, audioDir };
 }
 
 export const resetExportOutputDirs = cleanExportOutputDirs;
@@ -1599,6 +2288,23 @@ export function validateShotConfig(data: unknown, sceneConfig?: SceneConfig): Sh
             `the shot duration (${shotDurationMs}ms), got ${reprValue(trimStartMs)}`,
         );
       }
+    }
+    const timeSet = shot["time_set"];
+    if (timeSet !== undefined) {
+      if (!isFiniteNumber(timeSet) || !Number.isInteger(Number(timeSet)) || Number(timeSet) < MIN_TIME_SET_TICKS || Number(timeSet) > MAX_TIME_SET_TICKS) {
+        throw new Error(
+          `shot ${reprValue(sceneId)}: 'time_set' must be an integer in ${MIN_TIME_SET_TICKS}..${MAX_TIME_SET_TICKS} ` +
+            `(ticks), got ${reprValue(timeSet)}`,
+        );
+      }
+    }
+    const soundEvents = shot["sound_events"];
+    if (soundEvents !== undefined) {
+      const shotDurationMs = Math.round(Number(shot["record_seconds"]) * 1000);
+      // Strict per-cue validation (unknown fields, sound/source/
+      // target/pos/volume/pitch/min_volume shapes, and cues after
+      // the shot duration are all rejected with the shot named).
+      validateSoundEvents(soundEvents, { sceneId, shotDurationMs });
     }
     if (!isFiniteNumber(shot["tick_rate"]) || !Number.isInteger(Number(shot["tick_rate"])) || Number(shot["tick_rate"]) < 1 || Number(shot["tick_rate"]) > 10000) {
       throw new Error(`shot ${reprValue(sceneId)}: 'tick_rate' must be an integer in 1..10000`);
@@ -1903,20 +2609,1109 @@ export async function writeFrameSequence(
 
 export const writeFramesSequence = writeFrameSequence;
 
+// ---------------------------------------------------------------------------
+// Opt-in PulseAudio capture / alignment / muxing (`--audio`, pose export only)
+// ---------------------------------------------------------------------------
+
+/** Audio capture is strictly opt-in: default runs never spawn audio ffmpeg. */
+export const DEFAULT_AUDIO_ENABLED = false;
+/** Default AAC bitrate for the muxed MP4 audio track. */
+export const DEFAULT_AUDIO_BITRATE = "160k";
+/** Raw PulseAudio PCM capture format (s16le has no header to corrupt on kill). */
+export const DEFAULT_AUDIO_SAMPLE_RATE = 44100;
+export const DEFAULT_AUDIO_CHANNELS = 2;
+export const AUDIO_SAMPLE_RATE = DEFAULT_AUDIO_SAMPLE_RATE;
+export const AUDIO_CHANNELS = DEFAULT_AUDIO_CHANNELS;
+/** Fallback PulseAudio monitor source when `pactl get-default-source` is unavailable. */
+export const DEFAULT_AUDIO_SOURCE_FALLBACK = "devin_output.monitor";
+export const FALLBACK_AUDIO_SOURCE = DEFAULT_AUDIO_SOURCE_FALLBACK;
+/** Conservative per-filter atempo bounds used when chaining tempo factors. */
+export const ATEMPO_MIN = 0.5;
+export const ATEMPO_MAX = 2;
+/** Validate/normalize a PulseAudio source name (no whitespace). */
+export function validateAudioSource(value: string): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new UsageError(`--audio-source must be a nonempty PulseAudio source name, got ${reprValue(value)}`);
+  }
+  const source = value.trim();
+  if (/\s/.test(source)) {
+    throw new UsageError(`--audio-source must be a PulseAudio source name without whitespace, got ${reprValue(value)}`);
+  }
+  return source;
+}
+
+/**
+ * Validate/normalize an AAC bitrate: `160k`, `160kbps`, `160`, or a number
+ * (kbps) all normalize to `<kbps>k`. Sane range is 8..512 kbps.
+ */
+export function validateAudioBitrate(value: string | number): string {
+  let kbps: number;
+  if (typeof value === "number") {
+    kbps = value;
+  } else if (typeof value === "string" && value.trim() !== "") {
+    const match = /^(\d+)(?:kbps|k)?$/i.exec(value.trim());
+    if (!match) {
+      throw new UsageError(`--audio-bitrate must be an integer kbps value such as 160k, got ${reprValue(value)}`);
+    }
+    kbps = Number(match[1]);
+  } else {
+    throw new UsageError(`--audio-bitrate must be an integer kbps value such as 160k, got ${reprValue(value)}`);
+  }
+  if (!Number.isInteger(kbps) || kbps < 8 || kbps > 512) {
+    throw new UsageError(`--audio-bitrate must be an integer in 8..512 kbps, got ${reprValue(value)}`);
+  }
+  return `${kbps}k`;
+}
+
+export const normalizeAudioBitrate = validateAudioBitrate;
+export const parseAudioBitrate = validateAudioBitrate;
+
+export function audioEnabledOf(args: {
+  audio?: boolean;
+  audioEnabled?: boolean;
+  enableAudio?: boolean;
+}): boolean {
+  return (args.audioEnabled ?? args.audio ?? args.enableAudio ?? DEFAULT_AUDIO_ENABLED) === true;
+}
+
+export function audioBitrateOf(args: { audioBitrate?: string | number }): string {
+  return validateAudioBitrate(args.audioBitrate ?? DEFAULT_AUDIO_BITRATE);
+}
+
+export function audioSourceOf(args: { audioSource?: string }): string | undefined {
+  return args.audioSource === undefined ? undefined : validateAudioSource(args.audioSource);
+}
+
+/**
+ * Early validation for the opt-in audio options. Pose-mode export is the
+ * only supported capture mode (audio is aligned from per-frame `export
+ * step 1` wall-clock timestamps, which only pose mode produces); replay
+ * mode is rejected clearly instead of falling back to a guessed offset.
+ */
+export function validateAudioExportOptions(input: {
+  audio?: boolean;
+  audioEnabled?: boolean;
+  enableAudio?: boolean;
+  audioSource?: string;
+  audioBitrate?: string | number;
+  exportCamera?: ExportCameraMode | string;
+  recordOnly?: boolean;
+}): { enabled: boolean; source?: string; bitrate: string } {
+  const enabled = audioEnabledOf(input);
+  if (!enabled) {
+    if (input.audioSource !== undefined && String(input.audioSource).trim() !== "") {
+      throw new UsageError("--audio-source requires --audio");
+    }
+    return { enabled: false, source: undefined, bitrate: DEFAULT_AUDIO_BITRATE };
+  }
+  if (input.recordOnly) {
+    throw new UsageError("--audio cannot be combined with --record-only: audio is captured during the export phase");
+  }
+  const camera = parseExportCameraMode(input.exportCamera);
+  if (camera !== "pose") {
+    throw new UsageError(
+      "--audio requires --export-camera pose: replay-mode audio capture is unsupported " +
+        "(alignment needs per-frame export step timestamps from pose mode)",
+    );
+  }
+  return {
+    enabled: true,
+    source: input.audioSource === undefined ? undefined : validateAudioSource(input.audioSource),
+    bitrate: validateAudioBitrate(input.audioBitrate ?? DEFAULT_AUDIO_BITRATE),
+  };
+}
+
+export const validateAudioOptions = validateAudioExportOptions;
+
+export interface PulseServerResolveOptions {
+  pulseServer?: string;
+  env?: Record<string, string | undefined>;
+  baseEnv?: Record<string, string | undefined>;
+  homeDir?: string;
+  configDir?: string;
+  pulseConfigDir?: string;
+  xdgConfigHome?: string;
+  xdgRuntimeDir?: string;
+  readdirFn?: (dir: string) => string[];
+  readlinkFn?: (linkPath: string) => string;
+  existsFn?: (candidate: string) => boolean;
+}
+
+/**
+ * Resolve the PulseAudio server socket. An explicit `PULSE_SERVER` wins.
+ * Otherwise look for `<config>/pulse/*-runtime` symlinks (the runtime
+ * socket dir, e.g. `~/.config/pulse/<hash>-runtime -> /tmp/pulse-XXXX`,
+ * whose socket is `<target>/native`), preferring the first (sorted,
+ * deterministic) candidate whose `native` socket exists, then fall back
+ * to `$XDG_RUNTIME_DIR/pulse/native`. The caller's *original* env/HOME
+ * must be used here: the native-client launch overrides
+ * `XDG_CONFIG_HOME` with an isolated scratch dir, which must not hide
+ * the real PulseAudio config.
+ */
+export function resolvePulseServer(
+  options: PulseServerResolveOptions = {},
+): string | undefined {
+  const env = options.env ?? options.baseEnv ?? process.env;
+  const explicit = (options.pulseServer ?? env["PULSE_SERVER"] ?? "").trim();
+  if (explicit !== "") return explicit;
+  const existsFn = options.existsFn ?? ((candidate: string) => existsSync(candidate));
+  const readdirFn =
+    options.readdirFn ??
+    ((dir: string): string[] =>
+      (readdirSync(dir) as Array<string | { name: string }>).map((entry) =>
+        typeof entry === "string" ? entry : entry.name,
+      ));
+  const readlinkFn = options.readlinkFn ?? ((linkPath: string) => readlinkSync(linkPath, "utf-8"));
+  const homeDir = options.homeDir ?? env["HOME"];
+  const configHome =
+    options.xdgConfigHome ?? env["XDG_CONFIG_HOME"] ?? (homeDir ? path.join(homeDir, ".config") : undefined);
+  const pulseDir =
+    options.pulseConfigDir ?? options.configDir ?? (configHome ? path.join(configHome, "pulse") : undefined);
+  if (pulseDir) {
+    let entries: string[] = [];
+    try {
+      entries = [...readdirFn(pulseDir)].sort();
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      if (!entry.endsWith("-runtime")) continue;
+      let target: string;
+      try {
+        target = readlinkFn(path.join(pulseDir, entry)).trim();
+      } catch {
+        continue;
+      }
+      if (target === "") continue;
+      if (!path.isAbsolute(target)) target = path.resolve(pulseDir, target);
+      const nativePath = path.basename(target) === "native" ? target : path.join(target, "native");
+      if (existsFn(nativePath)) return nativePath;
+    }
+  }
+  const runtimeDir = options.xdgRuntimeDir ?? env["XDG_RUNTIME_DIR"];
+  if (runtimeDir) {
+    const candidate = path.join(runtimeDir, "pulse", "native");
+    if (existsFn(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+export const resolvePulseServerFromEnv = resolvePulseServer;
+export const findPulseServer = resolvePulseServer;
+
+/** Parse `pactl get-default-source` output, falling back when unusable. */
+export function audioSourceFromPactlOutput(
+  output: string | null | undefined,
+  fallback: string = DEFAULT_AUDIO_SOURCE_FALLBACK,
+): string {
+  const fallbackSource = validateAudioSource(fallback);
+  if (output === undefined || output === null) return fallbackSource;
+  const firstLine = output.split(/\r?\n/)[0]?.trim() ?? "";
+  if (firstLine === "" || /\s/.test(firstLine)) return fallbackSource;
+  return firstLine;
+}
+
+/**
+ * Resolve the audio source: an explicit source wins, otherwise
+ * `pactl get-default-source`, otherwise {@link DEFAULT_AUDIO_SOURCE_FALLBACK}.
+ * A missing/failed `pactl` is not fatal here — starting the capture with
+ * the fallback source is (and fails clearly) when the source is wrong.
+ */
+export async function resolveAudioSource(
+  input:
+    | string
+    | {
+        source?: string;
+        explicitSource?: string;
+        audioSource?: string;
+        runner?: CommandRunnerFn;
+        commandRunner?: CommandRunnerFn;
+        fallback?: string;
+      } = {},
+): Promise<string> {
+  const fallback = typeof input === "object" && input !== null ? (input.fallback ?? DEFAULT_AUDIO_SOURCE_FALLBACK) : DEFAULT_AUDIO_SOURCE_FALLBACK;
+  if (typeof input === "string") return validateAudioSource(input);
+  const explicit = input.audioSource ?? input.source ?? input.explicitSource;
+  if (explicit !== undefined && explicit.trim() !== "") return validateAudioSource(explicit);
+  const runner = input.runner ?? input.commandRunner;
+  if (runner) {
+    try {
+      const result = await runner(["pactl", "get-default-source"], { timeoutMs: 5000 });
+      if (result.code === 0) return audioSourceFromPactlOutput(result.stdout, fallback);
+    } catch {
+      // fall through to the documented fallback source
+    }
+  }
+  return validateAudioSource(fallback);
+}
+
+export const detectAudioSource = resolveAudioSource;
+
+/** Compact filter number formatting (6 decimal places, trailing zeros trimmed). */
+export function formatFilterNumber(value: number): string {
+  if (!Number.isFinite(value)) throw new UsageError(`audio filter value must be finite, got ${reprValue(value)}`);
+  const text = value.toFixed(6).replace(/0+$/, "").replace(/\.$/, "").replace(/^-0$/, "0");
+  return text === "" ? "0" : text;
+}
+
+/**
+ * Decompose a tempo ratio into a chain of `atempo` filters with each
+ * factor inside [0.5, 2.0] (ffmpeg `atempo` accepts 0.5..100, but
+ * chaining conservative factors keeps extreme ratios valid without
+ * relying on the widest documented range). The product of the chain
+ * equals the requested tempo (up to filter-string rounding).
+ */
+export function atempoChainForTempo(tempo: number): string[] {
+  if (typeof tempo !== "number" || !Number.isFinite(tempo) || tempo <= 0) {
+    throw new HarnessError(`audio tempo ratio must be a positive finite number, got ${reprValue(tempo)}`);
+  }
+  if (tempo < 0.01 || tempo > 100) {
+    throw new HarnessError(`audio tempo ratio ${tempo} is outside the supported range 0.01..100 for atempo chaining`);
+  }
+  const factors: number[] = [];
+  let remaining = tempo;
+  while (remaining > ATEMPO_MAX) {
+    factors.push(ATEMPO_MAX);
+    remaining /= ATEMPO_MAX;
+  }
+  while (remaining < ATEMPO_MIN) {
+    factors.push(ATEMPO_MIN);
+    remaining /= ATEMPO_MIN;
+  }
+  factors.push(remaining);
+  return factors.map((factor) => `atempo=${formatFilterNumber(factor)}`);
+}
+
+export function buildAtempoFilter(tempo: number): string {
+  return atempoChainForTempo(tempo).join(",");
+}
+
+export const atempoFiltersForTempo = atempoChainForTempo;
+export const tempoToAtempoChain = atempoChainForTempo;
+
+/** Wall-clock timestamps recorded immediately before/after one `export step 1`. */
+export interface AudioStepTimestamp {
+  index: number;
+  beforeMs: number;
+  /**
+   * Completion time: recorded only after `waitForExportHeldOrIdle`
+   * returns for this step (held again, or drained idle for the final
+   * frame) — never when the `export step 1` command merely queues
+   * the frame. The pose/step command itself is issued before the
+   * wait; `afterMs` marks when the frame is known complete.
+   */
+  afterMs: number;
+}
+
+export interface AudioAlignment {
+  firstKeptFrameIndex: number;
+  first_kept_frame_index: number;
+  lastFrameIndex: number;
+  last_frame_index: number;
+  trimStartSec: number;
+  trim_start_sec: number;
+  trimEndSec: number;
+  trim_end_sec: number;
+  capturedDurationSec: number;
+  captured_duration_sec: number;
+  targetDurationSec: number;
+  target_duration_sec: number;
+  videoDurationSec: number;
+  video_duration_sec: number;
+  tempo: number;
+  atempoChain: string[];
+  atempo_chain: string[];
+  atempoFilter: string;
+  atempo_filter: string;
+  framesFound: number;
+  frames_found: number;
+  fps: number;
+  sampleRate: number;
+  channels: number;
+}
+
+function normalizeStepTimestamp(
+  step: AudioStepTimestamp | { before_ms: number; after_ms: number } | { before: number; after: number },
+  fallbackIndex: number,
+): AudioStepTimestamp {
+  const record = step as Record<string, unknown>;
+  const before = metricNumber(record["beforeMs"] ?? record["before_ms"] ?? record["before"]);
+  const after = metricNumber(record["afterMs"] ?? record["after_ms"] ?? record["after"]);
+  if (before === null || after === null) {
+    throw new HarnessError(`audio step timestamp ${fallbackIndex} has no usable before/after wall-clock times`);
+  }
+  const index = metricNumber(record["index"]);
+  return { index: index ?? fallbackIndex, beforeMs: before, afterMs: after };
+}
+
+/**
+ * Align one segment's raw capture to its kept video frames. The first
+ * kept frame is exported step index `warmupFrames + trimStartFrames`;
+ * the last kept frame is `first + framesFound - 1`. Trimming the raw
+ * capture between those steps' wall-clock timestamps (relative to the
+ * recorder start) and tempo-adjusting by
+ * `capturedDuration / (framesFound / fps)` makes the audio length match
+ * the post-trim video duration despite small per-step timing drift.
+ */
+export function computeAudioAlignment(input: {
+  captureStartedAtMs: number;
+  capture_start_ms?: number;
+  stepTimestamps?: ReadonlyArray<AudioStepTimestamp | { before_ms: number; after_ms: number } | { before: number; after: number }>;
+  steps?: ReadonlyArray<AudioStepTimestamp | { before_ms: number; after_ms: number } | { before: number; after: number }>;
+  warmupFrames?: number;
+  trimStartFrames?: number;
+  trim_start_frames?: number;
+  framesFound?: number;
+  frames_found?: number;
+  fps: number;
+  sampleRate?: number;
+  channels?: number;
+}): AudioAlignment {
+  const captureStartedAtMs = input.captureStartedAtMs ?? input.capture_start_ms;
+  if (typeof captureStartedAtMs !== "number" || !Number.isFinite(captureStartedAtMs)) {
+    throw new HarnessError(`audio capture start timestamp must be finite, got ${reprValue(captureStartedAtMs)}`);
+  }
+  const fps = Number(input.fps);
+  if (!Number.isFinite(fps) || fps <= 0) {
+    throw new HarnessError(`audio alignment fps must be a positive finite number, got ${reprValue(input.fps)}`);
+  }
+  const warmupFrames = input.warmupFrames ?? 0;
+  const trimStartFrames = input.trimStartFrames ?? input.trim_start_frames ?? 0;
+  if (!Number.isInteger(warmupFrames) || warmupFrames < 0) {
+    throw new HarnessError(`audio alignment warmupFrames must be a nonnegative integer, got ${reprValue(warmupFrames)}`);
+  }
+  if (!Number.isInteger(trimStartFrames) || trimStartFrames < 0) {
+    throw new HarnessError(`audio alignment trimStartFrames must be a nonnegative integer, got ${reprValue(trimStartFrames)}`);
+  }
+  const framesFound = input.framesFound ?? input.frames_found;
+  if (framesFound === undefined || !Number.isInteger(framesFound) || framesFound < 1) {
+    throw new HarnessError(`audio alignment framesFound must be a positive integer, got ${reprValue(framesFound)}`);
+  }
+  const rawSteps = input.stepTimestamps ?? input.steps ?? [];
+  const steps = rawSteps.map((step, index) => normalizeStepTimestamp(step, index));
+  const firstKeptFrameIndex = warmupFrames + trimStartFrames;
+  const lastFrameIndex = firstKeptFrameIndex + framesFound - 1;
+  if (steps.length <= lastFrameIndex) {
+    throw new HarnessError(
+      `audio alignment needs step timestamps for kept frames ${firstKeptFrameIndex}..${lastFrameIndex} ` +
+        `but only ${steps.length} export step timestamps were recorded`,
+    );
+  }
+  const first = steps[firstKeptFrameIndex] as AudioStepTimestamp;
+  const last = steps[lastFrameIndex] as AudioStepTimestamp;
+  const trimStartSec = Math.max(0, (first.beforeMs - captureStartedAtMs) / 1000);
+  const trimEndSec = Math.max(trimStartSec, (last.afterMs - captureStartedAtMs) / 1000);
+  const capturedDurationSec = trimEndSec - trimStartSec;
+  if (!(capturedDurationSec > 0)) {
+    throw new HarnessError(
+      `audio alignment captured duration must be positive, got ${capturedDurationSec}s ` +
+        `(first kept step before=${first.beforeMs}ms, last step after=${last.afterMs}ms, capture start=${captureStartedAtMs}ms)`,
+    );
+  }
+  const targetDurationSec = framesFound / fps;
+  const tempo = capturedDurationSec / targetDurationSec;
+  const atempoChain = atempoChainForTempo(tempo);
+  const sampleRate = input.sampleRate ?? DEFAULT_AUDIO_SAMPLE_RATE;
+  const channels = input.channels ?? DEFAULT_AUDIO_CHANNELS;
+  return {
+    firstKeptFrameIndex,
+    first_kept_frame_index: firstKeptFrameIndex,
+    lastFrameIndex,
+    last_frame_index: lastFrameIndex,
+    trimStartSec,
+    trim_start_sec: trimStartSec,
+    trimEndSec,
+    trim_end_sec: trimEndSec,
+    capturedDurationSec,
+    captured_duration_sec: capturedDurationSec,
+    targetDurationSec,
+    target_duration_sec: targetDurationSec,
+    videoDurationSec: targetDurationSec,
+    video_duration_sec: targetDurationSec,
+    tempo,
+    atempoChain,
+    atempo_chain: atempoChain,
+    atempoFilter: atempoChain.join(","),
+    atempo_filter: atempoChain.join(","),
+    framesFound,
+    frames_found: framesFound,
+    fps,
+    sampleRate,
+    channels,
+  };
+}
+
+export const computeAudioTrim = computeAudioAlignment;
+export const calculateAudioAlignment = computeAudioAlignment;
+export const audioAlignmentForSegment = computeAudioAlignment;
+
+function validateAudioFormat(sampleRate: number, channels: number): { sampleRate: number; channels: number } {
+  if (!Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000) {
+    throw new UsageError(`audio sample rate must be an integer in 8000..192000, got ${reprValue(sampleRate)}`);
+  }
+  if (!Number.isInteger(channels) || channels < 1 || channels > 8) {
+    throw new UsageError(`audio channels must be an integer in 1..8, got ${reprValue(channels)}`);
+  }
+  return { sampleRate, channels };
+}
+
+/** ffmpeg PulseAudio raw-PCM capture argv (spawned without a shell). */
+export function buildAudioCaptureArgs(input: {
+  ffmpegPath: string;
+  source: string;
+  rawPath: string;
+  sampleRate?: number;
+  channels?: number;
+}): string[] {
+  if (!input.ffmpegPath?.trim()) throw new UsageError("--ffmpeg-path must be a nonempty path for audio capture");
+  const source = validateAudioSource(input.source);
+  if (!input.rawPath?.trim()) throw new UsageError("audio raw capture path must be nonempty");
+  const { sampleRate, channels } = validateAudioFormat(
+    input.sampleRate ?? DEFAULT_AUDIO_SAMPLE_RATE,
+    input.channels ?? DEFAULT_AUDIO_CHANNELS,
+  );
+  return [
+    input.ffmpegPath,
+    "-y",
+    "-f",
+    "pulse",
+    "-i",
+    source,
+    "-f",
+    "s16le",
+    "-ac",
+    String(channels),
+    "-ar",
+    String(sampleRate),
+    input.rawPath,
+  ];
+}
+
+export const buildPulseAudioCaptureArgs = buildAudioCaptureArgs;
+export const ffmpegPulseCaptureArgs = buildAudioCaptureArgs;
+
+/**
+ * Per-segment ffmpeg argv: decode raw s16le, trim to the kept-video
+ * window (`atrim`/`asetpts`), resample, tempo-adjust (`atempo`), and
+ * write a normalized WAV for the final concatenation.
+ */
+export function buildAudioSegmentProcessingArgs(input: {
+  ffmpegPath: string;
+  rawPath: string;
+  outPath: string;
+  alignment: Pick<AudioAlignment, "trimStartSec" | "trimEndSec" | "tempo">;
+  sampleRate?: number;
+  channels?: number;
+}): string[] {
+  if (!input.ffmpegPath?.trim()) throw new UsageError("--ffmpeg-path must be a nonempty path for audio processing");
+  if (!input.rawPath?.trim()) throw new UsageError("audio raw capture path must be nonempty");
+  if (!input.outPath?.trim()) throw new UsageError("audio processed output path must be nonempty");
+  const { sampleRate, channels } = validateAudioFormat(
+    input.sampleRate ?? DEFAULT_AUDIO_SAMPLE_RATE,
+    input.channels ?? DEFAULT_AUDIO_CHANNELS,
+  );
+  const { trimStartSec, trimEndSec, tempo } = input.alignment;
+  if (!Number.isFinite(trimStartSec) || trimStartSec < 0 || !Number.isFinite(trimEndSec) || trimEndSec <= trimStartSec) {
+    throw new HarnessError(`audio segment trim window must be positive, got start=${trimStartSec}s end=${trimEndSec}s`);
+  }
+  const filter =
+    `atrim=start=${formatFilterNumber(trimStartSec)}:end=${formatFilterNumber(trimEndSec)},` +
+    `asetpts=PTS-STARTPTS,aresample=${sampleRate},${buildAtempoFilter(tempo)},aresample=${sampleRate}`;
+  return [
+    input.ffmpegPath,
+    "-y",
+    "-f",
+    "s16le",
+    "-ar",
+    String(sampleRate),
+    "-ac",
+    String(channels),
+    "-i",
+    input.rawPath,
+    "-af",
+    filter,
+    "-c:a",
+    "pcm_s16le",
+    input.outPath,
+  ];
+}
+
+export const buildAudioTrimArgs = buildAudioSegmentProcessingArgs;
+
+/** Concatenation argv for the per-segment WAVs (filter concat, no shell/list file). */
+export function buildAudioConcatArgs(input: {
+  ffmpegPath: string;
+  inputs: string[];
+  outPath: string;
+}): string[] {
+  if (!input.ffmpegPath?.trim()) throw new UsageError("--ffmpeg-path must be a nonempty path for audio concatenation");
+  if (!input.outPath?.trim()) throw new UsageError("audio combined output path must be nonempty");
+  const inputs = input.inputs.filter((entry) => typeof entry === "string" && entry.trim() !== "");
+  if (inputs.length !== input.inputs.length || inputs.length === 0) {
+    throw new UsageError("audio concatenation needs at least one nonempty input path");
+  }
+  if (inputs.length === 1) {
+    return [input.ffmpegPath, "-y", "-i", inputs[0] as string, "-c:a", "pcm_s16le", input.outPath];
+  }
+  const inputsArgv = inputs.flatMap((entry) => ["-i", entry]);
+  const labels = inputs.map((_, index) => `[${index}:a]`).join("");
+  const filter = `${labels}concat=n=${inputs.length}:v=0:a=1[aout]`;
+  return [
+    input.ffmpegPath,
+    "-y",
+    ...inputsArgv,
+    "-filter_complex",
+    filter,
+    "-map",
+    "[aout]",
+    "-c:a",
+    "pcm_s16le",
+    input.outPath,
+  ];
+}
+
+export interface PcmPeakAnalysis {
+  peak: number;
+  peak_dbfs: number | null;
+  peakDbfs: number | null;
+  rms: number;
+  samples: number;
+}
+
+/** Peak/RMS amplitude of raw s16le PCM (optionally a byte slice of it). */
+export function analyzeRawS16lePeak(
+  data: Uint8Array,
+  opts: { offsetBytes?: number; byteLength?: number; startOffsetBytes?: number; lengthBytes?: number } = {},
+): PcmPeakAnalysis {
+  let offset = Math.trunc(opts.offsetBytes ?? opts.startOffsetBytes ?? 0);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  if (offset % 2 === 1) offset += 1;
+  const requestedLength = opts.byteLength ?? opts.lengthBytes;
+  const end =
+    requestedLength === undefined
+      ? data.length
+      : Math.min(data.length, offset + Math.max(0, Math.trunc(requestedLength)));
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let peak = 0;
+  let sumSquares = 0;
+  let samples = 0;
+  for (let pos = offset; pos + 1 < end; pos += 2) {
+    const value = view.getInt16(pos, true);
+    const amplitude = Math.abs(value) / 32768;
+    if (amplitude > peak) peak = amplitude;
+    sumSquares += amplitude * amplitude;
+    samples += 1;
+  }
+  const rms = samples > 0 ? Math.sqrt(sumSquares / samples) : 0;
+  const peakDbfs = peak > 0 ? 20 * Math.log10(peak) : null;
+  return { peak, peak_dbfs: peakDbfs, peakDbfs, rms, samples };
+}
+
+export const computeRawPcmPeak = analyzeRawS16lePeak;
+export const computePcmPeak = analyzeRawS16lePeak;
+
+export interface AudioCaptureStopResult {
+  rawPath: string;
+  raw_path: string;
+  source: string;
+  startedAtMs: number;
+  started_at_ms: number;
+  stoppedAtMs: number;
+  stopped_at_ms: number;
+  bytes: number;
+}
+
+export interface AudioCaptureHandle {
+  rawPath: string;
+  source: string;
+  startedAtMs: number;
+  stop(): Promise<AudioCaptureStopResult>;
+  terminate?: () => Promise<void> | void;
+}
+
+export interface AudioCaptureStartOptions {
+  ffmpegPath?: string;
+  source: string;
+  rawPath: string;
+  sampleRate?: number;
+  channels?: number;
+  env?: Record<string, string | undefined>;
+  baseEnv?: Record<string, string | undefined>;
+  pulseServer?: string;
+  nowFn?: () => number;
+  spawnFn?: (cmd: string[], opts: { env: Record<string, string> }) => ChildProcess;
+  startupGraceMs?: number;
+  stopTimeoutMs?: number;
+}
+
+export type AudioCaptureFactory = (
+  opts: AudioCaptureStartOptions & { ffmpegPath: string },
+) => Promise<AudioCaptureHandle> | AudioCaptureHandle;
+
+/**
+ * Small spawn-based PulseAudio recorder wrapper. Raw s16le output has
+ * no header, so killing the recorder never corrupts the capture.
+ * `stop()` terminates ffmpeg (SIGTERM, then SIGKILL), then fails
+ * clearly when the process died early or produced zero bytes — an
+ * explicit `--audio` capture is never silently omitted.
+ */
+export class PulseAudioCapture implements AudioCaptureHandle {
+  readonly source: string;
+  readonly rawPath: string;
+  readonly startedAtMs: number;
+  private readonly proc: ChildProcess | null;
+  private readonly nowFn: () => number;
+  private readonly stopTimeoutMs: number;
+  private logText = "";
+  private exited = false;
+  private exitCode: number | null = null;
+  private spawnError: Error | null = null;
+  private stopRequested = false;
+  private exitedBeforeStop = false;
+  private exitWaiters: Array<() => void> = [];
+  private stopPromise: Promise<AudioCaptureStopResult> | null = null;
+
+  constructor(opts: AudioCaptureStartOptions & { ffmpegPath: string }) {
+    this.source = validateAudioSource(opts.source);
+    this.rawPath = opts.rawPath;
+    this.nowFn = opts.nowFn ?? Date.now;
+    this.startedAtMs = this.nowFn();
+    this.stopTimeoutMs = opts.stopTimeoutMs ?? 5000;
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(opts.env ?? opts.baseEnv ?? process.env)) {
+      if (value !== undefined) env[key] = value;
+    }
+    const pulseServer =
+      opts.pulseServer?.trim() || env["PULSE_SERVER"]?.trim() || resolvePulseServer({ env });
+    if (pulseServer) env["PULSE_SERVER"] = pulseServer;
+    const cmd = buildAudioCaptureArgs({
+      ffmpegPath: opts.ffmpegPath,
+      source: this.source,
+      rawPath: this.rawPath,
+      sampleRate: opts.sampleRate,
+      channels: opts.channels,
+    });
+    try {
+      this.proc = opts.spawnFn
+        ? opts.spawnFn(cmd, { env })
+        : spawn(cmd[0] as string, cmd.slice(1), { env, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      this.proc = null;
+      this.spawnError = error instanceof Error ? error : new Error(String(error));
+      this.exited = true;
+      this.exitCode = -1;
+      return;
+    }
+    const append = (chunk: Buffer) => {
+      this.logText += chunk.toString("utf-8");
+      if (this.logText.length > 65536) this.logText = this.logText.slice(-65536);
+    };
+    this.proc.stdout?.on("data", append);
+    this.proc.stderr?.on("data", append);
+    this.proc.once("error", (error) => {
+      this.spawnError = error instanceof Error ? error : new Error(String(error));
+      this.logText += `${scrub(error)}\n`;
+      this.finish(null);
+    });
+    this.proc.once("exit", (code) => this.finish(code));
+  }
+
+  private finish(code: number | null): void {
+    if (this.exited) return;
+    this.exited = true;
+    this.exitCode = code;
+    if (!this.stopRequested) this.exitedBeforeStop = true;
+    for (const resolve of this.exitWaiters.splice(0)) resolve();
+  }
+
+  get pid(): number | undefined {
+    return this.proc?.pid;
+  }
+
+  poll(): number | null {
+    if (!this.exited) return null;
+    return this.exitCode ?? -1;
+  }
+
+  /** Spawn/startup failure observed so far, if any. */
+  startError(): string | null {
+    if (this.spawnError) return `audio capture failed to start for source ${reprValue(this.source)}: ${scrub(this.spawnError)}`;
+    if (this.exitedBeforeStop) {
+      return `audio capture exited during startup (code ${this.exitCode}) for source ${reprValue(this.source)}: ${scrub(this.logText.slice(-500))}`;
+    }
+    return null;
+  }
+
+  tail(limit = 2000): string {
+    return scrub(this.logText.slice(-limit));
+  }
+
+  private waitExit(timeoutMs: number): Promise<void> {
+    if (this.exited) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        this.exitWaiters = this.exitWaiters.filter((w) => w !== onExit);
+        resolve();
+      }, timeoutMs);
+      const onExit = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      this.exitWaiters.push(onExit);
+    });
+  }
+
+  stop(): Promise<AudioCaptureStopResult> {
+    if (!this.stopPromise) this.stopPromise = this.stopOnce();
+    return this.stopPromise;
+  }
+
+  private async stopOnce(): Promise<AudioCaptureStopResult> {
+    this.stopRequested = true;
+    if (this.spawnError) {
+      throw new HarnessError(
+        `audio capture failed to start for source ${reprValue(this.source)} at ${reprValue(this.rawPath)}: ${scrub(this.spawnError)}`,
+      );
+    }
+    if (!this.exited && this.proc) {
+      try {
+        this.proc.kill("SIGTERM");
+      } catch {
+        // best effort; SIGKILL below is the backstop
+      }
+      await this.waitExit(this.stopTimeoutMs);
+      if (!this.exited) {
+        try {
+          this.proc.kill("SIGKILL");
+        } catch {
+          // best effort cleanup
+        }
+        await this.waitExit(2000);
+      }
+    }
+    const stoppedAtMs = this.nowFn();
+    let bytes = 0;
+    try {
+      bytes = (await stat(this.rawPath)).size;
+    } catch {
+      bytes = 0;
+    }
+    if (this.exitedBeforeStop && this.exitCode !== 0) {
+      throw new HarnessError(
+        `audio capture exited with code ${this.exitCode} before it was stopped for source ${reprValue(this.source)}: ${scrub(this.logText.slice(-500))}`,
+      );
+    }
+    if (bytes === 0) {
+      throw new HarnessError(
+        `audio capture produced no bytes for source ${reprValue(this.source)} at ${reprValue(this.rawPath)} ` +
+          `(ffmpeg tail: ${scrub(this.logText.slice(-500)) || "empty"})`,
+      );
+    }
+    const result: AudioCaptureStopResult = {
+      rawPath: this.rawPath,
+      raw_path: this.rawPath,
+      source: this.source,
+      startedAtMs: this.startedAtMs,
+      started_at_ms: this.startedAtMs,
+      stoppedAtMs,
+      stopped_at_ms: stoppedAtMs,
+      bytes,
+    };
+    this.proc?.stdout?.destroy?.();
+    this.proc?.stderr?.destroy?.();
+    return result;
+  }
+
+  async terminate(): Promise<void> {
+    try {
+      if (this.exited || !this.proc) return;
+      this.proc.kill("SIGKILL");
+      await this.waitExit(2000);
+    } catch {
+      // best-effort cleanup
+    }
+  }
+}
+
+/**
+ * Start a PulseAudio capture and verify it survives a short startup
+ * grace window (a bad source/server makes ffmpeg exit immediately).
+ */
+export async function startPulseAudioCapture(
+  opts: AudioCaptureStartOptions & { ffmpegPath: string },
+): Promise<PulseAudioCapture> {
+  const capture = new PulseAudioCapture(opts);
+  const graceMs = opts.startupGraceMs ?? 100;
+  if (graceMs > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, graceMs));
+  }
+  const failure = capture.startError();
+  if (failure) {
+    await capture.terminate();
+    throw new HarnessError(failure);
+  }
+  return capture;
+}
+
+export const startAudioCapture = startPulseAudioCapture;
+export const createPulseAudioCapture = startPulseAudioCapture;
+
+export interface AudioSegmentMetadata {
+  scene_id: string;
+  segment_index: number;
+  artifact_name: string;
+  source: string;
+  raw_path: string;
+  processed_path: string;
+  wav_path: string;
+  capture_started_at_ms: number | null;
+  capture_stopped_at_ms: number | null;
+  bytes: number | null;
+  trim_start_sec: number;
+  trim_end_sec: number;
+  captured_duration_sec: number;
+  target_duration_sec: number;
+  video_duration_sec: number;
+  duration_sec: number;
+  tempo: number;
+  atempo_chain: string[];
+  atempo_filter: string;
+  peak: number | null;
+  peak_dbfs: number | null;
+  rms: number | null;
+  warnings: string[];
+}
+
+export interface AudioOutcome {
+  enabled: true;
+  source: string;
+  bitrate: string;
+  pulse_server: string | null;
+  pulseServer: string | null;
+  segments: AudioSegmentMetadata[];
+  raw_files: string[];
+  files: string[];
+  processed_files: string[];
+  combined_path: string;
+  combined_wav_path: string;
+  final_audio_path: string;
+  audio_path: string;
+  combinedPath: string;
+  finalAudioPath: string;
+  duration_sec: number;
+  total_duration_sec: number;
+  warnings: string[];
+}
+
+export interface AudioSegmentProcessingInput {
+  sceneId: string;
+  scene_id?: string;
+  segmentIndex: number;
+  segment_index?: number;
+  artifactName?: string;
+  source: string;
+  rawPath: string;
+  processedPath: string;
+  captureStartedAtMs?: number | null;
+  captureStoppedAtMs?: number | null;
+  bytes?: number | null;
+  alignment: AudioAlignment;
+}
+
+/**
+ * Process every segment's raw capture into a normalized WAV
+ * (trim/tempo/resample), measuring the trimmed peak from the raw PCM,
+ * then concatenate in scene order into the combined WAV that the
+ * final encode muxes as AAC. Fails clearly on any ffmpeg error or
+ * missing/empty intermediate — audio is never silently dropped.
+ */
+export async function processAudioSegments(
+  runner: CommandRunnerFn,
+  input: {
+    ffmpegPath: string;
+    segments: AudioSegmentProcessingInput[];
+    combinedPath: string;
+    bitrate?: string;
+    pulseServer?: string | null;
+    sampleRate?: number;
+    channels?: number;
+  },
+): Promise<AudioOutcome> {
+  if (input.segments.length === 0) {
+    throw new HarnessError("audio processing needs at least one captured segment");
+  }
+  const sampleRate = input.sampleRate ?? DEFAULT_AUDIO_SAMPLE_RATE;
+  const channels = input.channels ?? DEFAULT_AUDIO_CHANNELS;
+  validateAudioFormat(sampleRate, channels);
+  const bitrate = validateAudioBitrate(input.bitrate ?? DEFAULT_AUDIO_BITRATE);
+  const source = validateAudioSource((input.segments[0] as AudioSegmentProcessingInput).source);
+  const frameBytes = 2 * channels;
+  const segments: AudioSegmentMetadata[] = [];
+  const warnings: string[] = [];
+  for (const segment of input.segments) {
+    const sceneId = segment.sceneId ?? segment.scene_id;
+    const segmentIndex = segment.segmentIndex ?? segment.segment_index ?? segments.length;
+    const artifactName = segment.artifactName ?? segmentArtifactName(sceneId, segmentIndex);
+    const alignment = segment.alignment;
+    if (!alignment) {
+      throw new HarnessError(`audio alignment is missing for scene ${reprValue(sceneId)} segment ${segmentIndex}`);
+    }
+    const argv = buildAudioSegmentProcessingArgs({
+      ffmpegPath: input.ffmpegPath,
+      rawPath: segment.rawPath,
+      outPath: segment.processedPath,
+      alignment,
+      sampleRate,
+      channels,
+    });
+    const result = await runner(argv, { timeoutMs: 10 * 60 * 1000 });
+    if (result.code !== 0) {
+      throw new HarnessError(
+        `ffmpeg audio processing failed for scene ${reprValue(sceneId)} with code ${result.code}: ${scrub((result.stderr || result.stdout).slice(-1000))}`,
+      );
+    }
+    const processedStat = await stat(segment.processedPath).catch(() => null);
+    if (processedStat === null || processedStat.size === 0) {
+      throw new HarnessError(`ffmpeg audio processing produced no output for scene ${reprValue(sceneId)} at ${segment.processedPath}`);
+    }
+    // Peak/RMS over the trimmed window of the raw capture. A silent
+    // track is valid media (sound assets may not be prepared yet) but
+    // is always reported as a warning instead of pretending sound exists.
+    let peak: number | null = null;
+    let peakDbfs: number | null = null;
+    let rms: number | null = null;
+    const segmentWarnings: string[] = [];
+    try {
+      const raw = await readFile(segment.rawPath);
+      const startByte = Math.floor(alignment.trimStartSec * sampleRate) * frameBytes;
+      const lengthBytes = Math.floor(alignment.capturedDurationSec * sampleRate) * frameBytes;
+      const analysis = analyzeRawS16lePeak(raw, { offsetBytes: startByte, byteLength: lengthBytes });
+      peak = analysis.peak;
+      peakDbfs = analysis.peak_dbfs;
+      rms = analysis.rms;
+      if (raw.length < startByte + lengthBytes) {
+        segmentWarnings.push(
+          `raw capture is shorter than the aligned trim window for scene ${reprValue(sceneId)} ` +
+            `(${raw.length} bytes available, ${(startByte + lengthBytes) / frameBytes / sampleRate}s needed)`,
+        );
+      }
+      if (analysis.samples === 0) {
+        segmentWarnings.push(`no PCM samples in the trimmed audio window for scene ${reprValue(sceneId)}`);
+      } else if (peak === 0) {
+        segmentWarnings.push(
+          `silent audio for scene ${reprValue(sceneId)} (peak 0): sound assets may not be prepared; ` +
+            `run horizon-prepare sounds and re-export for game audio`,
+        );
+      } else if (peakDbfs !== null && peakDbfs < -60) {
+        segmentWarnings.push(`very quiet audio for scene ${reprValue(sceneId)} (peak ${formatFilterNumber(peak)} / ${formatFilterNumber(peakDbfs)} dBFS)`);
+      }
+    } catch (error) {
+      segmentWarnings.push(`could not measure audio peak for scene ${reprValue(sceneId)}: ${scrub(error)}`);
+    }
+    warnings.push(...segmentWarnings);
+    segments.push({
+      scene_id: sceneId,
+      segment_index: segmentIndex,
+      artifact_name: artifactName,
+      source: segment.source,
+      raw_path: segment.rawPath,
+      processed_path: segment.processedPath,
+      wav_path: segment.processedPath,
+      capture_started_at_ms: segment.captureStartedAtMs ?? null,
+      capture_stopped_at_ms: segment.captureStoppedAtMs ?? null,
+      bytes: segment.bytes ?? null,
+      trim_start_sec: alignment.trimStartSec,
+      trim_end_sec: alignment.trimEndSec,
+      captured_duration_sec: alignment.capturedDurationSec,
+      target_duration_sec: alignment.targetDurationSec,
+      video_duration_sec: alignment.targetDurationSec,
+      duration_sec: alignment.targetDurationSec,
+      tempo: alignment.tempo,
+      atempo_chain: [...alignment.atempoChain],
+      atempo_filter: alignment.atempoFilter,
+      peak,
+      peak_dbfs: peakDbfs,
+      rms,
+      warnings: segmentWarnings,
+    });
+  }
+  const concatArgv = buildAudioConcatArgs({
+    ffmpegPath: input.ffmpegPath,
+    inputs: segments.map((segment) => segment.processed_path),
+    outPath: input.combinedPath,
+  });
+  const concatResult = await runner(concatArgv, { timeoutMs: 10 * 60 * 1000 });
+  if (concatResult.code !== 0) {
+    throw new HarnessError(
+      `ffmpeg audio concatenation failed with code ${concatResult.code}: ${scrub((concatResult.stderr || concatResult.stdout).slice(-1000))}`,
+    );
+  }
+  const combinedStat = await stat(input.combinedPath).catch(() => null);
+  if (combinedStat === null || combinedStat.size === 0) {
+    throw new HarnessError(`ffmpeg audio concatenation produced no output at ${input.combinedPath}`);
+  }
+  if (segments.some((segment) => segment.peak === 0)) {
+    warnings.push(
+      "one or more audio segments are silent (peak 0): the muxed track is valid but quiet; " +
+        "prepare sound assets with horizon-prepare sounds for real game audio",
+    );
+  }
+  const durationSec = segments.reduce((sum, segment) => sum + segment.target_duration_sec, 0);
+  return {
+    enabled: true,
+    source,
+    bitrate,
+    pulse_server: input.pulseServer ?? null,
+    pulseServer: input.pulseServer ?? null,
+    segments,
+    raw_files: segments.map((segment) => segment.raw_path),
+    files: segments.map((segment) => segment.raw_path),
+    processed_files: segments.map((segment) => segment.processed_path),
+    combined_path: input.combinedPath,
+    combined_wav_path: input.combinedPath,
+    final_audio_path: input.combinedPath,
+    audio_path: input.combinedPath,
+    combinedPath: input.combinedPath,
+    finalAudioPath: input.combinedPath,
+    duration_sec: durationSec,
+    total_duration_sec: durationSec,
+    warnings,
+  };
+}
+
+export const processAudioSegmentsWithFfmpeg = processAudioSegments;
+
 export function buildFfmpegEncodeArgs(input: {
   ffmpegPath: string;
   fps: number;
   pattern: string;
   crf: number;
   outPath: string;
+  /**
+   * Combined WAV audio track to mux (`--audio` only). When set, the
+   * encode maps the sequence video + this audio input and encodes
+   * AAC (`-map 0:v -map 1:a -c:a aac`); without it the argv is the
+   * legacy video-only encode, byte for byte.
+   */
+  audioPath?: string;
+  /** AAC bitrate for the muxed track (default {@link DEFAULT_AUDIO_BITRATE}). */
+  audioBitrate?: string;
 }): string[] {
-  return [
+  const argv = [
     input.ffmpegPath,
     "-y",
     "-framerate",
     String(input.fps),
     "-i",
     input.pattern,
+  ];
+  if (input.audioPath !== undefined) {
+    if (!input.audioPath.trim()) {
+      throw new UsageError("audio path for the ffmpeg encode must be nonempty when audio muxing is requested");
+    }
+    argv.push("-i", input.audioPath);
+  }
+  argv.push(
     "-c:v",
     "libx264",
     "-pix_fmt",
@@ -1925,8 +3720,21 @@ export function buildFfmpegEncodeArgs(input: {
     String(Math.trunc(input.crf)),
     "-r",
     String(input.fps),
-    input.outPath,
-  ];
+  );
+  if (input.audioPath !== undefined) {
+    argv.push(
+      "-map",
+      "0:v",
+      "-map",
+      "1:a",
+      "-c:a",
+      "aac",
+      "-b:a",
+      validateAudioBitrate(input.audioBitrate ?? DEFAULT_AUDIO_BITRATE),
+    );
+  }
+  argv.push(input.outPath);
+  return argv;
 }
 
 /** Normalized view of a tolerant `export status` reply. */
@@ -3176,9 +4984,25 @@ export function buildNativeClientCommand(input: {
   renderDistance?: number;
   width?: number;
   height?: number;
+  /**
+   * Opt-in game audio (`--audio` export playback only). When enabled
+   * the launch sets `HORIZON_AUDIO=1`, removes `HORIZON_NO_AUDIO`, and
+   * resolves `PULSE_SERVER` (see {@link resolvePulseServer}) from the
+   * caller's original env when absent. Aliases: `audioEnabled`,
+   * `enableAudio`. Default (unset/false) keeps the legacy
+   * `HORIZON_NO_AUDIO=1` behavior.
+   */
+  audio?: boolean;
+  /** Alias for {@link buildNativeClientCommand}`s `audio` option. */
+  audioEnabled?: boolean;
+  /** Alias for {@link buildNativeClientCommand}`s `audio` option. */
+  enableAudio?: boolean;
+  /** Explicit PulseAudio server socket; wins over env/symlink discovery. */
+  pulseServer?: string;
 }): NativeClientLaunch {
+  const baseEnv = input.baseEnv ?? process.env;
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(input.baseEnv ?? process.env)) {
+  for (const [key, value] of Object.entries(baseEnv)) {
     if (value !== undefined) env[key] = value;
   }
   // Do NOT override HOME with the scratch dir: a real offscreen client
@@ -3186,7 +5010,23 @@ export function buildNativeClientCommand(input: {
   // Failed to open connection to X server"). Isolation is via the
   // `--home` CLI flag plus HORIZON_HOME / XDG dirs instead.
   env["HORIZON_HOME"] = input.homeDir;
-  env["HORIZON_NO_AUDIO"] = "1";
+  if (audioEnabledOf(input)) {
+    // Real game audio during export playback: cpal/ALSA needs a
+    // reachable PulseAudio server, which without PULSE_SERVER may
+    // only be discoverable via the ~/.config/pulse/*-runtime
+    // symlinks — resolved here from the caller's *original* env
+    // (before the isolated XDG_CONFIG_HOME override below).
+    delete env["HORIZON_NO_AUDIO"];
+    env["HORIZON_AUDIO"] = "1";
+    const pulseServer =
+      input.pulseServer?.trim() ||
+      env["PULSE_SERVER"]?.trim() ||
+      resolvePulseServer({ env: baseEnv });
+    if (pulseServer) env["PULSE_SERVER"] = pulseServer;
+  } else {
+    delete env["HORIZON_AUDIO"];
+    env["HORIZON_NO_AUDIO"] = "1";
+  }
   env["HORIZON_LAUNCHER_NO_SELF_UPDATE"] = "1";
   env["XDG_CONFIG_HOME"] = path.join(path.dirname(input.homeDir), "xdg-config");
   env["XDG_DATA_HOME"] = path.join(path.dirname(input.homeDir), "xdg-data");
@@ -3395,7 +5235,15 @@ export async function ensureFfmpeg(runner: CommandRunnerFn, ffmpegPath: string):
 
 export async function encodeVideoWithFfmpeg(
   runner: CommandRunnerFn,
-  input: { ffmpegPath: string; fps: number; pattern: string; crf: number; outPath: string },
+  input: {
+    ffmpegPath: string;
+    fps: number;
+    pattern: string;
+    crf: number;
+    outPath: string;
+    audioPath?: string;
+    audioBitrate?: string;
+  },
 ): Promise<string[]> {
   const argv = buildFfmpegEncodeArgs(input);
   let result: CommandRunResult;
@@ -4132,6 +5980,17 @@ export interface CinematicVideoArgs {
   /** Browser-mode viewport size only (default 320x180). */
   browserWidth?: number;
   browserHeight?: number;
+  /**
+   * Opt-in real audio capture/muxing (`--audio`, pose export only;
+   * default off). See {@link validateAudioExportOptions}.
+   */
+  audio?: boolean;
+  /** Alias of {@link CinematicVideoArgs.audio} (kept in sync by the CLI parser). */
+  audioEnabled?: boolean;
+  /** PulseAudio monitor source; auto-detected (`pactl`) when omitted. */
+  audioSource?: string;
+  /** AAC mux bitrate (default {@link DEFAULT_AUDIO_BITRATE}). */
+  audioBitrate?: string;
 }
 
 export interface RecordingOutcome {
@@ -4237,7 +6096,12 @@ export async function recordScenes(
     const radius = Math.trunc(Number(scene.chunk_area_radius ?? 2));
 
     await deps.adminChecked(WEATHER_CLEAR_COMMAND);
-    await deps.adminChecked("time set day");
+    // Per-shot time: `time set <time_set>` when the shot sets one,
+    // otherwise the historical `time set day` exactly.
+    const timeSetCommand = buildTimeSetCommand(shot);
+    sceneLog["time_command"] = timeSetCommand;
+    if (shot.time_set !== undefined) sceneLog["time_set"] = validateTimeSet(shot.time_set);
+    await deps.adminChecked(timeSetCommand);
     await deps.modChecked("POST", "/v1/tick-rate", { rate: Math.trunc(Number(shot.tick_rate)) }, "tick-rate");
     await deps.modChecked(
       "POST",
@@ -4311,6 +6175,23 @@ export async function recordScenes(
     const cameraPath = buildServerCameraPath(shot, scene.center);
     const holdMsAfterPreroll = cameraPathHoldMsAfterPreroll(shotDurationMs(shot), cameraPath.metadata.preroll_ms);
     sceneLog["camera_path"] = cameraPath.metadata;
+    // Validate scheduled sound cues *before* starting the path (a
+    // malformed cue fails before any segment/path exists), but only
+    // *execute* them after the segment-start capture below: a sound
+    // started before recording/segment-start would not necessarily
+    // exist when seeking in replay, because its transient packet
+    // would fall outside the exported segment.
+    const soundEvents = shot.sound_events;
+    const soundCueLog: SoundCueLogEntry[] = [];
+    if (soundEvents !== undefined) {
+      validateSoundEvents(soundEvents, {
+        sceneId: scene.id,
+        shotDurationMs: shotDurationMs(shot),
+        defaultTarget: args.name,
+      });
+      sceneLog["sound_events"] = soundCueLog;
+      sceneLog["sound_cues"] = soundCueLog;
+    }
     const sink: string[] = [];
     let startCap: Awaited<ReturnType<typeof captureRecordingElapsed>>;
     let endCap: Awaited<ReturnType<typeof captureRecordingElapsed>>;
@@ -4335,7 +6216,29 @@ export async function recordScenes(
       pathStarted = true;
       await sleepFn(cameraPath.metadata.preroll_ms);
       startCap = await captureRecordingElapsed(deps.control, deps.recordStartedAt, nowFn, signal);
-      await sleepFn(holdMsAfterPreroll);
+      if (soundEvents === undefined) {
+        await sleepFn(holdMsAfterPreroll);
+      } else {
+        // Scheduled cues fire during the hold, after startCap and
+        // before the end capture, so their packets are inside the
+        // exported segment; the runner absorbs admin execution time
+        // into later sleeps (real elapsed via nowFn) so the hold/path
+        // end is not overrun by cue latency. A failed cue throws
+        // here (and is logged in sceneLog["sound_events"]) to stop
+        // the path and fail the scene clearly.
+        await runSoundEventsDuringHold({
+          events: soundEvents,
+          holdMs: holdMsAfterPreroll,
+          execute: (command) => deps.adminChecked(command),
+          sleepFn,
+          nowFn,
+          defaultTarget: args.name,
+          center: scene.center,
+          sceneId: scene.id,
+          shotDurationMs: shotDurationMs(shot),
+          log: soundCueLog,
+        });
+      }
       endCap = await captureRecordingElapsed(deps.control, deps.recordStartedAt, nowFn, signal);
     } catch (error) {
       // Error cleanup: a started path must not keep driving the body
@@ -4902,6 +6805,39 @@ export interface ExportSegmentInput {
   expectedBodyPosition?: readonly number[] | number[];
   playerName?: string;
   replaySpeed: number;
+  /**
+   * Opt-in audio capture for this segment (pose mode only; rejected
+   * clearly in replay mode). When enabled a recorder is started just
+   * before `export start`, stopped after the export drains, and
+   * per-`export step 1` wall-clock timestamps are recorded for
+   * alignment (see {@link computeAudioAlignment}). Default off: no
+   * audio process is ever spawned.
+   */
+  audio?: boolean;
+  /** Alias for {@link ExportSegmentInput.audio}. */
+  audioEnabled?: boolean;
+  /** Alias for {@link ExportSegmentInput.audio}. */
+  enableAudio?: boolean;
+  /** ffmpeg binary for the capture (default `ffmpeg`). */
+  ffmpegPath?: string;
+  /** PulseAudio source to capture (default {@link DEFAULT_AUDIO_SOURCE_FALLBACK}). */
+  audioSource?: string;
+  /** Directory for the raw capture (production: `<out-dir>/audio`). */
+  audioDir?: string;
+  /** Explicit raw capture path; wins over {@link ExportSegmentInput.audioDir}. */
+  audioRawPath?: string;
+  /** Resolved PulseAudio server socket for the recorder/client env. */
+  pulseServer?: string;
+  /** Base env for the recorder process (defaults to the caller's env). */
+  audioEnv?: Record<string, string | undefined>;
+  /** Injectable capture starter (tests); defaults to {@link startPulseAudioCapture}. */
+  audioCaptureFactory?: AudioCaptureFactory;
+  /** Alias for {@link ExportSegmentInput.audioCaptureFactory}. */
+  audioCaptureStarter?: AudioCaptureFactory;
+  /** Raw capture sample rate (default 44100). */
+  audioSampleRate?: number;
+  /** Raw capture channel count (default stereo). */
+  audioChannels?: number;
 }
 
 /**
@@ -4975,6 +6911,38 @@ export function expandExportPosesWithWarmup(
 export const withExportWarmupPoses = expandExportPosesWithWarmup;
 export const buildExportPoseSequence = expandExportPosesWithWarmup;
 
+/**
+ * Per-segment audio capture/alignment evidence (`--audio` only; the
+ * field is absent on the result when audio is disabled). Trim/tempo
+ * fields are filled once the kept frame count is known; `alignment`
+ * carries the full {@link AudioAlignment} used to process the raw PCM.
+ */
+export interface AudioSegmentCaptureMetadata {
+  enabled: boolean;
+  source: string;
+  raw_path: string;
+  raw_file: string;
+  capture_started_at_ms: number | null;
+  capture_stopped_at_ms: number | null;
+  bytes: number | null;
+  step_timestamps: AudioStepTimestamp[];
+  first_kept_frame_index?: number;
+  last_frame_index?: number;
+  trim_start_sec?: number;
+  trim_start_ms?: number;
+  trim_end_sec?: number;
+  trim_end_ms?: number;
+  captured_duration_sec?: number;
+  target_duration_sec?: number;
+  video_duration_sec?: number;
+  tempo?: number;
+  atempo_chain?: string[];
+  atempo_filter?: string;
+  alignment?: AudioAlignment | null;
+  error?: string | null;
+  warnings: string[];
+}
+
 export interface ExportSegmentResult {
   export_camera: ExportCameraMode;
   scene_id: string;
@@ -5040,6 +7008,8 @@ export interface ExportSegmentResult {
   proof_frame_evaluation?: ProofFrameEvaluation;
   visual_suspicious?: boolean;
   poses_sent?: number;
+  /** Audio capture evidence; present only when `--audio` was enabled for this segment. */
+  audio?: AudioSegmentCaptureMetadata;
 }
 
 export interface ExportSceneSegmentDeps extends WaitOptions {
@@ -5060,6 +7030,32 @@ export interface ExportSceneSegmentDeps extends WaitOptions {
   snapshotFrames?: () => Promise<Set<string>>;
   collectFrames?: (before: Set<string>) => Promise<string[]>;
   proofFrameAnalyzer?: (files: string[]) => ProofFrameAnalysis[];
+  /** Opt-in audio capture override (see {@link ExportSegmentInput.audio}). */
+  audio?: boolean;
+  /** Alias for {@link ExportSceneSegmentDeps.audio}. */
+  audioEnabled?: boolean;
+  /** Alias for {@link ExportSceneSegmentDeps.audio}. */
+  enableAudio?: boolean;
+  /** ffmpeg binary for the capture when the input does not set one. */
+  ffmpegPath?: string;
+  /** PulseAudio source when the input does not set one. */
+  audioSource?: string;
+  /** Raw-capture directory when the input does not set one. */
+  audioDir?: string;
+  /** Explicit raw-capture path when the input does not set one. */
+  audioRawPath?: string;
+  /** Resolved PulseAudio server socket for the recorder env. */
+  pulseServer?: string;
+  /** Base env for the recorder process. */
+  audioEnv?: Record<string, string | undefined>;
+  /** Injectable capture starter (tests); defaults to the real Pulse recorder. */
+  audioCaptureFactory?: AudioCaptureFactory;
+  /** Alias for {@link ExportSceneSegmentDeps.audioCaptureFactory}. */
+  audioCaptureStarter?: AudioCaptureFactory;
+  /** Raw capture sample rate when the input does not set one. */
+  audioSampleRate?: number;
+  /** Raw capture channel count when the input does not set one. */
+  audioChannels?: number;
 }
 
 export async function exportSceneSegment(
@@ -5155,7 +7151,71 @@ export async function exportSceneSegment(
   const logFn = deps.logFn;
   const log = (message: string): void => logExportProgress(message, logFn);
   const cmd = (line: string, timeout = 30): Promise<unknown> => trackedNativeCommand(client, line, timeout, onCommand);
+  // Opt-in audio capture state. Everything stays inert (no process, no
+  // timestamps) unless audio was explicitly enabled for this segment.
+  const audioEnabled = audioEnabledOf({
+    audio: input.audio ?? deps.audio,
+    audioEnabled: input.audioEnabled ?? deps.audioEnabled,
+    enableAudio: input.enableAudio ?? deps.enableAudio,
+  });
+  const audioNow: () => number = deps.nowFn ?? Date.now;
+  const audioStepTimestamps: AudioStepTimestamp[] = [];
+  let audioHandle: AudioCaptureHandle | null = null;
+  let audioStopped = false;
+  let audioStopResult: AudioCaptureStopResult | null = null;
+  let audioRawPath: string | undefined;
+  let audioCaptureStartedAtMs: number | undefined;
+  const stopAudioCapture = async (): Promise<AudioCaptureStopResult> => {
+    if (audioStopResult) return audioStopResult;
+    if (!audioHandle) {
+      throw new HarnessError(`audio capture for scene ${reprValue(input.sceneId)} was never started`);
+    }
+    // Mark stopped *before* awaiting so a failing stop is never retried
+    // and the recorder process can never be left running by cleanup.
+    audioStopped = true;
+    const stopped = await audioHandle.stop();
+    const bytes = typeof stopped?.bytes === "number" ? stopped.bytes : 0;
+    if (!stopped || bytes <= 0) {
+      throw new HarnessError(
+        `audio capture produced no bytes for scene ${reprValue(input.sceneId)} ` +
+          `at ${reprValue(stopped?.rawPath ?? audioRawPath ?? "unknown")}`,
+      );
+    }
+    audioStopResult = stopped;
+    if (stopped.rawPath) audioRawPath = stopped.rawPath;
+    if (audioCaptureStartedAtMs === undefined && typeof stopped.startedAtMs === "number") {
+      audioCaptureStartedAtMs = stopped.startedAtMs;
+    }
+    return stopped;
+  };
+  const attachPartialAudioMetadata = (errorText: string | null): void => {
+    if (!audioEnabled || result.audio) return;
+    const source =
+      input.audioSource ?? deps.audioSource ?? audioHandle?.source ?? DEFAULT_AUDIO_SOURCE_FALLBACK;
+    result.audio = {
+      enabled: true,
+      source,
+      raw_path: audioRawPath ?? audioHandle?.rawPath ?? "",
+      raw_file: audioRawPath ?? audioHandle?.rawPath ?? "",
+      capture_started_at_ms: audioCaptureStartedAtMs ?? audioHandle?.startedAtMs ?? audioStopResult?.startedAtMs ?? null,
+      capture_stopped_at_ms: audioStopResult?.stoppedAtMs ?? null,
+      bytes: audioStopResult?.bytes ?? null,
+      step_timestamps: [...audioStepTimestamps],
+      alignment: null,
+      error: errorText,
+      warnings: [],
+    };
+  };
   try {
+    if (audioEnabled && exportCameraMode !== "pose") {
+      throw new HarnessError(
+        `audio capture requires --export-camera pose for scene ${reprValue(input.sceneId)}: ` +
+          `replay-mode audio capture is unsupported (alignment needs per-frame export step timestamps)`,
+      );
+    }
+    if (audioEnabled) {
+      validateAudioSource(input.audioSource ?? deps.audioSource ?? DEFAULT_AUDIO_SOURCE_FALLBACK);
+    }
     // Pose mode resolves deterministic per-frame poses from the shot
     // orbit timestamps. Neither mode depends on `camera path play`
     // (or its async reply): racing it against `export step` let the
@@ -5264,6 +7324,62 @@ export async function exportSceneSegment(
     // total, discards exactly those warmup frames below, then
     // editorially trims `trimStartFrames` production frames,
     // before proof/copy/encode.
+    if (audioEnabled) {
+      // Start the recorder just before `export start` so the raw
+      // capture only spans this segment's export (plus readiness
+      // drain). Production passes audioDir=<out-dir>/audio, giving
+      // <out-dir>/audio/segment-NNN-<scene>.raw (index-unique, so
+      // colliding scene ids can never overwrite each other).
+      const artifactName = resolveSegmentExportName(input.sceneId, input.segmentIndex ?? input.segment_index);
+      const audioDir = input.audioDir ?? deps.audioDir;
+      audioRawPath =
+        input.audioRawPath ??
+        deps.audioRawPath ??
+        (audioDir ? path.join(audioDir, `segment-${artifactName}.raw`) : `segment-${artifactName}.raw`);
+      try {
+        await mkdir(path.dirname(audioRawPath), { recursive: true });
+      } catch (error) {
+        throw new HarnessError(
+          `audio capture directory for scene ${reprValue(input.sceneId)} could not be created at ${reprValue(audioRawPath)}: ${scrub(error)}`,
+        );
+      }
+      const audioEnv: Record<string, string> = {};
+      for (const [key, value] of Object.entries(input.audioEnv ?? deps.audioEnv ?? process.env)) {
+        if (value !== undefined) audioEnv[key] = value;
+      }
+      const pulseServer =
+        input.pulseServer?.trim() ||
+        deps.pulseServer?.trim() ||
+        audioEnv["PULSE_SERVER"]?.trim() ||
+        resolvePulseServer({ env: input.audioEnv ?? deps.audioEnv ?? process.env });
+      if (pulseServer) audioEnv["PULSE_SERVER"] = pulseServer;
+      delete audioEnv["HORIZON_NO_AUDIO"];
+      audioEnv["HORIZON_AUDIO"] = "1";
+      const factory: AudioCaptureFactory =
+        input.audioCaptureFactory ?? deps.audioCaptureFactory ?? input.audioCaptureStarter ?? deps.audioCaptureStarter ?? startPulseAudioCapture;
+      const captureOpts: AudioCaptureStartOptions & { ffmpegPath: string } = {
+        ffmpegPath: input.ffmpegPath ?? deps.ffmpegPath ?? "ffmpeg",
+        source: validateAudioSource(input.audioSource ?? deps.audioSource ?? DEFAULT_AUDIO_SOURCE_FALLBACK),
+        rawPath: audioRawPath,
+        sampleRate: input.audioSampleRate ?? deps.audioSampleRate,
+        channels: input.audioChannels ?? deps.audioChannels,
+        env: audioEnv,
+        pulseServer,
+        nowFn: audioNow,
+      };
+      try {
+        audioHandle = await factory(captureOpts);
+      } catch (error) {
+        throw new HarnessError(
+          `audio capture failed to start for scene ${reprValue(input.sceneId)} source ${reprValue(captureOpts.source)}: ${scrub(error)}`,
+        );
+      }
+      if (audioHandle.rawPath) audioRawPath = audioHandle.rawPath;
+      audioCaptureStartedAtMs = audioHandle.startedAtMs ?? audioNow();
+      log(
+        `[export] scene ${input.sceneId} audio capture start source=${captureOpts.source} raw_path=${audioRawPath} started_at_ms=${audioCaptureStartedAtMs}`,
+      );
+    }
     const exportStartLine =
       `export start ${exportName} --size ${Math.trunc(input.width)}x${Math.trunc(input.height)} ` +
       `--fps ${Math.trunc(input.fps)} --frames ${totalExportFrames} --hold --no-settle`;
@@ -5308,6 +7424,7 @@ export async function exportSceneSegment(
         if (posesSent % 25 === 0) {
           log(`[export] scene ${input.sceneId} posing poses_sent=${posesSent}/${poses.length}`);
         }
+        const audioStepBeforeMs = audioEnabled ? audioNow() : 0;
         await cmd("export step 1", 600);
         // After each step wait for held again before posing the next
         // frame — except that the final step never becomes held: the
@@ -5322,6 +7439,14 @@ export async function exportSceneSegment(
         // still reports any shortfall if the native export drained
         // before every requested frame was written.
         const afterStepReply = await waitForExportHeldOrIdle(client, { ...deps, onCommand, logFn });
+        if (audioEnabled) {
+          // Timestamp precision: `export step 1` only queues the
+          // frame; completion is known only now, after the held/idle
+          // wait returns (for the final drained frame too, before
+          // the break below). Record `afterMs` at completion so the
+          // audio trim ends at the last kept frame's real finish.
+          audioStepTimestamps.push({ index, beforeMs: audioStepBeforeMs, afterMs: audioNow() });
+        }
         if (!parseExportStatus(afterStepReply).held) {
           log(
             `[export] scene ${input.sceneId} export drained after step poses_sent=${posesSent}/${poses.length} status=${exportStatusSignature(afterStepReply)}`,
@@ -5334,6 +7459,18 @@ export async function exportSceneSegment(
     // Wait for the drained completion/idle state, which is distinct
     // from the intermediate held state (pose mode) above.
     await waitForExportIdle(client, { ...deps, onCommand, logFn });
+
+    if (audioEnabled) {
+      // Stop after the drain/idle wait: the raw file then spans the
+      // whole export; trimming to the kept frames happens below via
+      // the step timestamps (audio after the last kept frame is cut).
+      // A recorder that produced no bytes fails the segment here
+      // instead of silently omitting audio downstream.
+      const stopped = await stopAudioCapture();
+      log(
+        `[export] scene ${input.sceneId} audio capture stop raw_path=${stopped.rawPath} bytes=${stopped.bytes} started_at_ms=${stopped.startedAtMs} stopped_at_ms=${stopped.stoppedAtMs}`,
+      );
+    }
 
     const collected = deps.collectFrames ? await deps.collectFrames(before) : [];
     const collectedSorted = sortFrameFiles(collected);
@@ -5395,6 +7532,70 @@ export async function exportSceneSegment(
       // frames still encode; overall verdict reflects it via `error`.
       result.passed = false;
     }
+    if (audioEnabled) {
+      const audioSource = validateAudioSource(input.audioSource ?? deps.audioSource ?? audioHandle?.source ?? DEFAULT_AUDIO_SOURCE_FALLBACK);
+      const stoppedAudio = audioStopResult as AudioCaptureStopResult | null;
+      try {
+        if (!stoppedAudio) {
+          throw new HarnessError(`audio capture for scene ${reprValue(input.sceneId)} was not stopped after the export drain`);
+        }
+        const alignment = computeAudioAlignment({
+          captureStartedAtMs: audioCaptureStartedAtMs ?? stoppedAudio.startedAtMs ?? audioHandle?.startedAtMs ?? 0,
+          stepTimestamps: audioStepTimestamps,
+          warmupFrames,
+          trimStartFrames,
+          framesFound: result.frames_found,
+          fps: input.fps,
+          sampleRate: input.audioSampleRate ?? deps.audioSampleRate,
+          channels: input.audioChannels ?? deps.audioChannels,
+        });
+        result.audio = {
+          enabled: true,
+          source: audioSource,
+          raw_path: audioRawPath ?? stoppedAudio.rawPath,
+          raw_file: audioRawPath ?? stoppedAudio.rawPath,
+          capture_started_at_ms: audioCaptureStartedAtMs ?? stoppedAudio.startedAtMs,
+          capture_stopped_at_ms: stoppedAudio.stoppedAtMs,
+          bytes: stoppedAudio.bytes,
+          step_timestamps: [...audioStepTimestamps],
+          first_kept_frame_index: alignment.firstKeptFrameIndex,
+          last_frame_index: alignment.lastFrameIndex,
+          trim_start_sec: alignment.trimStartSec,
+          trim_start_ms: Math.round(alignment.trimStartSec * 1000),
+          trim_end_sec: alignment.trimEndSec,
+          trim_end_ms: Math.round(alignment.trimEndSec * 1000),
+          captured_duration_sec: alignment.capturedDurationSec,
+          target_duration_sec: alignment.targetDurationSec,
+          video_duration_sec: alignment.videoDurationSec,
+          tempo: alignment.tempo,
+          atempo_chain: [...alignment.atempoChain],
+          atempo_filter: alignment.atempoFilter,
+          alignment,
+          error: null,
+          warnings: [],
+        };
+        log(
+          `[export] scene ${input.sceneId} audio alignment trim_start_s=${alignment.trimStartSec.toFixed(3)} trim_end_s=${alignment.trimEndSec.toFixed(3)} captured_s=${alignment.capturedDurationSec.toFixed(3)} target_s=${alignment.targetDurationSec.toFixed(3)} tempo=${alignment.tempo.toFixed(6)} atempo=${alignment.atempoFilter}`,
+        );
+      } catch (error) {
+        const message = `audio alignment failed for scene ${reprValue(input.sceneId)}: ${scrub(error)}`;
+        result.audio = {
+          enabled: true,
+          source: audioSource,
+          raw_path: audioRawPath ?? stoppedAudio?.rawPath ?? audioHandle?.rawPath ?? "",
+          raw_file: audioRawPath ?? stoppedAudio?.rawPath ?? audioHandle?.rawPath ?? "",
+          capture_started_at_ms: audioCaptureStartedAtMs ?? stoppedAudio?.startedAtMs ?? null,
+          capture_stopped_at_ms: stoppedAudio?.stoppedAtMs ?? null,
+          bytes: stoppedAudio?.bytes ?? null,
+          step_timestamps: [...audioStepTimestamps],
+          alignment: null,
+          error: message,
+          warnings: [],
+        };
+        result.error = result.error ? `${result.error}; ${message}` : message;
+        result.passed = false;
+      }
+    }
     // Visual proof-frame validation on the POST-TRIM kept frames
     // only (warmup head and editorial trim were discarded above):
     // analyze first/middle/last frames and fail the segment when
@@ -5444,11 +7645,28 @@ export async function exportSceneSegment(
       `[export] scene ${input.sceneId} done seek_ms=${result.seek_ms} capture_seek_ms=${result.capture_seek_ms} warmup_shift_ms=${result.warmup_shift_ms} frames_found=${result.frames_found} frames_requested=${keptFrames} warmup_ms=${warmupMs} warmup_frames=${warmupFrames} frames_discarded=${result.frames_discarded} trim_start_ms=${trimStartMs} trim_start_frames=${trimStartFrames} frames_trimmed=${result.frames_trimmed} frames_collected_total=${result.frames_collected_total} frames_exported_total=${result.frames_exported_total} passed=${result.passed} poses_sent=${result.poses_sent ?? 0}${result.error ? ` error=${scrub(result.error).slice(0, 300)}` : ""}`,
     );
   } catch (error) {
+    // Never leave a recorder running: stop it best-effort on any
+    // failure/interrupt, surfacing a stop failure alongside (not
+    // instead of) the original error.
+    let audioCleanupError: string | null = null;
+    if (audioEnabled && audioHandle && !audioStopped) {
+      try {
+        await stopAudioCapture();
+      } catch (stopError) {
+        audioCleanupError = `audio recorder cleanup stop failed: ${scrub(stopError)}`;
+      }
+    }
+    if (audioEnabled) {
+      attachPartialAudioMetadata(audioCleanupError ?? scrub(error));
+      if (result.audio && audioCleanupError) {
+        result.audio.error = result.audio.error ? `${result.audio.error}; ${audioCleanupError}` : audioCleanupError;
+      }
+    }
     if (error instanceof InterruptError) {
       log(`[export] scene ${input.sceneId} aborted frames_found=${result.frames_found}`);
       throw error;
     }
-    result.error = scrub(error);
+    result.error = audioCleanupError ? `${scrub(error)}; ${audioCleanupError}` : scrub(error);
     result.passed = false;
     log(
       `[export] scene ${input.sceneId} failed seek_ms=${result.seek_ms} capture_seek_ms=${result.capture_seek_ms} warmup_shift_ms=${result.warmup_shift_ms} frames_found=${result.frames_found} frames_requested=${keptFrames} warmup_ms=${warmupMs} warmup_frames=${warmupFrames} frames_discarded=${result.frames_discarded} trim_start_ms=${trimStartMs} trim_start_frames=${trimStartFrames} frames_trimmed=${result.frames_trimmed} frames_collected_total=${result.frames_collected_total} frames_exported_total=${result.frames_exported_total} error=${scrub(result.error).slice(0, 500)}`,
@@ -5481,6 +7699,16 @@ export interface ExportOutcome {
   ffmpegVersion: string;
   scratchDir: string;
   cleanupErrors: string[];
+  /** Opt-in audio outcome (`--audio`); null when audio was disabled. */
+  audio: AudioOutcome | null;
+  /** Whether audio capture/muxing was enabled for this export. */
+  audioEnabled: boolean;
+  /** Combined WAV audio track path (pre-mux); null when disabled. */
+  audioPath: string | null;
+  /** Aligned audio duration in seconds; null when disabled. */
+  audioDurationSec: number | null;
+  /** Audio warnings (e.g. silent segments); empty when disabled. */
+  audioWarnings: string[];
 }
 
 /**
@@ -5561,6 +7789,21 @@ async function runExportPhase(
     socketPath = path.join(shortRoot, "c.sock");
   }
 
+  // Opt-in audio (`--audio`, pose export only): resolve the source
+  // (`pactl get-default-source`, fallback `devin_output.monitor`) and
+  // the PulseAudio server socket before launching the export client,
+  // so a bad source/server fails here rather than after a long export.
+  const audioOptions = validateAudioExportOptions({
+    audioEnabled: audioEnabledOf(args),
+    audioSource: args.audioSource,
+    audioBitrate: args.audioBitrate,
+    exportCamera: exportCameraModeOf(args),
+  });
+  const audioSource = audioOptions.enabled
+    ? await resolveAudioSource({ audioSource: args.audioSource, runner })
+    : undefined;
+  const audioPulseServer = audioOptions.enabled ? resolvePulseServer({ env: process.env }) : undefined;
+
   const launch = buildNativeClientCommand({
     binary: canonicalPath(args.horizonClient),
     gameDir,
@@ -5568,6 +7811,8 @@ async function runExportPhase(
     resourcesDir: canonicalPath(args.horizonResources),
     socketPath,
     extraArgs: args.horizonArgs,
+    audio: audioOptions.enabled,
+    pulseServer: audioPulseServer,
   });
   const proc = new NativeClientProcess(launch.cmd, launch.cwd, launch.env);
   console.error(`started ${proc.label} (pid ${proc.pid})`);
@@ -5609,7 +7854,7 @@ async function runExportPhase(
     // before writing this export: reusing an `--out-dir` after a
     // longer run must not leave stale per-scene/proof artifacts or
     // stale high-numbered sequence files for ffmpeg to append.
-    const { framesDir: framesRoot, proofDir: proofRoot, sequenceDir } = await cleanExportOutputDirs(outDir);
+    const { framesDir: framesRoot, proofDir: proofRoot, sequenceDir, audioDir } = await cleanExportOutputDirs(outDir);
 
     const exportCamera = exportCameraModeOf(args);
     // Discarded warmup head per segment (default 2000ms): each
@@ -5674,6 +7919,19 @@ async function runExportPhase(
           vantage: scene.vantage,
           playerName: args.name,
           replaySpeed: Number(shot.replay_speed ?? shotDefaults.replay_speed ?? 1),
+          // Opt-in audio: raw captures land in <out-dir>/audio/ as
+          // segment-NNN-<scene>.raw (see exportSceneSegment); the
+          // default PulseAudio recorder is used here (injectable via
+          // exportSceneSegment deps for tests).
+          ...(audioOptions.enabled
+            ? {
+                audio: true,
+                ffmpegPath: args.ffmpegPath,
+                audioSource,
+                audioDir,
+                pulseServer: audioPulseServer,
+              }
+            : {}),
         },
         {
           sleepFn,
@@ -5711,6 +7969,56 @@ async function runExportPhase(
       throw new HarnessError(`native export produced no frames for any segment (${failed.map((s) => `${s.scene_id}: ${s.error}`).join("; ")})`);
     }
 
+    // Opt-in audio: validate every segment's capture, trim/tempo each
+    // raw file to its kept frames, and concatenate in scene order.
+    // Any missing/empty/failed capture fails the export here — the
+    // MP4 is never silently encoded without the requested audio.
+    let audioOutcome: AudioOutcome | null = null;
+    if (audioOptions.enabled) {
+      const processingInputs: AudioSegmentProcessingInput[] = [];
+      for (let segmentIndex = 0; segmentIndex < segmentResults.length; segmentIndex += 1) {
+        const segResult = segmentResults[segmentIndex] as ExportSegmentResult;
+        const segAudio = segResult.audio;
+        if (!segAudio || segAudio.error || !segAudio.raw_path || (segAudio.bytes ?? 0) <= 0 || !segAudio.alignment) {
+          throw new HarnessError(
+            `audio capture failed for scene ${reprValue(segResult.scene_id)} segment ${segmentIndex}: ` +
+              `${segAudio?.error ?? "missing audio capture metadata"}; --audio was requested, so the export fails ` +
+              `instead of silently omitting the audio track`,
+          );
+        }
+        const artifactName = segmentArtifactName(segResult.scene_id, segmentIndex);
+        processingInputs.push({
+          sceneId: segResult.scene_id,
+          segmentIndex,
+          artifactName,
+          source: segAudio.source,
+          rawPath: segAudio.raw_path,
+          processedPath: path.join(audioDir, `segment-${artifactName}.wav`),
+          captureStartedAtMs: segAudio.capture_started_at_ms,
+          captureStoppedAtMs: segAudio.capture_stopped_at_ms,
+          bytes: segAudio.bytes,
+          alignment: segAudio.alignment,
+        });
+      }
+      const combinedPath = path.join(audioDir, "combined.wav");
+      logExport(
+        `[export] audio processing start source=${audioSource} bitrate=${audioOptions.bitrate} segments=${processingInputs.length} combined_path=${combinedPath}`,
+      );
+      audioOutcome = await processAudioSegments(runner, {
+        ffmpegPath: args.ffmpegPath,
+        segments: processingInputs,
+        combinedPath,
+        bitrate: audioOptions.bitrate,
+        pulseServer: audioPulseServer ?? null,
+      });
+      for (const warning of audioOutcome.warnings) {
+        logExport(`[export] audio warning ${warning}`);
+      }
+      logExport(
+        `[export] audio processing done combined_path=${audioOutcome.combined_path} duration_s=${audioOutcome.duration_sec.toFixed(3)} warnings=${audioOutcome.warnings.length}`,
+      );
+    }
+
     // Renumber into ONE sequence and encode a single MP4 with ffmpeg.
     // writeFrameSequence resets the sequence directory first, so
     // only this run's frames are present for the frame-%06d pattern.
@@ -5725,6 +8033,9 @@ async function runExportPhase(
       pattern,
       crf: resolved.crf,
       outPath: videoPath,
+      ...(audioOutcome
+        ? { audioPath: audioOutcome.combined_path, audioBitrate: audioOptions.bitrate }
+        : {}),
     });
     const videoStat = await stat(videoPath).catch(() => null);
     if (videoStat === null || videoStat.size === 0) {
@@ -5751,6 +8062,11 @@ async function runExportPhase(
       ffmpegVersion: ffmpegVersionLine,
       scratchDir: scratchRoot,
       cleanupErrors,
+      audio: audioOutcome,
+      audioEnabled: audioOptions.enabled,
+      audioPath: audioOutcome?.combined_path ?? null,
+      audioDurationSec: audioOutcome?.duration_sec ?? null,
+      audioWarnings: audioOutcome?.warnings ?? [],
     };
   } finally {
     if (client !== null) client.close();
@@ -5762,7 +8078,7 @@ async function runExportPhase(
 // CLI / main flow
 // ---------------------------------------------------------------------------
 
-export const CINEMATIC_VIDEO_USAGE = `usage: bun run tools/cinematic_video.ts [--recorder native|browser] [--export-camera replay|pose] [--export-warmup-ms N] --server HOST:PORT --server-api PATH [--web-root DIR --resources PATH] --horizon-client PATH --horizon-resources DIR --out-dir DIR [--scene-config PATH] [--shot-config PATH] [--name NAME] [--chrome-path PATH] [--fps N] [--width N] [--height N] [--browser-width N] [--browser-height N] [--render-distance N] [--crf N] [--ffmpeg-path PATH] [--horizon-args "FLAGS"] [--mcpr PATH] [--manifest PATH] [--skip-record] [--record-only] [--keep-staged-entities]`;
+export const CINEMATIC_VIDEO_USAGE = `usage: bun run tools/cinematic_video.ts [--recorder native|browser] [--export-camera replay|pose] [--export-warmup-ms N] --server HOST:PORT --server-api PATH [--web-root DIR --resources PATH] --horizon-client PATH --horizon-resources DIR --out-dir DIR [--scene-config PATH] [--shot-config PATH] [--name NAME] [--chrome-path PATH] [--fps N] [--width N] [--height N] [--browser-width N] [--browser-height N] [--render-distance N] [--crf N] [--ffmpeg-path PATH] [--horizon-args "FLAGS"] [--mcpr PATH] [--manifest PATH] [--skip-record] [--record-only] [--keep-staged-entities] [--audio] [--no-audio] [--audio-source SOURCE] [--audio-bitrate RATE]`;
 
 const VIDEO_OPTIONS = new Set([
   "server",
@@ -5796,10 +8112,14 @@ const VIDEO_OPTIONS = new Set([
   "render-distance",
   "browser-width",
   "browser-height",
+  "audio",
+  "no-audio",
+  "audio-source",
+  "audio-bitrate",
 ]);
 
 export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
-  const parsed = parseArgv(argv, ["skip-record", "record-only", "keep-staged-entities"]);
+  const parsed = parseArgv(argv, ["skip-record", "record-only", "keep-staged-entities", "audio", "no-audio"]);
   if (parsed.positionals.length > 0) {
     throw new UsageError(`unrecognized arguments: ${parsed.positionals.join(" ")}`);
   }
@@ -5811,6 +8131,27 @@ export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
   if (skipRecord && recordOnly) throw new UsageError("--skip-record and --record-only cannot be combined");
   const recorder = parseRecorderMode(optString(parsed, "recorder"));
   const exportCamera = parseExportCameraMode(optString(parsed, "export-camera"));
+  // Opt-in audio (default off): `--audio`/`--no-audio` conflict, the
+  // source/bitrate options require `--audio`, and capture requires
+  // pose-mode export (never `--record-only`, never replay mode).
+  const audioFlag = optBool(parsed, "audio");
+  const noAudioFlag = optBool(parsed, "no-audio");
+  if (audioFlag && noAudioFlag) throw new UsageError("--audio and --no-audio cannot be combined");
+  const audioSourceRaw = optString(parsed, "audio-source");
+  const audioBitrateRaw = optString(parsed, "audio-bitrate");
+  if (!audioFlag && audioSourceRaw !== undefined) {
+    throw new UsageError("--audio-source requires --audio");
+  }
+  if (!audioFlag && audioBitrateRaw !== undefined) {
+    throw new UsageError("--audio-bitrate requires --audio");
+  }
+  const audioOptions = validateAudioExportOptions({
+    audioEnabled: audioFlag,
+    audioSource: audioSourceRaw,
+    audioBitrate: audioBitrateRaw,
+    exportCamera,
+    recordOnly,
+  });
   // Discarded warmup head (default 2000ms, cap 10000ms): parsed as a
   // float first so `abc` is a clear usage error, then validated as a
   // nonnegative finite integer number of milliseconds.
@@ -5875,6 +8216,10 @@ export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
     renderDistance,
     browserWidth,
     browserHeight,
+    audio: audioOptions.enabled,
+    audioEnabled: audioOptions.enabled,
+    audioSource: audioOptions.source,
+    audioBitrate: audioOptions.bitrate,
   };
 }
 
@@ -5898,6 +8243,29 @@ export async function run(
     browser_height: args.browserHeight ?? DEFAULT_BROWSER_HEIGHT,
     skip_record: Boolean(args.skipRecord),
     record_only: Boolean(args.recordOnly),
+    audio_enabled: audioEnabledOf(args),
+    audio_source: args.audioSource ?? null,
+    audio_bitrate: (() => {
+      try {
+        return audioBitrateOf(args);
+      } catch {
+        return DEFAULT_AUDIO_BITRATE;
+      }
+    })(),
+    audio: {
+      enabled: audioEnabledOf(args),
+      source: args.audioSource ?? null,
+      bitrate: (() => {
+        try {
+          return audioBitrateOf(args);
+        } catch {
+          return DEFAULT_AUDIO_BITRATE;
+        }
+      })(),
+      segments: [] as unknown[],
+      files: [] as string[],
+      warnings: [] as string[],
+    },
     errors: [],
     overall: "FAIL",
     exit_code: 1,
@@ -5905,6 +8273,15 @@ export async function run(
   rememberSecret(args.modToken);
   try {
     await mkdir(outDir, { recursive: true });
+    // Manual (non-CLI) callers get the same early audio validation as
+    // parseCinematicVideoArgs: pose-mode export only, never record-only.
+    validateAudioExportOptions({
+      audioEnabled: audioEnabledOf(args),
+      audioSource: args.audioSource,
+      audioBitrate: args.audioBitrate,
+      exportCamera: exportCameraModeOf(args),
+      recordOnly: Boolean(args.recordOnly),
+    });
     if (!args.skipRecord && !args.server.includes(":")) {
       throw new HarnessError(`--server must be HOST:PORT, got ${reprValue(args.server)}`);
     }
@@ -6039,7 +8416,26 @@ export async function run(
         ...exportOutcomeTrimMetadata(exportOutcome),
         scratch_dir: exportOutcome.scratchDir,
         cleanup_errors: exportOutcome.cleanupErrors,
+        audio: exportOutcome.audio,
+        audio_enabled: exportOutcome.audioEnabled,
+        audio_path: exportOutcome.audioPath,
+        audio_duration_sec: exportOutcome.audioDurationSec,
+        audio_warnings: exportOutcome.audioWarnings,
       };
+      summary["audio"] = exportOutcome.audio ?? {
+        enabled: false,
+        source: args.audioSource ?? null,
+        bitrate: audioBitrateOf(args),
+        segments: [],
+        files: [],
+        warnings: [],
+      };
+      summary["audio_enabled"] = exportOutcome.audioEnabled;
+      summary["audio_source"] = exportOutcome.audio?.source ?? args.audioSource ?? null;
+      summary["audio_bitrate"] = exportOutcome.audio?.bitrate ?? audioBitrateOf(args);
+      summary["audio_path"] = exportOutcome.audioPath;
+      summary["audio_duration_sec"] = exportOutcome.audioDurationSec;
+      summary["audio_warnings"] = exportOutcome.audioWarnings;
       summary["video_path"] = exportOutcome.videoPath;
       summary["video_bytes"] = exportOutcome.videoBytes;
       summary["ffmpeg_argv"] = exportOutcome.ffmpegArgv;
@@ -6081,7 +8477,7 @@ export async function run(
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   let args: CinematicVideoArgs;
   try {
-    const parsed = parseArgv(argv, ["skip-record", "record-only", "keep-staged-entities"]);
+    const parsed = parseArgv(argv, ["skip-record", "record-only", "keep-staged-entities", "audio", "no-audio"]);
     if (parsed.help) {
       console.log(CINEMATIC_VIDEO_USAGE);
       return 0;

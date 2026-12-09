@@ -750,7 +750,15 @@ export function extractRecordingPath(answer: unknown): string | null {
 
 export function answerIsError(answer: unknown): boolean {
   if (isPlainObject(answer)) {
-    return answer["ok"] === false || "error" in answer;
+    if (answer["ok"] === false) return true;
+    if (!("error" in answer)) return false;
+    const error = answer["error"];
+    // Real `studio record status` replies carry `"error": null` on success
+    // (e.g. `{active:true, elapsed_ms:1415, error:null, ok:true}`), so mere
+    // presence of the key is not a failure; only a non-null/non-empty
+    // error value is.
+    if (typeof error === "string") return error.trim().length > 0;
+    return pyTruthy(error);
   }
   if (typeof answer === "string") {
     const text = answer.trim().toLowerCase();
