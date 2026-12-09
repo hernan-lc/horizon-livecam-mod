@@ -1121,6 +1121,21 @@ const num = id => {
   }
   return n;
 };
+const optNum = id => {
+  const raw = val(id).trim();
+  if (raw === "") {
+    return undefined;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw new Error(id + " must be a finite number");
+  }
+  return n;
+};
+const optField = id => {
+  const n = optNum(id);
+  return n === undefined ? {} : { [id]: n };
+};
 async function api(path, body) {
   const opts = { headers: { "Authorization": "Bearer " + val("token") } };
   if (body !== undefined) {
@@ -1147,7 +1162,7 @@ function send(path, build) {
 document.getElementById("status").onclick = () => api("/v1/status");
 document.getElementById("players").onclick = () => api("/v1/players");
 document.getElementById("teleport").onclick = () =>
-  send("/v1/camera/teleport", () => ({ ...player(), x: num("x"), y: num("y"), z: num("z"), yaw: num("yaw"), pitch: num("pitch") }));
+  send("/v1/camera/teleport", () => ({ ...player(), x: num("x"), y: num("y"), z: num("z"), ...optField("yaw"), ...optField("pitch") }));
 document.getElementById("viewcenter").onclick = () =>
   send("/v1/camera/view-center", () => ({ ...player(), x: num("x"), z: num("z") }));
 document.getElementById("viewoff").onclick = () =>
@@ -1156,7 +1171,7 @@ document.getElementById("camerastop").onclick = () => api("/v1/camera/stop", pla
 document.getElementById("tickrate").onclick = () =>
   send("/v1/tick-rate", () => ({ rate: num("rate") }));
 document.getElementById("tlstart").onclick = () =>
-  send("/v1/timelapse/start", () => ({ ...player(), x: num("x"), y: num("y"), z: num("z"), yaw: num("yaw"), pitch: num("pitch"), tick_rate: num("rate") }));
+  send("/v1/timelapse/start", () => ({ ...player(), x: num("x"), y: num("y"), z: num("z"), ...optField("yaw"), ...optField("pitch"), tick_rate: num("rate") }));
 document.getElementById("tlstop").onclick = () => api("/v1/timelapse/stop", player());
 </script>
 </body>
