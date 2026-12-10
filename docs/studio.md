@@ -53,6 +53,23 @@ and timeline. The narrow layout keeps the preview and timeline ahead of
 the lower panels. The **Editor guide** and task tours under **Help center**
 can point out the controls in place.
 
+## Assemble two or more shots
+
+1. Open **Shots** beside the playback controls. Add a snapshot of the
+   path on the current timeline, or select multiple Project JSON files
+   in **Add project or sequence files**. For the lookout demo, add
+   `01-lookout.json` and `02-village-reveal.json` in that order.
+2. Use the up/down controls to order the shots. Use **Load shot into
+   timeline** to replace the current timeline draft with a shot's keys.
+   Save your current path first if you want to keep it. **Save shot list**
+   exports the ordered list, without a token or viewer URL.
+3. Click **Play sequence**. Studio cuts to the next shot as soon as the
+   server confirms the previous path finished at its endpoint. A failed
+   or interrupted path stops the sequence instead of skipping ahead.
+4. For a single video, start **Record preview** before playing the sequence
+   and stop when it finishes. This records a live capture, so it includes the
+   cut and any time spent waiting for the server/terrain.
+
 ## Record and reset
 
 1. With Minecraft visible in the embedded viewer, choose **Record preview**.
@@ -82,3 +99,30 @@ to 20 TPS. If you explicitly set a chunk area, clear that separately.
 | Preview is black or shows only a loading screen | Open the viewer directly; check resources, relay, and WebGPU, then wait for chunks. |
 | Camera moves, but mobs are absent | Move the player body nearer the subjects; changing the view center alone won't move entity tracking. |
 | Commands time out after the last player leaves | Check the server's pause-when-empty setting. Read status before retrying; a timed-out request can still execute later. |
+
+### Diagnose choppy motion
+
+- **The whole preview drops frames:** check the viewer itself, GPU use and
+  relay before changing the path. A low-rate screenshot stream can make a
+  30 fps recording look choppy; its encoder can only repeat those frames.
+- **The image is fluid but the camera steps:** the dedicated mod teleports
+  the camera body every `path_teleport_interval_ticks` ticks. New configs
+  default to 1 (up to 20 pose moves per second at normal TPS). Older
+  configs set to 2 keep that value (up to 10 moves per second).
+  Reduce an old interval to 1 on a test server if it can handle the traffic.
+  Do not raise the world tick rate just to improve camera motion.
+- **A cut opens on empty or blurry terrain:** check both start poses
+  in the live viewer before recording. A hard cut may need time for new
+  chunks, especially over long distances.
+- For an exact FPS and offline per-frame camera poses, use the
+  [native export harness](cinematic-harness.md#running-the-harness);
+  the live browser take cannot force the renderer to generate missing frames.
+
+
+### Optional native window preview (Linux)
+
+If your real Horizon client renders smoothly but the browser viewer/relay
+does not, the [native window preview tool](native-window-preview.md) can use
+that client's game window as the preview. It is a local capture source only:
+the game must already be running, and Studio still needs its own control
+server. Most users should start with the usual Horizon Web viewer.

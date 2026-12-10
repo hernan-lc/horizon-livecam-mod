@@ -8,8 +8,9 @@ import { downloadBlob } from "../lib/downloadBlob";
  * (a plain ref) and in Authorization headers.
  */
 import { computed, onUnmounted, reactive, ref, watch, type InjectionKey, inject } from "vue";
+import { useShotSequence } from "./useShotSequence";
 import { t, type MessageKey, type Values } from "../i18n";
-import { labelKeyframe, pathMetrics } from "../lib/pathTimeline";
+import { displayedProgress, labelKeyframe, pathMetrics, PROGRESS_POLL_WINDOW_MS, NOMINAL_TPS } from "../lib/pathTimeline";
 import { LivecamApi, type ApiResult, type PlayerJson, type StatusJson } from "../lib/api";
 import * as L from "../lib/panelLogic";
 import type { Bookmark, Keyframe, ValidatedPose } from "../lib/panelLogic";
@@ -18,7 +19,7 @@ import type { EditorLayout, PaneId } from "../lib/editorLayout";
 
 const PROJECT_FILE_NAME = "livecam-scouting.json";
 const PATH_POLL_INITIAL_MS = 150;
-const PATH_POLL_INTERVAL_MS = 450;
+const PATH_POLL_INTERVAL_MS = PROGRESS_POLL_WINDOW_MS;
 const PATH_POLL_MISS_LIMIT = 3;
 
 export interface PoseForm {
@@ -142,10 +143,35 @@ export function useCockpit() {
 
   const stickySummary = computed(() => t(feedback.value.key, feedback.value.values));
   const metrics = computed(() => pathMetrics(pathDuration.value, statusData.value));
+  const paintedProgress = ref<number | null>(null);
+  let paintFrame: number | undefined;
+  const stopPainting = () => {
+    if (paintFrame !== undefined) cancelAnimationFrame(paintFrame);
+    paintFrame = undefined;
+  };
+  watch(statusData, status => {
+    stopPainting();
+    const current = metrics.value.progress;
+    paintedProgress.value = current;
+    const ticks = status?.active_path?.duration_ticks;
+    if (current === null || !ticks || typeof requestAnimationFrame === "undefined" ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const receivedAt = performance.now();
+    const rate = status?.current_tick_rate ?? NOMINAL_TPS;
+    const draw = (now: number) => {
+      paintedProgress.value = displayedProgress(current, now - receivedAt, ticks, rate);
+      if (now - receivedAt < PROGRESS_POLL_WINDOW_MS) paintFrame = requestAnimationFrame(draw);
+      else paintFrame = undefined;
+    };
+    paintFrame = requestAnimationFrame(draw);
+  }, { flush: "sync" });
+  onUnmounted(stopPainting);
   const pathStatus = {
     duration: computed(() => metrics.value.duration),
     progress: computed(() => metrics.value.progress),
     progressOnDraft: computed(() => metrics.value.progressOnDraft),
+    paintedProgress,
+    paintedOnDraft: computed(() => metrics.value.progressOnDraft !== null ? paintedProgress.value : null),
     displayDuration: computed(() => metrics.value.displayDuration),
     wallTime: computed(() => metrics.value.wallTime),
   };
@@ -396,6 +422,7 @@ export function useCockpit() {
   /* ----- direct camera controls ----- */
 
   function teleport(): void {
+    if (sequence.running.value) return;
     send(
       () => L.buildTeleportBody(poseFromInputs(), playerValue()),
       (body) => api.teleport(body),
@@ -417,6 +444,7 @@ export function useCockpit() {
   }
 
   async function stopCamera(): Promise<void> {
+    if (sequence.running.value) { sequence.stop(); return; }
     const result = await call(() => api.stopCamera(playerField()));
     if (isOkResult(result)) {
       cancelPathWatch();
@@ -445,6 +473,7 @@ export function useCockpit() {
   }
 
   async function setTickRate(): Promise<void> {
+    if (sequence.running.value) return;
     let rate: number;
     try {
       rate = L.parseTickRate(tickRate.value);
@@ -457,6 +486,7 @@ export function useCockpit() {
   }
 
   function timelapseStart(): void {
+    if (sequence.running.value) return;
     send(
       () => L.buildTimelapseStartBody(poseFromInputs(), tickRate.value, playerValue()),
       (body) => api.timelapseStart(body),
@@ -621,7 +651,7 @@ export function useCockpit() {
 
   const playingRequest = ref(false);
   async function sendPath(): Promise<void> {
-    if (playingRequest.value) return;
+    if (playingRequest.value || sequence.running.value) return;
     playingRequest.value = true;
     try {
       const body = L.buildPathBody(keyframes.value, pathDuration.value, playerValue());
@@ -630,6 +660,39 @@ export function useCockpit() {
     } catch (e) { reportError(e); }
     finally { playingRequest.value = false; }
   }
+
+  const sequence = useShotSequence({
+    storage, notify,
+    draft: () => L.buildPathBody(keyframes.value, pathDuration.value),
+    player: playerValue,
+    load(shot) {
+      keyframes.value = shot.points.map(([x, y, z, yaw, pitch]) => ({ x, y, z, yaw, pitch }));
+      pathDuration.value = String(shot.durationMs);
+      loadKeyframeAt(0);
+      persistKeyframes();
+      notify("sequence.loaded", { shot: shot.name });
+    },
+    transport: {
+      status: async () => {
+        const result = await api.getStatus();
+        return isOkResult(result) ? result.json : null;
+      },
+      send: async (body) => {
+        cancelPathWatch();
+        const result = await call(() => api.sendPath(body));
+        return { accepted: isOkResult(result), startedTick: result?.json?.started_tick };
+      },
+      cancel: async (name) => {
+        const result = await call(() => api.stopCamera({ player: name }));
+        if (!isOkResult(result)) throw new Error("Camera did not confirm stop");
+        await refreshLive(false);
+      },
+      onStatus(status) {
+        statusRequestId++;
+        statusData.value = status;
+      },
+    },
+  });
 
   function clearKeyframes(): void {
     keyframes.value = [];
@@ -829,6 +892,7 @@ export function useCockpit() {
     addCurrentPoseAsKeyframe,
     sendPath,
     playingRequest,
+    sequence,
     updateSelectedKeyframe,
     clearKeyframes,
     generateExport: generateExportFromUi,

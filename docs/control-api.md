@@ -152,6 +152,10 @@ mod's areas for the player.
 - The body teleports to the first point immediately, then every
   `path_teleport_interval_ticks`, and finally to the exact last point.
 - One active path at a time; starting a new path replaces the old one.
+- Path start returns `started_tick`, also present in the active-path
+  snapshot. Clients can detect replacement paths before advancing a
+  sequence. A refused path teleport clears the path and sets
+  `last_error`; a cleared path alone does not prove it reached its endpoint.
 
 ## POST /v1/camera/stop
 

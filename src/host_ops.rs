@@ -126,6 +126,7 @@ fn start_path(
         "points": point_count,
         "duration_ms": duration_ms,
         "duration_ticks": duration_ticks,
+        "started_tick": started_tick,
     }))
 }
 
@@ -428,50 +429,52 @@ pub fn fail_pending_commands(message: &str) {
 /// A path started during `current_tick` is not advanced until the next tick.
 pub fn advance_active_path(host: &mut dyn ServerHost, current_tick: u64) {
     let interval = state::read_config().path_teleport_interval_ticks.max(1);
-    let mut path = {
-        let guard = state::lock_active_path();
-        match guard.as_ref() {
-            Some(path) => path.clone(),
-            None => return,
-        }
-    };
-    let Some(should_teleport) = path.advance_one_tick(current_tick, interval) else {
-        return;
-    };
-    let finished = path.is_finished();
-
-    let Some(player) = host.players().player_by_name(&path.player) else {
-        *state::lock_active_path() = None;
-        state::set_last_error(format!(
-            "active path player {} not found; path cleared",
-            path.player
-        ));
-        return;
+    // Advance in place: do not clone all keyframes every game tick.
+    // Release the lock before calling into the game host.
+    let (name, started_tick, finished, pose) = {
+        let mut guard = state::lock_active_path();
+        let Some(path) = guard.as_mut() else {
+            return;
+        };
+        let Some(should_teleport) = path.advance_one_tick(current_tick, interval) else {
+            return;
+        };
+        (
+            path.player.clone(),
+            path.started_tick,
+            path.is_finished(),
+            should_teleport.then(|| path.sample()),
+        )
     };
 
-    let mut teleport_refused = false;
-    if should_teleport {
-        let sample = path.sample();
-        teleport_refused =
-            !player
-                .entity()
-                .teleport_to(host, sample.position(), Some(sample.rotation()));
-        if teleport_refused {
-            state::set_last_error(format!("path teleport refused for {}", path.player));
+    let Some(player) = host.players().player_by_name(&name) else {
+        finish_active_path(started_tick);
+        state::set_last_error(format!("active path player {name} not found; path cleared"));
+        return;
+    };
+    if let Some(sample) = pose {
+        if !player
+            .entity()
+            .teleport_to(host, sample.position(), Some(sample.rotation()))
+        {
+            finish_active_path(started_tick);
+            state::set_last_error(format!("path teleport refused for {name}"));
+            return;
         }
     }
-
-    let mut guard = state::lock_active_path();
     if finished {
-        *guard = None;
-    } else if let Some(current) = guard.as_mut() {
-        // Only one writer (the server thread) advances paths, but stay
-        // conservative if a stop/start raced in between.
-        if current.player == path.player {
-            current.elapsed_ticks = path.elapsed_ticks;
-        }
+        finish_active_path(started_tick);
     }
-    let _ = teleport_refused;
+}
+
+fn finish_active_path(started_tick: u64) {
+    let mut guard = state::lock_active_path();
+    if guard
+        .as_ref()
+        .is_some_and(|path| path.started_tick == started_tick)
+    {
+        *guard = None;
+    }
 }
 
 /// Snapshot online players + path progress (server thread, each tick end).
@@ -490,9 +493,14 @@ pub fn refresh_snapshot(host: &mut dyn ServerHost, tick: u64) {
     }
     let active_path = {
         let guard = state::lock_active_path();
-        guard
-            .as_ref()
-            .map(|path| (path.player.clone(), path.elapsed_ticks, path.duration_ticks))
+        guard.as_ref().map(|path| {
+            (
+                path.player.clone(),
+                path.elapsed_ticks,
+                path.duration_ticks,
+                path.started_tick,
+            )
+        })
     };
     let mut snapshot = state::lock_snapshot();
     snapshot.tick = tick;

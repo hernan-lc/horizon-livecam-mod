@@ -5,6 +5,15 @@ import { type Keyframe, parseDurationMs } from "./panelLogic";
 export const MS_PER_SECOND = 1000;
 export const NOMINAL_TPS = 20;
 export const MS_PER_NOMINAL_TICK = MS_PER_SECOND / NOMINAL_TPS;
+export const PROGRESS_POLL_WINDOW_MS = 450;
+
+export function displayedProgress(confirmed: number, ageMs: number, durationTicks: number, tickRate: number): number {
+  if (!Number.isFinite(ageMs) || !Number.isFinite(durationTicks) || durationTicks <= 0 || !Number.isFinite(tickRate) || tickRate <= 0) return confirmed;
+  if (confirmed >= 1) return 1;
+  const tickAdvance = Math.min(Math.max(0, ageMs), PROGRESS_POLL_WINDOW_MS) * tickRate / MS_PER_SECOND;
+  return Math.min(Math.max(confirmed, 1 - 1 / durationTicks), confirmed + tickAdvance / durationTicks);
+}
+
 export const MIN_DURATION_STEP_S = 1 / MS_PER_SECOND;
 const SECONDS_PER_MINUTE = 60;
 const MIN_LANE_PX = 220;

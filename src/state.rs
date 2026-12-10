@@ -180,28 +180,29 @@ impl PlayerSnapshot {
 pub struct Snapshot {
     pub tick: u64,
     pub players: Vec<PlayerSnapshot>,
-    pub active_path: Option<(String, u64, u64)>,
+    pub active_path: Option<(String, u64, u64, u64)>,
     pub last_error: Option<String>,
 }
 
 impl Snapshot {
     pub fn to_json(&self, server_active: bool) -> Value {
-        let active_path = self
-            .active_path
-            .as_ref()
-            .map(|(player, elapsed, duration)| {
-                let progress = if *duration == 0 {
-                    1.0
-                } else {
-                    (*elapsed as f64 / *duration as f64).clamp(0.0, 1.0)
-                };
-                json!({
-                    "player": player,
-                    "elapsed_ticks": elapsed,
-                    "duration_ticks": duration,
-                    "progress": progress,
-                })
-            });
+        let active_path =
+            self.active_path
+                .as_ref()
+                .map(|(player, elapsed, duration, started_tick)| {
+                    let progress = if *duration == 0 {
+                        1.0
+                    } else {
+                        (*elapsed as f64 / *duration as f64).clamp(0.0, 1.0)
+                    };
+                    json!({
+                        "player": player,
+                        "elapsed_ticks": elapsed,
+                        "started_tick": started_tick,
+                        "duration_ticks": duration,
+                        "progress": progress,
+                    })
+                });
         json!({
             "ok": true,
             "server_active": server_active,
@@ -595,7 +596,7 @@ mod tests {
                 spectator: Some(true),
                 game_mode: Some("spectator".to_owned()),
             }],
-            active_path: Some(("Cam".to_owned(), 5, 10)),
+            active_path: Some(("Cam".to_owned(), 5, 10, 42)),
             last_error: Some("boom".to_owned()),
         };
         let value = snapshot.to_json(true);
@@ -603,6 +604,7 @@ mod tests {
         assert_eq!(value["players"][0]["name"], "Cam");
         assert_eq!(value["players"][0]["spectator"], true);
         assert_eq!(value["active_path"]["progress"], 0.5);
+        assert_eq!(value["active_path"]["started_tick"], 42);
         assert_eq!(value["last_error"], "boom");
     }
 

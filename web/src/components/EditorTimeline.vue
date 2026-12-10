@@ -11,7 +11,7 @@ const cockpit = useCockpitContext();
 const { keyframes, pathDuration, statusData, pathStatus, effectiveSelectedKeyframeIndex: selected } = cockpit;
 const clearOpen = ref(false);
 const strip = ref<HTMLElement | null>(null);
-const { duration, progress, progressOnDraft, wallTime } = pathStatus;
+const { duration, progress, progressOnDraft, paintedOnDraft, wallTime } = pathStatus;
 const zoomed = ref(false);
 const RULER_DIVISIONS = 4;
 const durationSeconds = computed({
@@ -21,7 +21,7 @@ const durationSeconds = computed({
   },
 });
 const count = computed(() => keyframes.value.length);
-const playhead = computed(() => progressOnDraft.value ?? (selected.value >= 0 && duration.value !== null ? keyFraction(selected.value, count.value) : null));
+const playhead = computed(() => paintedOnDraft.value ?? (selected.value >= 0 && duration.value !== null ? keyFraction(selected.value, count.value) : null));
 const ticks = computed(() => rulerTicks(duration.value ?? 0, RULER_DIVISIONS));
 const laneWidth = computed(() => timelineZoomWidth(count.value, zoomed.value));
 const progressText = computed(() => new Intl.NumberFormat(locale.value, { style: "percent" }).format(progress.value ?? 0));

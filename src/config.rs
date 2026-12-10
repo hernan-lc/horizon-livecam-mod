@@ -1,3 +1,5 @@
+const DEFAULT_PATH_TELEPORT_INTERVAL_TICKS: u64 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LivecamConfig {
     pub bind: String,
@@ -14,7 +16,7 @@ impl Default for LivecamConfig {
             token: "change-me".to_owned(),
             camera_player: "CameraBot".to_owned(),
             cors_origin: None,
-            path_teleport_interval_ticks: 2,
+            path_teleport_interval_ticks: DEFAULT_PATH_TELEPORT_INTERVAL_TICKS,
         }
     }
 }
@@ -37,9 +39,9 @@ camera_player = "CameraBot"
 # cors_origin = "http://127.0.0.1:8080". Leave empty for same-origin use only.
 cors_origin = ""
 
-# Server-side body-path teleports happen every N server ticks. Smaller values track
-# entities more accurately; larger values reduce command/network work.
-path_teleport_interval_ticks = 2
+# Server-side body-path teleports happen every N server ticks. Increase this
+# if you need to reduce teleport traffic; this can make motion less smooth.
+path_teleport_interval_ticks = 1
 "#;
 
 pub fn parse_config(text: &str) -> LivecamConfig {
@@ -124,6 +126,12 @@ pub(crate) fn valid_player_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documented_path_cadence_matches_runtime_default() {
+        assert_eq!(parse_config(DEFAULT_CONFIG), LivecamConfig::default());
+        assert_eq!(LivecamConfig::default().path_teleport_interval_ticks, 1);
+    }
 
     #[test]
     fn parses_the_control_config() {

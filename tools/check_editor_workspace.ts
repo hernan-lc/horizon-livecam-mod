@@ -22,13 +22,19 @@ assert(!csp.includes("unsafe-inline"));
 const commands: Array<{ route: string; authorization: string | null; body: unknown }> = [];
 let active = false;
 let denyConnection = false;
+let sequenceFixture = false;
+let sequenceEndpoint: [number, number, number] | undefined;
+let cutTimer: ReturnType<typeof setTimeout> | undefined;
+let requestedTick = 0;
+const CUT_FIXTURE_MS = 420;
 const actors = [
   { name: "Camera", spectator: true, position: [100, 82, -152], rotation: [34, 9] },
   { name: "Builder", game_mode: "creative", position: [122, 67, -172], rotation: [90, 0] },
 ];
 const status = () => ({
-  ok: true, server_active: true, tick: 420, current_tick_rate: 80, camera_player: "Camera", players: actors,
-  active_path: active ? { player: "Camera", elapsed_ticks: 72, duration_ticks: 160, progress: 0.45 } : null,
+  ok: true, server_active: true, tick: 420, current_tick_rate: 80, camera_player: "Camera",
+  players: sequenceEndpoint ? [{ ...actors[0], position: sequenceEndpoint }, actors[1]] : actors,
+  active_path: active ? { player: "Camera", elapsed_ticks: 72, duration_ticks: 160, progress: 0.45, ...(sequenceFixture ? {started_tick: requestedTick} : {}) } : null,
 });
 let viewerRequests = 0;
 const viewer = Bun.serve({
@@ -58,9 +64,17 @@ const server = Bun.serve({
     }
     if (req.method === "GET" && route === "/v1/players") return Response.json({ players: actors });
     if (req.method === "POST" && route.startsWith("/v1/")) {
-      commands.push({ route, authorization: req.headers.get("Authorization"), body: await req.json() });
-      if (route === "/v1/camera/path") active = true;
-      if (route === "/v1/camera/stop") active = false;
+      const body = await req.json();
+      commands.push({ route, authorization: req.headers.get("Authorization"), body });
+      if (route === "/v1/camera/path") {
+        active = true;
+        if (sequenceFixture) {
+          const point = body.points.at(-1).slice(0, 3) as [number, number, number];
+          cutTimer = setTimeout(() => { active = false; sequenceEndpoint = point; }, CUT_FIXTURE_MS);
+          return Response.json({ ok: true, started_tick: ++requestedTick });
+        }
+      }
+      if (route === "/v1/camera/stop") { clearTimeout(cutTimer); active = false; }
       return Response.json({ ok: true });
     }
     return new Response(null, { status: route === "/favicon.ico" ? 204 : 404 });
@@ -226,6 +240,28 @@ try {
     await page.getByText("Live · 45%", { exact: true }).waitFor({ state: "hidden" });
   }
 
+  sequenceFixture = true;
+  await page.getByRole("button", {name: "Shots", exact: true}).click();
+  await page.locator("#sequence-files").setInputFiles(projectPaths);
+  await page.locator("#sequence-list li").nth(1).waitFor();
+  await page.getByRole("button", {name: "Move shot down", exact: true}).first().click();
+  assert.match(await page.locator("#sequence-list li").first().innerText(), /02-village-reveal/);
+  const shotListDownload = page.waitForEvent("download");
+  await page.getByRole("button", {name: "Save shot list", exact: true}).click();
+  assert.equal((await shotListDownload).suggestedFilename(), "livecam-sequence.json");
+  const beforeSequence = commands.length;
+  await page.locator("#sequence-play").click();
+  await page.locator("#sticky-status-text").getByText("Sequence finished.", {exact:true}).waitFor();
+  const sentShots = commands.slice(beforeSequence).filter(entry => entry.route === "/v1/camera/path");
+  assert.equal(sentShots.length, 2);
+  assert.deepEqual(sentShots[0]?.body, {player: "Camera", duration_ms: 5000, points: JSON.parse(await readFile(projectPaths[1]!, "utf8")).points});
+  assert.deepEqual(sentShots[1]?.body, {player: "Camera", duration_ms: 5000, points: JSON.parse(await readFile(projectPaths[0]!, "utf8")).points});
+  await page.getByRole("button", {name: "Shots", exact: true}).click();
+  await page.locator("#sequence-play").click();
+  await page.locator(".sequence-now").waitFor();
+  await page.locator("#camerastop").click();
+  await page.locator("#sticky-status-text").getByText("Sequence stopped.", {exact:true}).waitFor();
+
   const before = await page.locator("#library-rail").boundingBox();
   await page.getByRole("button", { name: "Collapse Scene library" }).click();
   assert((await page.locator("#library-rail").boundingBox())!.width < before!.width);
@@ -255,6 +291,7 @@ try {
 
   await page.locator("#studio-language").selectOption("es");
   await page.getByRole("heading", { name: "Línea de tiempo", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Tomas", exact: true }).waitFor();
   assert.equal(await page.locator("html").getAttribute("lang"), "es");
   assert.match(await page.title(), /Editor de cámara de Horizon/);
   await noPageOverflow(page);
@@ -289,6 +326,7 @@ try {
   if (captureTest) console.log("Real Chromium preview capture and video download passed.");
 } finally {
   await browser.close();
+  clearTimeout(cutTimer);
   server.stop(true);
   viewer.stop(true);
 }

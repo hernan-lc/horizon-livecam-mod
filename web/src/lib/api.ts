@@ -29,6 +29,7 @@ export interface StatusJson {
   active_path?: {
     player?: string;
     elapsed_ticks?: number;
+    started_tick?: number;
     duration_ticks?: number;
     progress?: number;
   } | null;
@@ -104,7 +105,7 @@ export class LivecamApi {
     return this.request("/v1/camera/stop", body);
   }
 
-  sendPath(body: PathBody): Promise<ApiResult> {
+  sendPath(body: PathBody): Promise<ApiResult<{ started_tick?: number }>> {
     return this.request("/v1/camera/path", body);
   }
 
