@@ -337,6 +337,55 @@ because the server mod does not render video and cannot record by itself.
 `tools/validate_browser_recording.ts` exercises exactly this sequence
 end-to-end (see the README's validation section).
 
+## Native client control audio capture (not HTTP endpoints)
+
+The upstream/custom Horizon **client** control socket (the same
+per-command socket `tools/cinematic_video.ts` drives for
+`studio record ...`) also exposes an opt-in audio capture API. These
+are client control commands, not `/v1/*` endpoints of this server
+mod, and they require a compatible/custom client build with a live
+output stream; a vanilla Java client does not provide them, and no
+parity with vanilla beyond the custom client's own output mix is
+claimed:
+
+- `hello` returns JSON such as
+  `{"protocol": "0.1.2", "release": ..., "features": [..., "audio"]}`.
+  The `audio` entry in `features` is the capability gate.
+- `audio status` returns
+  `{ok: true, listener: {position, yaw, pitch}, live: true, output: {device, sample_rate, channels, sample_format}, capture: {...}}`
+  (`live` reports whether the output stream the capture taps is
+  running).
+- `audio record start PATH` starts a capture writing a standard WAV
+  (32-bit little-endian float PCM, format 3, at the live output's
+  actual sample rate/channels) to the absolute `PATH`, and returns
+  the capture JSON plus `ok: true`.
+- `audio record status` returns the same capture JSON.
+- `audio record stop` finalizes the WAV and returns the same shape.
+
+Capture JSON fields are exactly: `active`, `failed`, `error`,
+`path`, `sample_rate`, `channels`, `frames_written`,
+`frames_pushed`, `bytes_written`, `started_stream_frame`,
+`ended_stream_frame`, `started_unix_ms`, `started_tick`, and
+`duration_seconds`. Semantics that consumers such as
+`cinematic_video.ts` rely on: `started_unix_ms` is the capture
+timeline origin; `bytes_written` counts audio-data bytes only
+(excluding the WAV header); `frames_written` and the stream
+start/end frames are exact output-frame counters; and a capture
+with `failed: true` or a non-null `error` must be treated as a
+failure even when the envelope says `ok: true`.
+
+`tools/cinematic_video.ts --audio` uses this API in its `control`
+backend (`--audio-capture auto|control|pulse`, default `auto`):
+start just before `studio record start`, stop just after
+`studio record stop`, persist the counters/origin in the manifest's
+`recording_audio` metadata (`capture_mode:
+horizon_control_audio_api`), and trim the WAV at export. `auto`
+falls back to the legacy ffmpeg PulseAudio raw sidecar
+(`recording-audio.raw`) when `hello` does not advertise `audio`;
+`pulse` forces that legacy path. Synchronization remains
+control-plane (tens-of-ms class), not sample-accurate, in both
+backends.
+
 ## Bun/TypeScript CLI
 
 `tools/livecam_ctl.ts` (run with Bun; token from `--token` or

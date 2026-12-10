@@ -192,19 +192,27 @@
  * Opt-in live recording audio (`--audio`, native recorder):
  * the *recording* client is launched with game audio enabled
  * (`HORIZON_AUDIO=1`, no `HORIZON_NO_AUDIO`, resolvable
- * `PULSE_SERVER`) and a raw s16le PulseAudio capture runs for the
- * whole live recording — started just before `studio record start`,
- * stopped after `studio record stop` — into
- * `<out-dir>/recording-audio.raw`, i.e. exactly the audio a real
- * player at the recording body/eye receives, at recording timing.
- * The manifest's `recording_audio.clock_sync` maps recording
- * `elapsed_ms` (authoritative `studio_record_status`) onto capture
- * time, with `capture_started_at_ms` taken from ffmpeg's parsed
- * Pulse input wallclock stream-start (`Duration: ..., start:
- * <epoch seconds>`), not the ffmpeg process spawn time (kept
- * separately as `process_spawned_at_ms` diagnostics); a missing or
- * malformed stream-start header fails the capture instead of
- * falling back to spawn. Export launches silently and only trims
+ * `PULSE_SERVER`) and one whole-record capture runs — started just
+ * before `studio record start`, stopped after `studio record stop`
+ * — i.e. exactly the audio a real player at the recording body/eye
+ * receives, at recording timing. The capture backend is selected
+ * with `--audio-capture auto|control|pulse` (default `auto`):
+ * `control` uses the client control API's `audio record` commands
+ * (`hello` must advertise the `audio` feature; this needs a
+ * compatible/custom Horizon client build with a live output stream)
+ * and writes a float WAV to `<out-dir>/recording-audio.wav`;
+ * `pulse` forces the legacy ffmpeg PulseAudio raw s16le sidecar
+ * `<out-dir>/recording-audio.raw`; `auto` prefers control and falls
+ * back to Pulse. The manifest's `recording_audio.clock_sync` maps
+ * recording `elapsed_ms` (authoritative `studio_record_status`)
+ * onto capture time, with `capture_started_at_ms` taken from the
+ * control capture's `started_unix_ms` (control mode) or ffmpeg's
+ * parsed Pulse input wallclock stream-start (`Duration: ...,
+ * start: <epoch seconds>`, pulse mode), not any process spawn time
+ * (kept separately as `process_spawned_at_ms` diagnostics); a
+ * missing or malformed origin fails the capture instead of falling
+ * back to spawn. Either way this stays control-plane
+ * synchronization, not sample-accurate sync. Export launches silently and only trims
  * the sidecar at each segment's kept-frame recording interval (accounting for
  * `trim_start_ms`, never the export warmup), pads an exact-duration
  * tail only if the capture ends short, concatenates, and muxes AAC;
@@ -2818,11 +2826,16 @@ export const writeFramesSequence = writeFrameSequence;
 // ---------------------------------------------------------------------------
 //
 // Correctness contract: with `--audio` the *native recording client* is
-// launched with game audio enabled and PulseAudio is captured for the
-// whole live recording — exactly the audio a real player at the
-// recording body/eye receives, at recording wall-clock timing. Export
-// never captures audio and never tempo-warps it: it only trims the
-// whole-record sidecar (`<out-dir>/recording-audio.raw`) at the
+// launched with game audio enabled and the whole live recording is
+// captured — exactly the audio a real player at the recording
+// body/eye receives, at recording wall-clock timing. Two backends
+// produce the same whole-record sidecar role: the Horizon control
+// API (`audio record start/stop`, float WAV `recording-audio.wav`,
+// requires a compatible/custom client build whose `hello` reply
+// advertises the `audio` feature and whose output stream is live)
+// and the legacy ffmpeg PulseAudio monitor capture (raw s16le
+// `recording-audio.raw`). Export never captures audio and never
+// tempo-warps it: it only trims the whole-record sidecar at the
 // recording-timeline interval each segment's kept video frames
 // represent, pads an exact-duration tail only when the capture ends
 // slightly short, concatenates, and muxes AAC. The old frame-stepped
@@ -2844,6 +2857,17 @@ export const FALLBACK_AUDIO_SOURCE = DEFAULT_AUDIO_SOURCE_FALLBACK;
 /** Whole-record live-audio sidecar filename in `--out-dir` (never in the cleaned `audio/` export dir). */
 export const RECORDING_AUDIO_FILENAME = "recording-audio.raw";
 export const RECORDING_AUDIO_SIDECAR_FILENAME = RECORDING_AUDIO_FILENAME;
+/** Whole-record control-API sidecar filename (float WAV) in `--out-dir`. */
+export const RECORDING_AUDIO_CONTROL_FILENAME = "recording-audio.wav";
+export const RECORDING_CONTROL_AUDIO_FILENAME = RECORDING_AUDIO_CONTROL_FILENAME;
+/**
+ * Header size of the upstream control WAV when no chunk-walked
+ * header size is available (the upstream writer emits the canonical
+ * 44-byte header). Export peak/shortfall analysis chunk-walks the
+ * real file instead of assuming this; only pure trim math without a
+ * known `data_bytes` falls back to it.
+ */
+export const UPSTREAM_WAV_HEADER_BYTES = 44;
 /**
  * Honest capture-mode label for metadata/summaries: audio recorded
  * live from the recording player/client exactly as received. There is
@@ -2851,6 +2875,79 @@ export const RECORDING_AUDIO_SIDECAR_FILENAME = RECORDING_AUDIO_FILENAME;
  */
 export const LIVE_RECORDING_AUDIO_CAPTURE_MODE = "live_recording_player_audio";
 export const AUDIO_CAPTURE_MODE_LIVE_RECORDING = LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+/**
+ * Capture-mode label for control-API captures (the upstream client's
+ * `audio record` float WAV). Distinct from the legacy Pulse mode so
+ * manifests/summaries can tell the sidecar formats apart; byte-count
+ * math differs (4 bytes per float sample, WAV header excluded).
+ */
+export const CONTROL_RECORDING_AUDIO_CAPTURE_MODE = "horizon_control_audio_api";
+export const HORIZON_CONTROL_AUDIO_CAPTURE_MODE = CONTROL_RECORDING_AUDIO_CAPTURE_MODE;
+export const AUDIO_CAPTURE_MODE_CONTROL = CONTROL_RECORDING_AUDIO_CAPTURE_MODE;
+/** Audio capture backend selector (`--audio-capture`). */
+export type AudioCaptureBackend = "auto" | "control" | "pulse";
+export type AudioCaptureBackendMode = AudioCaptureBackend;
+/** Resolved backend after `auto` selection against `hello` features. */
+export type ResolvedAudioCaptureBackend = Exclude<AudioCaptureBackend, "auto">;
+export const DEFAULT_AUDIO_CAPTURE_BACKEND: AudioCaptureBackend = "auto";
+export const AUDIO_CAPTURE_BACKENDS: readonly AudioCaptureBackend[] = ["auto", "control", "pulse"];
+
+/** Validate/normalize `--audio-capture`: `auto|control|pulse`. */
+export function validateAudioCaptureBackend(value: string | undefined | null): AudioCaptureBackend {
+  if (value === undefined || value === null || String(value).trim() === "") return DEFAULT_AUDIO_CAPTURE_BACKEND;
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === "auto" || normalized === "control" || normalized === "pulse") return normalized;
+  throw new UsageError(`--audio-capture must be one of auto, control, pulse, got ${reprValue(value)}`);
+}
+
+export const parseAudioCaptureBackend = validateAudioCaptureBackend;
+export const normalizeAudioCaptureBackend = validateAudioCaptureBackend;
+
+/** The requested backend from any caller args shape (default `auto`). */
+export function audioCaptureBackendOf(args: {
+  audioCapture?: string;
+  audioCaptureBackend?: string;
+  audio_capture?: string;
+  audio_capture_backend?: string;
+}): AudioCaptureBackend {
+  return validateAudioCaptureBackend(
+    args.audioCaptureBackend ?? args.audioCapture ?? args.audio_capture_backend ?? args.audio_capture,
+  );
+}
+
+export const audioCaptureOf = audioCaptureBackendOf;
+
+/** True for the control-API capture mode (float WAV sidecar). */
+export function isControlAudioCaptureMode(captureMode: string | null | undefined): boolean {
+  return captureMode === CONTROL_RECORDING_AUDIO_CAPTURE_MODE;
+}
+
+/** True for the legacy Pulse capture mode (raw s16le sidecar). */
+export function isPulseAudioCaptureMode(captureMode: string | null | undefined): boolean {
+  return captureMode === LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+}
+
+/** Backend that produced a persisted capture mode (`pulse` for legacy/unknown). */
+export function audioBackendForCaptureMode(captureMode: string | null | undefined): ResolvedAudioCaptureBackend {
+  return isControlAudioCaptureMode(captureMode) ? "control" : "pulse";
+}
+
+/** Sidecar filename for a resolved backend. */
+export function recordingAudioFilenameForBackend(backend: ResolvedAudioCaptureBackend | AudioCaptureBackend): string {
+  return backend === "control" ? RECORDING_AUDIO_CONTROL_FILENAME : RECORDING_AUDIO_FILENAME;
+}
+
+/**
+ * Bytes per sample for a capture mode: legacy Pulse raw is s16le
+ * (2 bytes/sample); control WAV is 32-bit float (4 bytes/sample).
+ * WAV header bytes are never audio and are excluded by callers via
+ * `data_bytes`/chunk parsing, not by this factor.
+ */
+export function audioBytesPerSampleForCaptureMode(captureMode: string | null | undefined): number {
+  return isControlAudioCaptureMode(captureMode) ? 4 : 2;
+}
+
+export const bytesPerSampleForCaptureMode = audioBytesPerSampleForCaptureMode;
 /**
  * Clock-sync method: recording-zero estimated by intersecting the
  * per-sample zero intervals implied by bracketed
@@ -2946,18 +3043,45 @@ export function validateAudioExportOptions(input: {
   enableAudio?: boolean;
   audioSource?: string;
   audioBitrate?: string | number;
+  audioCapture?: string;
+  audioCaptureBackend?: string;
+  audio_capture?: string;
+  audio_capture_backend?: string;
   exportCamera?: ExportCameraMode | string;
   recordOnly?: boolean;
   recorder?: RecorderMode | string;
   skipRecord?: boolean;
-}): { enabled: boolean; source?: string; bitrate: string } {
+}): {
+  enabled: boolean;
+  source?: string;
+  bitrate: string;
+  captureBackend: AudioCaptureBackend;
+  audioCapture: AudioCaptureBackend;
+  audioCaptureBackend: AudioCaptureBackend;
+  backend: AudioCaptureBackend;
+} {
   const enabled = audioEnabledOf(input);
+  const captureRaw = input.audioCaptureBackend ?? input.audioCapture ?? input.audio_capture_backend ?? input.audio_capture;
   if (!enabled) {
     if (input.audioSource !== undefined && String(input.audioSource).trim() !== "") {
       throw new UsageError("--audio-source requires --audio");
     }
-    return { enabled: false, source: undefined, bitrate: DEFAULT_AUDIO_BITRATE };
+    if (captureRaw !== undefined && String(captureRaw).trim() !== "") {
+      // Invalid values still fail with the backend message first.
+      validateAudioCaptureBackend(captureRaw);
+      throw new UsageError("--audio-capture requires --audio");
+    }
+    return {
+      enabled: false,
+      source: undefined,
+      bitrate: DEFAULT_AUDIO_BITRATE,
+      captureBackend: DEFAULT_AUDIO_CAPTURE_BACKEND,
+      audioCapture: DEFAULT_AUDIO_CAPTURE_BACKEND,
+      audioCaptureBackend: DEFAULT_AUDIO_CAPTURE_BACKEND,
+      backend: DEFAULT_AUDIO_CAPTURE_BACKEND,
+    };
   }
+  const captureBackend = validateAudioCaptureBackend(captureRaw);
   if (!input.skipRecord && input.recorder !== undefined) {
     const recorder = parseRecorderMode(typeof input.recorder === "string" ? input.recorder : undefined);
     if (recorder !== "native") {
@@ -2971,6 +3095,10 @@ export function validateAudioExportOptions(input: {
     enabled: true,
     source: input.audioSource === undefined ? undefined : validateAudioSource(input.audioSource),
     bitrate: validateAudioBitrate(input.audioBitrate ?? DEFAULT_AUDIO_BITRATE),
+    captureBackend,
+    audioCapture: captureBackend,
+    audioCaptureBackend: captureBackend,
+    backend: captureBackend,
   };
 }
 
@@ -3161,18 +3289,21 @@ export interface RecordingStartBracketInput {
  * `(recording_zero_wall_ms + E − capture_started_at_ms) / 1000` s =
  * `(capture_offset_ms + E) / 1000` s, where
  * `capture_offset_ms = recording_zero_wall_ms − capture_started_at_ms`.
- * `capture_started_at_ms` is the Pulse input stream's wallclock
- * initial PTS as reported by ffmpeg's input header
- * (`Duration: ..., start: <epoch seconds>`, parsed to epoch ms —
- * see {@link parseFfmpegPulseStreamStartMs}), i.e. the origin of
- * the PCM timeline in the sidecar. It is *not* the ffmpeg process
- * spawn time (retained separately as diagnostic
- * `process_spawned_at_ms` where present): ffmpeg initializes the
- * Pulse input a little after spawn, so spawn-time alignment would
- * be systematically late by that startup latency. The residual
- * alignment error after this correction is small but not
- * sample-accurate (Pulse/ffmpeg buffering plus the clock-sync
- * estimate below).
+ * `capture_started_at_ms` is the origin of the PCM timeline in
+ * the sidecar: for the legacy Pulse backend, the Pulse input
+ * stream's wallclock initial PTS as reported by ffmpeg's input
+ * header (`Duration: ..., start: <epoch seconds>`, parsed to epoch
+ * ms — see {@link parseFfmpegPulseStreamStartMs}); for the control
+ * backend, the capture's `started_unix_ms` returned by
+ * `audio record start`. It is *not* any process spawn time
+ * (retained separately as diagnostic `process_spawned_at_ms` where
+ * present): ffmpeg initializes the Pulse input a little after
+ * spawn, so spawn-time alignment would be systematically late by
+ * that startup latency. Using `started_unix_ms` removes that
+ * ffmpeg startup latency from the origin, but control-plane
+ * command/index synchronization is still not sample-accurate: the
+ * residual alignment error (command timing plus the clock-sync
+ * estimate below) is small but not sample-accurate.
  * `recording_zero_wall_ms` is estimated by interval intersection:
  * each sample implies recording-zero lies in
  * `[wall_before_ms − elapsed_ms, wall_after_ms − elapsed_ms]` (the
@@ -3223,6 +3354,12 @@ export interface RecordingAudioClockSync {
  * sidecar captured during native recording. `raw_path` is the
  * absolute record-time location; `file` is its basename for
  * relocation (see {@link resolveRecordingAudioSidecarPath}).
+ * `bytes` is always the actual sidecar file byte count (including
+ * the WAV header for control captures) so exact-size relocation
+ * validation keeps working; control captures additionally record
+ * `data_bytes` (audio data only, header excluded) and the upstream
+ * capture counters when known. All new fields are optional so
+ * legacy Pulse manifests remain valid.
  */
 export interface RecordingAudioMetadata {
   capture_mode: string;
@@ -3231,11 +3368,28 @@ export interface RecordingAudioMetadata {
   channels: number;
   file: string;
   raw_path: string;
+  /** Actual sidecar file size in bytes (WAV header included for control captures). */
   bytes: number;
+  /** Audio-data bytes excluding any WAV header (control captures). */
+  data_bytes?: number;
+  /** Alias-compatible `bytes_written` from the control capture, when known. */
+  bytes_written?: number;
+  frames_written?: number;
+  frames_pushed?: number;
+  started_stream_frame?: number | null;
+  ended_stream_frame?: number | null;
+  started_tick?: number | null;
+  duration_seconds?: number;
+  /** Resolved backend that produced this sidecar (`control` or `pulse`). */
+  audio_backend?: string;
+  /** Upstream live output device when known (control captures). */
+  output_device?: string;
+  /** Upstream output sample format when known (control captures). */
+  sample_format?: string;
   /**
-   * Epoch ms of the Pulse input stream's initial PTS as reported by
-   * ffmpeg (`start: <epoch seconds>`), not the ffmpeg process spawn
-   * time. This is the capture timeline origin used by clock sync.
+   * Capture timeline origin used by clock sync: epoch ms of the
+   * Pulse input stream-start (legacy) or the control capture's
+   * `started_unix_ms` (control), never a process spawn time.
    */
   capture_started_at_ms: number;
   capture_stopped_at_ms: number;
@@ -3243,7 +3397,8 @@ export interface RecordingAudioMetadata {
    * Diagnostic only (present on recordings made after the
    * stream-start correction): epoch ms when the ffmpeg capture
    * process was spawned, before Pulse input initialization. Never
-   * used for alignment; absent on older recordings.
+   * used for alignment; absent on older recordings and control
+   * captures.
    */
   process_spawned_at_ms?: number;
   clock_sync: RecordingAudioClockSync;
@@ -3447,9 +3602,10 @@ export function buildRecordingAudioClockSync(input: {
   if (!Number.isFinite(started) || !Number.isFinite(stopped) || stopped < started) {
     throw new HarnessError(`recording audio capture wall-clock window must be finite with stop >= start, got start=${reprValue(input.captureStartedAtMs)} stop=${reprValue(input.captureStoppedAtMs)}`);
   }
-  // The parsed Pulse capture start is a hard lower bound: record
-  // start is only issued after the capture header/stream start is
-  // known, so recording-zero cannot precede it.
+  // The capture start (parsed Pulse stream-start, or the control
+  // capture's `started_unix_ms`) is a hard lower bound: record
+  // start is only issued after the capture origin is known, so
+  // recording-zero cannot precede it.
   const estimate = estimateRecordingZeroWallMs(input.samples, {
     lowerBoundWallMs: Math.round(started),
     recordStartBracket: input.recordStartBracket ?? input.record_start_bracket ?? null,
@@ -3551,8 +3707,11 @@ export const sampleClockSync = sampleRecordingClockSync;
 export function validateRecordingAudioClockSync(value: unknown, label = "recording_audio.clock_sync"): RecordingAudioClockSync {
   if (!isPlainObject(value)) throw new Error(`${label} must be an object`);
   const sync = value as unknown as RecordingAudioClockSync;
-  if (sync.capture_mode !== LIVE_RECORDING_AUDIO_CAPTURE_MODE) {
-    throw new Error(`${label} 'capture_mode' must be ${reprValue(LIVE_RECORDING_AUDIO_CAPTURE_MODE)}, got ${reprValue(sync.capture_mode)}`);
+  if (sync.capture_mode !== LIVE_RECORDING_AUDIO_CAPTURE_MODE && sync.capture_mode !== CONTROL_RECORDING_AUDIO_CAPTURE_MODE) {
+    throw new Error(
+      `${label} 'capture_mode' must be ${reprValue(LIVE_RECORDING_AUDIO_CAPTURE_MODE)} (live recording player audio) ` +
+        `or ${reprValue(CONTROL_RECORDING_AUDIO_CAPTURE_MODE)} (Horizon control audio API), got ${reprValue(sync.capture_mode)}`,
+    );
   }
   // Legacy median-of-midpoints metadata stays loadable: export
   // recomputes it from the raw samples (see
@@ -3616,9 +3775,10 @@ export function validateRecordingAudioClockSync(value: unknown, label = "recordi
 export function validateRecordingAudioMetadata(value: unknown, label = "recording_audio"): RecordingAudioMetadata {
   if (!isPlainObject(value)) throw new Error(`${label} must be an object`);
   const meta = value as unknown as RecordingAudioMetadata;
-  if (meta.capture_mode !== LIVE_RECORDING_AUDIO_CAPTURE_MODE) {
+  if (meta.capture_mode !== LIVE_RECORDING_AUDIO_CAPTURE_MODE && meta.capture_mode !== CONTROL_RECORDING_AUDIO_CAPTURE_MODE) {
     throw new Error(
-      `${label} 'capture_mode' must be ${reprValue(LIVE_RECORDING_AUDIO_CAPTURE_MODE)} (live recording player audio), got ${reprValue(meta.capture_mode)}`,
+      `${label} 'capture_mode' must be ${reprValue(LIVE_RECORDING_AUDIO_CAPTURE_MODE)} (live recording player audio) ` +
+        `or ${reprValue(CONTROL_RECORDING_AUDIO_CAPTURE_MODE)} (Horizon control audio API), got ${reprValue(meta.capture_mode)}`,
     );
   }
   meta.source = validateAudioSource(meta.source);
@@ -3628,6 +3788,85 @@ export function validateRecordingAudioMetadata(value: unknown, label = "recordin
   if (!isFiniteNumber(meta.bytes) || Number(meta.bytes) <= 0) {
     throw new Error(`${label} 'bytes' must be a positive number, got ${reprValue(meta.bytes)}`);
   }
+  // Optional control-capture fields: validated when present, absent
+  // on legacy Pulse manifests (and tolerated there either way).
+  const nonnegativeInt = (field: string, fieldValue: unknown): void => {
+    if (fieldValue !== undefined && (!isFiniteNumber(fieldValue) || !Number.isInteger(Number(fieldValue)) || Number(fieldValue) < 0)) {
+      throw new Error(`${label} '${field}' must be a nonnegative integer when present, got ${reprValue(fieldValue)}`);
+    }
+  };
+  const nullableNonnegativeInt = (field: string, fieldValue: unknown): void => {
+    if (fieldValue !== undefined && fieldValue !== null) nonnegativeInt(field, fieldValue);
+  };
+  nonnegativeInt("data_bytes", meta.data_bytes);
+  nonnegativeInt("bytes_written", meta.bytes_written);
+  nonnegativeInt("frames_written", meta.frames_written);
+  nonnegativeInt("frames_pushed", meta.frames_pushed);
+  nullableNonnegativeInt("started_stream_frame", meta.started_stream_frame);
+  nullableNonnegativeInt("ended_stream_frame", meta.ended_stream_frame);
+  nullableNonnegativeInt("started_tick", meta.started_tick);
+  if (meta.data_bytes !== undefined && Number(meta.data_bytes) > Number(meta.bytes)) {
+    throw new Error(`${label} 'data_bytes' must be <= 'bytes' (audio data excludes the WAV header), got ${meta.data_bytes} > ${meta.bytes}`);
+  }
+  if (
+    typeof meta.started_stream_frame === "number" &&
+    typeof meta.ended_stream_frame === "number" &&
+    Number(meta.ended_stream_frame) < Number(meta.started_stream_frame)
+  ) {
+    throw new Error(`${label} 'ended_stream_frame' must be >= 'started_stream_frame' when both are present`);
+  }
+  // Control-API counter invariants (only for control manifests;
+  // legacy pulse manifests carry none of these fields). Each check
+  // applies only when every field it relates is present.
+  if (isControlAudioCaptureMode(meta.capture_mode)) {
+    if (
+      meta.started_stream_frame !== undefined &&
+      meta.started_stream_frame !== null &&
+      meta.ended_stream_frame !== undefined &&
+      meta.ended_stream_frame !== null &&
+      meta.frames_written !== undefined
+    ) {
+      const span = Number(meta.ended_stream_frame) - Number(meta.started_stream_frame);
+      if (span !== Number(meta.frames_written)) {
+        throw new Error(
+          `${label} 'ended_stream_frame' - 'started_stream_frame' (${span}) must equal 'frames_written' (${meta.frames_written}) for control audio API captures`,
+        );
+      }
+    }
+    if (meta.data_bytes !== undefined && meta.frames_written !== undefined) {
+      const expectedDataBytes = Number(meta.frames_written) * Number(meta.channels) * 4;
+      if (Number(meta.data_bytes) !== expectedDataBytes) {
+        throw new Error(
+          `${label} 'data_bytes' (${meta.data_bytes}) must equal 'frames_written' * channels * 4 (${expectedDataBytes}) for control audio API captures`,
+        );
+      }
+    }
+    if (meta.bytes_written !== undefined && meta.data_bytes !== undefined && Number(meta.bytes_written) !== Number(meta.data_bytes)) {
+      throw new Error(
+        `${label} 'bytes_written' (${meta.bytes_written}) must equal 'data_bytes' (${meta.data_bytes}) for control audio API captures`,
+      );
+    }
+  }
+  if (meta.duration_seconds !== undefined && (!isFiniteNumber(meta.duration_seconds) || Number(meta.duration_seconds) < 0)) {
+    throw new Error(`${label} 'duration_seconds' must be a nonnegative finite number when present, got ${reprValue(meta.duration_seconds)}`);
+  }
+  if (meta.audio_backend !== undefined && meta.audio_backend !== "control" && meta.audio_backend !== "pulse") {
+    throw new Error(`${label} 'audio_backend' must be 'control' or 'pulse' when present, got ${reprValue(meta.audio_backend)}`);
+  }
+  if (
+    meta.audio_backend !== undefined &&
+    meta.audio_backend !== audioBackendForCaptureMode(meta.capture_mode)
+  ) {
+    throw new Error(
+      `${label} 'audio_backend' ${reprValue(meta.audio_backend)} is inconsistent with capture_mode ${reprValue(meta.capture_mode)}`,
+    );
+  }
+  for (const field of ["output_device", "sample_format"] as const) {
+    const fieldValue = meta[field];
+    if (fieldValue !== undefined && (typeof fieldValue !== "string" || fieldValue.trim() === "")) {
+      throw new Error(`${label} '${field}' must be a nonempty string when present, got ${reprValue(fieldValue)}`);
+    }
+  }
   if (!isFiniteNumber(meta.capture_started_at_ms) || !isFiniteNumber(meta.capture_stopped_at_ms)) {
     throw new Error(`${label} capture start/stop wall times must be finite numbers`);
   }
@@ -3635,7 +3874,13 @@ export function validateRecordingAudioMetadata(value: unknown, label = "recordin
     throw new Error(`${label} 'process_spawned_at_ms' must be a finite number when present, got ${reprValue(meta.process_spawned_at_ms)}`);
   }
   meta.clock_sync = validateRecordingAudioClockSync(meta.clock_sync, `${label}.clock_sync`);
-  const file = typeof meta.file === "string" && meta.file.trim() !== "" ? path.basename(meta.file) : RECORDING_AUDIO_FILENAME;
+  if (meta.clock_sync.capture_mode !== meta.capture_mode) {
+    throw new Error(
+      `${label}.clock_sync 'capture_mode' must match the metadata capture_mode ${reprValue(meta.capture_mode)}, got ${reprValue(meta.clock_sync.capture_mode)}`,
+    );
+  }
+  const fallbackFile = isControlAudioCaptureMode(meta.capture_mode) ? RECORDING_AUDIO_CONTROL_FILENAME : RECORDING_AUDIO_FILENAME;
+  const file = typeof meta.file === "string" && meta.file.trim() !== "" ? path.basename(meta.file) : fallbackFile;
   meta.file = file;
   if (typeof meta.raw_path !== "string" || meta.raw_path.trim() === "") meta.raw_path = file;
   return meta;
@@ -3657,7 +3902,8 @@ export function recordingAudioSidecarCandidates(input: {
   recordingAudio?: RecordingAudioMetadata | null;
 }): string[] {
   const meta = input.recordingAudio ?? recordingAudioMetadataOf(input.manifest);
-  const base = path.basename(meta?.file && meta.file.trim() !== "" ? meta.file : RECORDING_AUDIO_FILENAME) || RECORDING_AUDIO_FILENAME;
+  const fallbackBase = isControlAudioCaptureMode(meta?.capture_mode) ? RECORDING_AUDIO_CONTROL_FILENAME : RECORDING_AUDIO_FILENAME;
+  const base = path.basename(meta?.file && meta.file.trim() !== "" ? meta.file : fallbackBase) || fallbackBase;
   const candidates: string[] = [];
   const push = (candidate: string | undefined): void => {
     if (candidate && !candidates.includes(candidate)) candidates.push(candidate);
@@ -3713,7 +3959,7 @@ export async function assertRecordingAudioSidecarForExport(input: {
     throw new HarnessError(
       `--audio was requested but the recording manifest${manifestWhere} has no live recording-audio metadata ` +
         `('recording_audio'): this recording was made without --audio (or before live recording audio existed). ` +
-        `Re-record with --audio --recorder native to capture ${RECORDING_AUDIO_FILENAME}, then export`,
+        `Re-record with --audio --recorder native to capture ${RECORDING_AUDIO_FILENAME} (pulse) or ${RECORDING_AUDIO_CONTROL_FILENAME} (control), then export`,
     );
   }
   const validated = recomputeRecordingAudioMetadata(validateRecordingAudioMetadata(structuredClone(meta)));
@@ -3793,6 +4039,12 @@ export interface LiveRecordingAudioTrim {
   fps: number;
   sampleRate: number;
   channels: number;
+  /** Bytes per sample in the sidecar (2 for s16le pulse, 4 for float WAV control). */
+  bytesPerSample: number;
+  bytes_per_sample: number;
+  /** Audio-data bytes used for availability math (WAV header excluded), when known. */
+  dataBytes: number | null;
+  data_bytes: number | null;
 }
 
 export interface LiveRecordingAudioTrimInput {
@@ -3820,9 +4072,23 @@ export interface LiveRecordingAudioTrimInput {
   capture_offset_ms?: number;
   captureStartedAtMs?: number;
   recordingZeroWallMs?: number;
-  /** Whole-sidecar byte count, for availability/shortfall accounting. */
+  /**
+   * Whole-sidecar *file* byte count, for availability/shortfall
+   * accounting. For control WAVs this includes the header: pass
+   * `dataBytes` (or metadata carrying it) for header-excluded math;
+   * otherwise the upstream 44-byte header is subtracted.
+   */
   captureBytes?: number | null;
   bytes?: number | null;
+  /** Audio-data bytes excluding any WAV header; wins over `captureBytes`. */
+  dataBytes?: number | null;
+  data_bytes?: number | null;
+  /** Capture mode override (`horizon_control_audio_api` selects float-WAV math). */
+  captureMode?: string;
+  capture_mode?: string;
+  /** Explicit bytes-per-sample override (2 = s16le, 4 = float32). */
+  bytesPerSample?: number;
+  bytes_per_sample?: number;
   sampleRate?: number;
   channels?: number;
 }
@@ -3901,21 +4167,41 @@ export function computeLiveRecordingAudioTrim(input: LiveRecordingAudioTrimInput
   }
   trimStartSec = Math.max(0, trimStartSec);
   const trimEndSec = trimStartSec + targetDurationSec;
+  const captureMode = input.captureMode ?? input.capture_mode ?? sync?.capture_mode ?? meta?.capture_mode ?? LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+  const bytesPerSampleRaw = input.bytesPerSample ?? input.bytes_per_sample ?? audioBytesPerSampleForCaptureMode(captureMode);
+  if (bytesPerSampleRaw !== 2 && bytesPerSampleRaw !== 4) {
+    throw new HarnessError(`live recording audio trim bytes per sample must be 2 (s16le) or 4 (float32), got ${reprValue(bytesPerSampleRaw)}`);
+  }
+  const bytesPerSample = bytesPerSampleRaw;
+  // Availability math always uses audio-data bytes. An explicit
+  // `dataBytes` (or metadata `data_bytes`) wins; a whole-file byte
+  // count for a control WAV has its 44-byte upstream header excluded
+  // (callers that chunk-walked the real header pass `dataBytes`).
+  const explicitDataBytes = input.dataBytes ?? input.data_bytes ?? meta?.data_bytes ?? null;
   const captureBytes = input.captureBytes ?? input.bytes ?? meta?.bytes ?? null;
-  let availableDurationSec: number | null = null;
-  let shortfallSec = 0;
-  if (captureBytes !== null && captureBytes !== undefined) {
+  let dataBytes: number | null = null;
+  if (explicitDataBytes !== null && explicitDataBytes !== undefined) {
+    if (!Number.isFinite(Number(explicitDataBytes)) || Number(explicitDataBytes) < 0) {
+      throw new HarnessError(`live recording audio trim capture data byte count must be nonnegative, got ${reprValue(explicitDataBytes)}`);
+    }
+    dataBytes = Number(explicitDataBytes);
+  } else if (captureBytes !== null && captureBytes !== undefined) {
     if (!Number.isFinite(Number(captureBytes)) || Number(captureBytes) < 0) {
       throw new HarnessError(`live recording audio trim capture byte count must be nonnegative, got ${reprValue(captureBytes)}`);
     }
-    const frameBytes = 2 * channels;
-    // Frame positions = bytes / bytes-per-position; duration = positions / sampleRate.
-    availableDurationSec = Math.floor(Number(captureBytes) / frameBytes) / sampleRate;
+    dataBytes = isControlAudioCaptureMode(captureMode) ? Math.max(0, Number(captureBytes) - UPSTREAM_WAV_HEADER_BYTES) : Number(captureBytes);
+  }
+  let availableDurationSec: number | null = null;
+  let shortfallSec = 0;
+  if (dataBytes !== null) {
+    const frameBytes = bytesPerSample * channels;
+    // Frame positions = data bytes / bytes-per-position; duration = positions / sampleRate.
+    availableDurationSec = Math.floor(dataBytes / frameBytes) / sampleRate;
     shortfallSec = Math.max(0, trimEndSec - availableDurationSec);
     if (shortfallSec < 1e-9) shortfallSec = 0;
   }
   return {
-    capture_mode: sync?.capture_mode ?? meta?.capture_mode ?? LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+    capture_mode: captureMode,
     segmentStartMs,
     segment_start_ms: segmentStartMs,
     trimStartFrames,
@@ -3949,6 +4235,10 @@ export function computeLiveRecordingAudioTrim(input: LiveRecordingAudioTrimInput
     fps,
     sampleRate,
     channels,
+    bytesPerSample,
+    bytes_per_sample: bytesPerSample,
+    dataBytes,
+    data_bytes: dataBytes,
   };
 }
 
@@ -4075,21 +4365,36 @@ export const parseFfmpegStreamStartMs = parseFfmpegPulseStreamStartMs;
 export const DEFAULT_PULSE_STREAM_START_TIMEOUT_MS = 5000;
 
 /**
- * Per-segment ffmpeg argv: decode the whole-record raw s16le sidecar,
- * trim to this segment's kept-frame window on the recording timeline
+ * Per-segment ffmpeg argv: decode the whole-record sidecar, trim to
+ * this segment's kept-frame window on the recording timeline
  * (`atrim`/`asetpts`), silence-pad (`apad` + final `atrim`) to the
- * exact kept-frame duration only when the capture ends short, resample,
- * and write a normalized WAV for concatenation. There is deliberately
- * no tempo adjustment anywhere in this chain — recording-time audio
- * is used as-is.
+ * exact kept-frame duration only when the capture ends short,
+ * resample, and write a normalized WAV for concatenation. There is
+ * deliberately no tempo adjustment anywhere in this chain —
+ * recording-time audio is used as-is.
+ *
+ * Legacy Pulse sidecars are headerless raw s16le, so they keep the
+ * exact historical input overrides (`-f s16le -ar <rate> -ac <n>`
+ * before `-i`). Control sidecars are self-describing float WAVs:
+ * they are decoded with no input format/rate/channel overrides so
+ * ffmpeg reads the rate/channels the file actually carries, then
+ * normalized to `pcm_s16le` segment WAVs by the same filter chain.
+ * The format is selected by `captureMode`/`format`, else the trim's
+ * `capture_mode`, else a `.wav` input suffix.
  */
 export function buildAudioSegmentProcessingArgs(input: {
   ffmpegPath: string;
   rawPath: string;
   outPath: string;
-  trim: Pick<LiveRecordingAudioTrim, "trimStartSec" | "trimEndSec" | "targetDurationSec">;
+  trim: Pick<LiveRecordingAudioTrim, "trimStartSec" | "trimEndSec" | "targetDurationSec"> & { capture_mode?: string };
   sampleRate?: number;
   channels?: number;
+  /** Capture mode (`horizon_control_audio_api` selects WAV decoding). */
+  captureMode?: string;
+  capture_mode?: string;
+  /** Input format selector: `wav`/`control` or `raw`/`pulse`/`s16le`. */
+  format?: string;
+  inputFormat?: string;
 }): string[] {
   if (!input.ffmpegPath?.trim()) throw new UsageError("--ffmpeg-path must be a nonempty path for audio processing");
   if (!input.rawPath?.trim()) throw new UsageError("audio raw capture path must be nonempty");
@@ -4113,6 +4418,28 @@ export function buildAudioSegmentProcessingArgs(input: {
   const filter =
     `atrim=start=${formatFilterNumber(trimStartSec)}:end=${formatFilterNumber(trimEndSec)},` +
     `asetpts=PTS-STARTPTS,apad,atrim=end=${formatFilterNumber(targetDurationSec)},asetpts=PTS-STARTPTS,aresample=${sampleRate}`;
+  const formatSelector = String(input.format ?? input.inputFormat ?? "").trim().toLowerCase();
+  const modeSelector = input.captureMode ?? input.capture_mode ?? input.trim.capture_mode;
+  const isWav =
+    formatSelector === "wav" || formatSelector === "control"
+      ? true
+      : formatSelector === "raw" || formatSelector === "pulse" || formatSelector === "s16le"
+        ? false
+        : isControlAudioCaptureMode(modeSelector) || /\.wav$/i.test(input.rawPath.trim());
+  if (isWav) {
+    // Self-describing WAV: no `-f s16le`/`-ar`/`-ac` input overrides.
+    return [
+      input.ffmpegPath,
+      "-y",
+      "-i",
+      input.rawPath,
+      "-af",
+      filter,
+      "-c:a",
+      "pcm_s16le",
+      input.outPath,
+    ];
+  }
   return [
     input.ffmpegPath,
     "-y",
@@ -4206,6 +4533,203 @@ export function analyzeRawS16lePeak(
 export const computeRawPcmPeak = analyzeRawS16lePeak;
 export const computePcmPeak = analyzeRawS16lePeak;
 
+/** Peak/RMS amplitude of little-endian float32 PCM (optionally a byte slice of it). */
+export function analyzeFloat32LePeak(
+  data: Uint8Array,
+  opts: { offsetBytes?: number; byteLength?: number; startOffsetBytes?: number; lengthBytes?: number } = {},
+): PcmPeakAnalysis {
+  let offset = Math.trunc(opts.offsetBytes ?? opts.startOffsetBytes ?? 0);
+  if (!Number.isFinite(offset) || offset < 0) offset = 0;
+  if (offset % 4 !== 0) offset += 4 - (offset % 4);
+  const requestedLength = opts.byteLength ?? opts.lengthBytes;
+  const end =
+    requestedLength === undefined
+      ? data.length
+      : Math.min(data.length, offset + Math.max(0, Math.trunc(requestedLength)));
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let peak = 0;
+  let sumSquares = 0;
+  let samples = 0;
+  for (let pos = offset; pos + 3 < end; pos += 4) {
+    const value = view.getFloat32(pos, true);
+    if (!Number.isFinite(value)) continue;
+    const amplitude = Math.abs(value);
+    if (amplitude > peak) peak = amplitude;
+    sumSquares += amplitude * amplitude;
+    samples += 1;
+  }
+  const rms = samples > 0 ? Math.sqrt(sumSquares / samples) : 0;
+  const peakDbfs = peak > 0 ? 20 * Math.log10(peak) : null;
+  return { peak, peak_dbfs: peakDbfs, peakDbfs, rms, samples };
+}
+
+export const analyzeFloat32Peak = analyzeFloat32LePeak;
+export const computeFloatPcmPeak = analyzeFloat32LePeak;
+
+/** Parsed RIFF/WAV header + `data` chunk location (chunk-walked, not assumed 44 bytes). */
+export interface WavFileInfo {
+  formatTag: number;
+  audioFormat: number;
+  channels: number;
+  sampleRate: number;
+  sample_rate: number;
+  byteRate: number;
+  blockAlign: number;
+  bitsPerSample: number;
+  bits_per_sample: number;
+  /** Offset of the first audio-data byte. */
+  dataOffset: number;
+  data_offset: number;
+  /** Declared data-chunk bytes, clamped to bytes actually present. */
+  dataBytes: number;
+  data_bytes: number;
+  /** `formatTag === 3` (IEEE float) or `formatTag === 1` (PCM). */
+  isFloat: boolean;
+  isPcm: boolean;
+  /** Bytes per sample for this file (bitsPerSample / 8). */
+  bytesPerSample: number;
+  bytes_per_sample: number;
+  /** Whole frames in the data chunk (dataBytes / blockAlign). */
+  frames: number;
+}
+
+function wavAscii(data: Uint8Array, offset: number, length: number): string {
+  let text = "";
+  for (let i = 0; i < length; i += 1) text += String.fromCharCode(data[offset + i] ?? 0);
+  return text;
+}
+
+/**
+ * Deterministic RIFF/WAV chunk-walk parser for the upstream
+ * control capture (format 3, 32-bit float) and plain PCM16 WAVs.
+ * Walks `fmt `/`data` and skips unknown chunks (odd sizes are
+ * pad-byte aligned), so produced files are not assumed to have an
+ * exactly 44-byte header. Throws `HarnessError` on malformed input.
+ */
+export function parseWavHeader(data: Uint8Array): WavFileInfo {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  if (data.length < 44 || wavAscii(data, 0, 4) !== "RIFF" || wavAscii(data, 8, 4) !== "WAVE") {
+    throw new HarnessError("recording audio WAV: missing RIFF/WAVE header");
+  }
+  let formatTag: number | null = null;
+  let channels = 0;
+  let sampleRate = 0;
+  let byteRate = 0;
+  let blockAlign = 0;
+  let bitsPerSample = 0;
+  let dataOffset: number | null = null;
+  let declaredDataBytes: number | null = null;
+  let offset = 12;
+  while (offset + 8 <= data.length) {
+    const chunkId = wavAscii(data, offset, 4);
+    const chunkSize = view.getUint32(offset + 4, true);
+    const bodyStart = offset + 8;
+    if (chunkId === "fmt " && bodyStart + 16 <= data.length && formatTag === null) {
+      formatTag = view.getUint16(bodyStart, true);
+      channels = view.getUint16(bodyStart + 2, true);
+      sampleRate = view.getUint32(bodyStart + 4, true);
+      byteRate = view.getUint32(bodyStart + 8, true);
+      blockAlign = view.getUint16(bodyStart + 12, true);
+      bitsPerSample = view.getUint16(bodyStart + 14, true);
+    } else if (chunkId === "data" && dataOffset === null) {
+      dataOffset = bodyStart;
+      declaredDataBytes = chunkSize;
+      break;
+    }
+    const advance = 8 + chunkSize + (chunkSize % 2 === 1 ? 1 : 0);
+    if (advance <= 0) break;
+    offset += advance;
+  }
+  if (formatTag === null || dataOffset === null || declaredDataBytes === null) {
+    throw new HarnessError("recording audio WAV: missing fmt or data chunk");
+  }
+  validateAudioFormat(sampleRate, channels);
+  const bytesPerSample = Math.trunc(bitsPerSample / 8);
+  if (bytesPerSample <= 0 || blockAlign <= 0) {
+    throw new HarnessError(`recording audio WAV: invalid bits-per-sample/block-align (${bitsPerSample}/${blockAlign})`);
+  }
+  const presentBytes = Math.max(0, data.length - dataOffset);
+  const dataBytes = Math.min(declaredDataBytes, presentBytes);
+  return {
+    formatTag,
+    audioFormat: formatTag,
+    channels,
+    sampleRate,
+    sample_rate: sampleRate,
+    byteRate,
+    blockAlign,
+    bitsPerSample,
+    bits_per_sample: bitsPerSample,
+    dataOffset,
+    data_offset: dataOffset,
+    dataBytes,
+    data_bytes: dataBytes,
+    isFloat: formatTag === 3,
+    isPcm: formatTag === 1,
+    bytesPerSample,
+    bytes_per_sample: bytesPerSample,
+    frames: Math.floor(dataBytes / blockAlign),
+  };
+}
+
+export const parseWavFileHeader = parseWavHeader;
+export const parseWavInfo = parseWavHeader;
+
+/**
+ * Peak/RMS over one window of a whole-record sidecar, dispatching on
+ * capture mode: legacy pulse = raw s16le bytes; control = float WAV
+ * data chunk (header excluded, offsets relative to the audio data).
+ * `offsetBytes`/`byteLength` are relative to the audio data (the raw
+ * file for pulse, the WAV data chunk for control).
+ */
+export function analyzeRecordingAudioPeak(
+  data: Uint8Array,
+  opts: {
+    captureMode?: string;
+    capture_mode?: string;
+    format?: string;
+    offsetBytes?: number;
+    byteLength?: number;
+  } = {},
+): PcmPeakAnalysis {
+  const mode = opts.captureMode ?? opts.capture_mode ?? opts.format;
+  const offsetBytes = opts.offsetBytes ?? 0;
+  const byteLength = opts.byteLength;
+  if (isControlAudioCaptureMode(mode) || mode === "wav" || mode === "control" || mode === "float") {
+    const info = parseWavHeader(data);
+    if (!info.isFloat) {
+      throw new HarnessError(`recording audio WAV: expected float (format 3) control capture, got format ${info.formatTag}`);
+    }
+    return analyzeFloat32LePeak(data, { offsetBytes: info.dataOffset + offsetBytes, byteLength });
+  }
+  if (mode === "wav16" || mode === "pcm16") {
+    const info = parseWavHeader(data);
+    return analyzeRawS16lePeak(data, { offsetBytes: info.dataOffset + offsetBytes, byteLength });
+  }
+  return analyzeRawS16lePeak(data, { offsetBytes, byteLength });
+}
+
+export const analyzeSidecarPeak = analyzeRecordingAudioPeak;
+
+/** Audio-data bytes/offset of a sidecar buffer for a capture mode (WAV header excluded for control). */
+export function recordingAudioDataExtent(
+  data: Uint8Array,
+  captureMode: string | null | undefined,
+): { dataBytes: number; data_bytes: number; dataOffset: number; data_offset: number; bytesPerSample: number; bytes_per_sample: number } {
+  if (isControlAudioCaptureMode(captureMode)) {
+    const info = parseWavHeader(data);
+    return {
+      dataBytes: info.dataBytes,
+      data_bytes: info.dataBytes,
+      dataOffset: info.dataOffset,
+      data_offset: info.dataOffset,
+      bytesPerSample: info.bytesPerSample,
+      bytes_per_sample: info.bytesPerSample,
+    };
+  }
+  return { dataBytes: data.length, data_bytes: data.length, dataOffset: 0, data_offset: 0, bytesPerSample: 2, bytes_per_sample: 2 };
+}
+
 export interface AudioCaptureStopResult {
   rawPath: string;
   raw_path: string;
@@ -4229,7 +4753,23 @@ export interface AudioCaptureStopResult {
   process_spawned_at_ms?: number;
   stoppedAtMs: number;
   stopped_at_ms: number;
+  /** Actual sidecar file byte count (WAV header included for control captures). */
   bytes: number;
+  /** Resolved backend / capture mode for this handle, when known. */
+  captureMode?: string;
+  capture_mode?: string;
+  backend?: string;
+  audioBackend?: string;
+  audio_backend?: string;
+  sampleRate?: number;
+  sample_rate?: number;
+  channels?: number;
+  /** Audio-data bytes excluding any WAV header (control captures). */
+  dataBytes?: number;
+  data_bytes?: number;
+  /** Upstream control capture snapshot (control backend). */
+  controlCapture?: HorizonControlAudioCapture | null;
+  capture?: HorizonControlAudioCapture | null;
 }
 
 export interface AudioCaptureHandle {
@@ -4243,10 +4783,25 @@ export interface AudioCaptureHandle {
    * finite value here. Custom factories must likewise report the
    * stream-start origin their `stop()` reports.
    */
+  /**
+   * Capture timeline origin (epoch ms): the parsed Pulse
+   * stream-start, or the control capture's `started_unix_ms` for
+   * the control backend. Custom factories must report the origin
+   * their `stop()` reports.
+   */
   startedAtMs: number;
   /** Diagnostic only: ffmpeg process spawn time, when known. */
   processSpawnedAtMs?: number;
   process_spawned_at_ms?: number;
+  captureMode?: string;
+  capture_mode?: string;
+  backend?: string;
+  audioBackend?: string;
+  sampleRate?: number;
+  sample_rate?: number;
+  channels?: number;
+  controlCapture?: HorizonControlAudioCapture | null;
+  capture?: HorizonControlAudioCapture | null;
   stop(): Promise<AudioCaptureStopResult>;
   terminate?: () => Promise<void> | void;
 }
@@ -4591,6 +5146,11 @@ export class PulseAudioCapture implements AudioCaptureHandle {
       stoppedAtMs,
       stopped_at_ms: stoppedAtMs,
       bytes,
+      captureMode: LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+      capture_mode: LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+      backend: "pulse",
+      audioBackend: "pulse",
+      audio_backend: "pulse",
     };
     this.proc?.stdout?.destroy?.();
     this.proc?.stderr?.destroy?.();
@@ -4646,6 +5206,651 @@ export async function startPulseAudioCapture(
 export const startAudioCapture = startPulseAudioCapture;
 export const createPulseAudioCapture = startPulseAudioCapture;
 
+// ---------------------------------------------------------------------------
+// Horizon control-API audio capture (`audio record start/status/stop`)
+// ---------------------------------------------------------------------------
+
+/** Upstream control capture snapshot (exact fields of the custom client). */
+export interface HorizonControlAudioCapture {
+  active: boolean;
+  failed: boolean;
+  error: string | null;
+  path: string;
+  sample_rate: number;
+  channels: number;
+  frames_written: number;
+  frames_pushed: number;
+  bytes_written: number;
+  started_stream_frame: number;
+  ended_stream_frame: number | null;
+  started_unix_ms: number;
+  started_tick: number;
+  duration_seconds: number;
+}
+
+export type ControlAudioCaptureSnapshot = HorizonControlAudioCapture;
+export type HorizonAudioCapture = HorizonControlAudioCapture;
+
+/** `audio status` output block (live output the capture taps). */
+export interface HorizonControlAudioOutput {
+  device?: string;
+  sample_rate?: number;
+  channels?: number;
+  sample_format?: string;
+  [key: string]: unknown;
+}
+
+/** Generic command channel for control-API audio (native or browser-shaped). */
+export type AudioControlCommandFn = (line: string, timeoutSeconds?: number, signal?: AbortSignal) => Promise<unknown>;
+export type AudioControlLike =
+  | AudioControlCommandFn
+  | { control: AudioControlCommandFn }
+  | { command: (line: string, timeoutSeconds?: number) => Promise<unknown> };
+
+function normalizeAudioControl(control: AudioControlLike): AudioControlCommandFn {
+  if (typeof control === "function") return control;
+  if (control && typeof control === "object") {
+    if (typeof (control as { control?: unknown }).control === "function") {
+      const fn = (control as { control: AudioControlCommandFn }).control.bind(control);
+      return fn;
+    }
+    if (typeof (control as { command?: unknown }).command === "function") {
+      const fn = (control as { command: (line: string, timeoutSeconds?: number) => Promise<unknown> }).command.bind(control);
+      return async (line, timeoutSeconds) => await fn(line, timeoutSeconds);
+    }
+  }
+  throw new HarnessError("control audio capture needs a control command function");
+}
+
+/** Unwrap one control reply layer (JSON string, reply/result/output/capture envelopes). */
+function unwrapControlAudioReply(reply: unknown): unknown {
+  let current: unknown = reply;
+  for (let depth = 0; depth < 4; depth += 1) {
+    if (typeof current === "string") {
+      const trimmed = current.trim();
+      if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+        try {
+          current = JSON.parse(trimmed) as unknown;
+          continue;
+        } catch {
+          return current;
+        }
+      }
+      return current;
+    }
+    if (!isPlainObject(current)) return current;
+    const record = current as Record<string, unknown>;
+    const envelope = ["reply", "result", "output", "response", "value"].find(
+      (key) =>
+        key in record &&
+        !("features" in record) &&
+        !("frames_written" in record) &&
+        // An `audio status` reply carries `output` as a field beside
+        // `live`/`capture`, not as an envelope around the payload.
+        !(key === "output" && ("capture" in record || "live" in record)),
+    );
+    if (envelope === undefined) return current;
+    current = record[envelope];
+  }
+  return current;
+}
+
+/**
+ * True when a `hello` reply advertises the control audio feature
+ * (`features` includes `"audio"`). Accepts the raw reply object, a
+ * JSON string, or a reply envelope. Anything else is unsupported.
+ */
+export function helloHasAudioFeature(reply: unknown): boolean {
+  const unwrapped = unwrapControlAudioReply(reply);
+  if (!isPlainObject(unwrapped)) return false;
+  const record = unwrapped as Record<string, unknown>;
+  const features = record["features"] ?? (isPlainObject(record["hello"]) ? (record["hello"] as Record<string, unknown>)["features"] : undefined);
+  return Array.isArray(features) && features.some((entry) => typeof entry === "string" && entry.trim() === "audio");
+}
+
+export const hasControlAudioFeature = helloHasAudioFeature;
+export const parseHelloAudioSupport = helloHasAudioFeature;
+export const helloSupportsAudio = helloHasAudioFeature;
+
+/** Feature list from a `hello` reply (`[]` when absent/unparseable). */
+export function helloFeatures(reply: unknown): string[] {
+  const unwrapped = unwrapControlAudioReply(reply);
+  if (!isPlainObject(unwrapped)) return [];
+  const features = (unwrapped as Record<string, unknown>)["features"];
+  return Array.isArray(features) ? features.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+/**
+ * Query `hello` and report audio-feature support. Never throws for
+ * an unreachable/unparseable client: `supported` is false and the
+ * scrubbed `error` is recorded (the caller decides whether that is
+ * fatal — explicit `control` — or a Pulse fallback — `auto`).
+ */
+export async function fetchHelloAudioSupport(
+  control: AudioControlLike,
+  opts: { timeoutSeconds?: number; signal?: AbortSignal } = {},
+): Promise<{ supported: boolean; features: string[]; reply: unknown; error: string | null }> {
+  const command = normalizeAudioControl(control);
+  try {
+    const reply = await command("hello", opts.timeoutSeconds ?? 15, opts.signal);
+    return { supported: helloHasAudioFeature(reply), features: helloFeatures(reply), reply, error: null };
+  } catch (error) {
+    if (error instanceof InterruptError) throw error;
+    return { supported: false, features: [], reply: null, error: scrub(error) };
+  }
+}
+
+export const queryHelloAudioSupport = fetchHelloAudioSupport;
+
+/**
+ * Resolve the requested backend against `hello` audio support:
+ * `pulse` always wins when forced; `control` requires support and
+ * fails clearly without it; `auto` prefers control, else pulse.
+ */
+export function resolveAudioCaptureBackend(
+  requested: AudioCaptureBackend | string | undefined | null,
+  helloSupported: boolean,
+): ResolvedAudioCaptureBackend {
+  const backend = validateAudioCaptureBackend(requested ?? undefined);
+  if (backend === "pulse") return "pulse";
+  if (backend === "control") {
+    if (!helloSupported) {
+      throw new HarnessError(
+        "--audio-capture control requires the recording client's control API audio feature: the client's 'hello' reply " +
+          "did not include 'audio' in features (a compatible/custom Horizon client build with a live output stream is " +
+          "required); re-run with --audio-capture auto or --audio-capture pulse, or use a client build that advertises " +
+          "the audio feature",
+      );
+    }
+    return "control";
+  }
+  return helloSupported ? "control" : "pulse";
+}
+
+export const selectAudioCaptureBackend = resolveAudioCaptureBackend;
+export const resolveResolvedAudioCaptureBackend = resolveAudioCaptureBackend;
+
+function controlCaptureField(record: Record<string, unknown>, field: string): unknown {
+  return record[field];
+}
+
+function requireControlCaptureNonnegativeInt(record: Record<string, unknown>, field: string, label: string): number {
+  const value = controlCaptureField(record, field);
+  if (!isFiniteNumber(value) || !Number.isInteger(Number(value)) || Number(value) < 0) {
+    throw new HarnessError(`control audio capture ${label}: '${field}' must be a nonnegative integer, got ${reprValue(value)}`);
+  }
+  return Number(value);
+}
+
+function requireControlCaptureNullableNonnegativeInt(record: Record<string, unknown>, field: string, label: string): number | null {
+  const value = controlCaptureField(record, field);
+  if (value === null || value === undefined) return null;
+  if (!isFiniteNumber(value) || !Number.isInteger(Number(value)) || Number(value) < 0) {
+    throw new HarnessError(`control audio capture ${label}: '${field}' must be a nonnegative integer or null, got ${reprValue(value)}`);
+  }
+  return Number(value);
+}
+
+/**
+ * Parse/validate one upstream control capture snapshot. Accepts the
+ * direct capture JSON (`audio record start/stop`, possibly with a
+ * sibling `ok:true`) or an `audio status`-shaped reply carrying the
+ * snapshot under `capture`. A capture with `failed:true` or a
+ * non-null/non-empty `error` is a failure even when `ok:true`.
+ */
+export function parseControlAudioCapture(reply: unknown, label = "capture"): HorizonControlAudioCapture {
+  const unwrapped = unwrapControlAudioReply(reply);
+  if (!isPlainObject(unwrapped)) {
+    throw new HarnessError(`control audio ${label} reply must be a JSON object, got ${reprValue(unwrapped)}`);
+  }
+  let record = unwrapped as Record<string, unknown>;
+  if (isPlainObject(record["capture"])) {
+    record = record["capture"] as Record<string, unknown>;
+  }
+  const failed = record["failed"] === true;
+  const errorValue = record["error"] ?? null;
+  const errorText = errorValue === null ? null : typeof errorValue === "string" && errorValue.trim() === "" ? null : String(errorValue);
+  if (failed || errorText !== null) {
+    throw new HarnessError(
+      `control audio ${label} failed${errorText !== null ? `: ${scrub(errorText)}` : ""}` +
+        `${failed ? " (failed=true)" : ""} at ${reprValue(record["path"] ?? "unknown")}`,
+    );
+  }
+  if (record["active"] !== undefined && typeof record["active"] !== "boolean") {
+    throw new HarnessError(`control audio ${label}: 'active' must be a boolean when present, got ${reprValue(record["active"])}`);
+  }
+  const capturePath = record["path"];
+  if (typeof capturePath !== "string" || capturePath.trim() === "") {
+    throw new HarnessError(`control audio ${label}: 'path' must be a nonempty string, got ${reprValue(capturePath)}`);
+  }
+  let sampleRate: number;
+  let channels: number;
+  try {
+    const format = validateAudioFormat(Number(record["sample_rate"]), Number(record["channels"]));
+    sampleRate = format.sampleRate;
+    channels = format.channels;
+  } catch (error) {
+    throw new HarnessError(`control audio ${label}: ${scrub(error)}`);
+  }
+  const startedUnixMs = record["started_unix_ms"];
+  if (!isFiniteNumber(startedUnixMs) || Number(startedUnixMs) <= 0) {
+    throw new HarnessError(`control audio ${label}: 'started_unix_ms' must be a positive epoch-ms number, got ${reprValue(startedUnixMs)}`);
+  }
+  const durationSeconds = record["duration_seconds"];
+  if (durationSeconds !== undefined && durationSeconds !== null && (!isFiniteNumber(durationSeconds) || Number(durationSeconds) < 0)) {
+    throw new HarnessError(`control audio ${label}: 'duration_seconds' must be a nonnegative finite number, got ${reprValue(durationSeconds)}`);
+  }
+  return {
+    active: record["active"] === true,
+    failed: false,
+    error: null,
+    path: capturePath.trim(),
+    sample_rate: sampleRate,
+    channels,
+    frames_written: requireControlCaptureNonnegativeInt(record, "frames_written", label),
+    frames_pushed: requireControlCaptureNonnegativeInt(record, "frames_pushed", label),
+    bytes_written: requireControlCaptureNonnegativeInt(record, "bytes_written", label),
+    started_stream_frame: requireControlCaptureNonnegativeInt(record, "started_stream_frame", label),
+    ended_stream_frame: requireControlCaptureNullableNonnegativeInt(record, "ended_stream_frame", label),
+    started_unix_ms: Math.round(Number(startedUnixMs)),
+    started_tick: requireControlCaptureNonnegativeInt(record, "started_tick", label),
+    duration_seconds: isFiniteNumber(durationSeconds) ? Number(durationSeconds) : 0,
+  };
+}
+
+export const parseHorizonControlAudioCapture = parseControlAudioCapture;
+export const parseAudioRecordCapture = parseControlAudioCapture;
+
+/** Parse the `output` block of an `audio status` reply (best-effort tolerant). */
+export function parseControlAudioStatus(reply: unknown): {
+  live: boolean | null;
+  output: HorizonControlAudioOutput | null;
+  capture: HorizonControlAudioCapture | null;
+} {
+  // A direct status object carries `output` as a field, not an
+  // envelope: keep it whole so `live`/`capture` survive.
+  const unwrapped =
+    isPlainObject(reply) && ("capture" in (reply as Record<string, unknown>) || "live" in (reply as Record<string, unknown>))
+      ? reply
+      : unwrapControlAudioReply(reply);
+  if (!isPlainObject(unwrapped)) return { live: null, output: null, capture: null };
+  const record = unwrapped as Record<string, unknown>;
+  // Envelope unwrapping may already have reduced an `audio status`
+  // reply to its `output` block; recognize that shape directly.
+  if (isPlainObject(record["output"]) === false && ("device" in record || "sample_format" in record || "sample_rate" in record)) {
+    return { live: typeof record["live"] === "boolean" ? record["live"] : null, output: record as HorizonControlAudioOutput, capture: null };
+  }
+  let capture: HorizonControlAudioCapture | null = null;
+  try {
+    capture = isPlainObject(record["capture"]) ? parseControlAudioCapture(record, "status") : null;
+  } catch {
+    capture = null;
+  }
+  return {
+    live: typeof record["live"] === "boolean" ? record["live"] : null,
+    output: isPlainObject(record["output"]) ? (record["output"] as HorizonControlAudioOutput) : null,
+    capture,
+  };
+}
+
+export const parseAudioStatus = parseControlAudioStatus;
+
+/** Sanitize an upstream output-device name into a manifest `source` token. */
+export function controlAudioSourceToken(device: string | null | undefined): string {
+  const trimmed = typeof device === "string" ? device.trim() : "";
+  if (trimmed !== "" && !/\s/.test(trimmed)) {
+    try {
+      return validateAudioSource(trimmed);
+    } catch {
+      // fall through to the stable placeholder
+    }
+  }
+  return "horizon_control_audio_api";
+}
+
+/**
+ * Map a finalized control capture to manifest `recording_audio`
+ * metadata. `bytes` is the actual WAV file size (header included);
+ * `data_bytes` is the capture's audio-data byte count. Counters are
+ * copied from the capture snapshot; `capture_started_at_ms` is the
+ * capture's `started_unix_ms` timeline origin.
+ */
+export function buildControlRecordingAudioMetadata(input: {
+  capture: HorizonControlAudioCapture | Record<string, unknown>;
+  fileBytes: number;
+  stoppedAtMs: number;
+  clockSync: RecordingAudioClockSync;
+  source?: string;
+  outputDevice?: string;
+  sampleFormat?: string;
+  rawPath?: string;
+}): RecordingAudioMetadata {
+  const capture = parseControlAudioCapture(input.capture, "metadata");
+  if (!isFiniteNumber(input.fileBytes) || !Number.isInteger(Number(input.fileBytes)) || Number(input.fileBytes) <= 0) {
+    throw new HarnessError(`control recording audio metadata: file byte count must be a positive integer, got ${reprValue(input.fileBytes)}`);
+  }
+  const fileBytes = Number(input.fileBytes);
+  if (capture.bytes_written === 0 || capture.frames_written === 0) {
+    throw new HarnessError(
+      `control recording audio capture produced no audio data (bytes_written=${capture.bytes_written}, frames_written=${capture.frames_written}) ` +
+        `at ${reprValue(capture.path)}: refusing to write silent/empty recording_audio metadata`,
+    );
+  }
+  if (capture.bytes_written > fileBytes) {
+    throw new HarnessError(
+      `control recording audio metadata: capture data_bytes ${capture.bytes_written} exceeds the WAV file size ${fileBytes} at ${reprValue(capture.path)}`,
+    );
+  }
+  const outputDevice = input.outputDevice?.trim() ? input.outputDevice.trim() : undefined;
+  const source =
+    input.source !== undefined && input.source.trim() !== "" && !/\s/.test(input.source.trim())
+      ? validateAudioSource(input.source)
+      : controlAudioSourceToken(outputDevice);
+  const rawPath = input.rawPath?.trim() ? input.rawPath : capture.path;
+  return {
+    capture_mode: CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+    source,
+    sample_rate: capture.sample_rate,
+    channels: capture.channels,
+    file: path.basename(rawPath) || RECORDING_AUDIO_CONTROL_FILENAME,
+    raw_path: rawPath,
+    bytes: fileBytes,
+    data_bytes: capture.bytes_written,
+    bytes_written: capture.bytes_written,
+    frames_written: capture.frames_written,
+    frames_pushed: capture.frames_pushed,
+    started_stream_frame: capture.started_stream_frame,
+    ended_stream_frame: capture.ended_stream_frame,
+    started_tick: capture.started_tick,
+    duration_seconds: capture.duration_seconds,
+    audio_backend: "control",
+    ...(outputDevice !== undefined ? { output_device: outputDevice } : {}),
+    ...(input.sampleFormat?.trim() ? { sample_format: input.sampleFormat.trim() } : {}),
+    capture_started_at_ms: capture.started_unix_ms,
+    capture_stopped_at_ms: Math.round(Number(input.stoppedAtMs)),
+    clock_sync: input.clockSync,
+  };
+}
+
+export const buildRecordingAudioMetadataFromControlCapture = buildControlRecordingAudioMetadata;
+
+export interface ControlAudioCaptureStartOptions {
+  /** Control channel (`hello`/`audio record ...` commands). */
+  control: AudioControlLike;
+  /** Absolute WAV destination passed to `audio record start <path>`. */
+  wavPath: string;
+  /** Alias for `wavPath`. */
+  rawPath?: string;
+  /** Manifest source token override (defaults to the output device/placeholder). */
+  source?: string;
+  outputDevice?: string;
+  sampleFormat?: string;
+  nowFn?: () => number;
+  signal?: AbortSignal;
+  timeoutSeconds?: number;
+}
+
+export type ControlAudioCaptureFactory = (
+  opts: ControlAudioCaptureStartOptions,
+) => Promise<AudioCaptureHandle> | AudioCaptureHandle;
+
+/**
+ * Validate a WAV destination interpolated into the newline-delimited
+ * `audio record start <path>` control line. The upstream parser
+ * splits the line on whitespace and rejoins the path tokens with
+ * single spaces, so only paths that round-trip exactly through
+ * `split_whitespace` + `join(" ")` are representable: no NUL/CR/LF
+ * or other control characters, no non-space whitespace (tabs etc.),
+ * and no leading/trailing or repeated spaces. Ordinary single
+ * spaces inside the path are fine.
+ */
+export function validateControlAudioCapturePath(wavPath: string): string {
+  if (typeof wavPath !== "string" || wavPath === "") {
+    throw new HarnessError(`control audio capture WAV path must be a nonempty string, got ${reprValue(wavPath)}`);
+  }
+  if (/[\u0000\r\n]/.test(wavPath)) {
+    throw new HarnessError(
+      `control audio capture WAV path must not contain NUL, CR, or LF characters (the 'audio record start' control line is newline-delimited): ${JSON.stringify(wavPath)}`,
+    );
+  }
+  if (/[^\S ]/.test(wavPath)) {
+    throw new HarnessError(
+      `control audio capture WAV path must not contain non-space whitespace such as tabs (the control parser splits on whitespace and rejoins with single spaces, so such a path cannot round-trip exactly): ${JSON.stringify(wavPath)}`,
+    );
+  }
+  if (/[\u0000-\u001F\u007F]/.test(wavPath)) {
+    throw new HarnessError(`control audio capture WAV path must not contain control characters: ${JSON.stringify(wavPath)}`);
+  }
+  if (wavPath.startsWith(" ") || wavPath.endsWith(" ")) {
+    throw new HarnessError(
+      `control audio capture WAV path must not have leading or trailing spaces (the control parser drops them, so such a path cannot round-trip exactly): ${JSON.stringify(wavPath)}`,
+    );
+  }
+  if (wavPath.includes("  ")) {
+    throw new HarnessError(
+      `control audio capture WAV path must not contain repeated spaces (the control parser collapses whitespace runs to single spaces, so such a path cannot round-trip exactly): ${JSON.stringify(wavPath)}`,
+    );
+  }
+  return wavPath;
+}
+
+/**
+ * Whole-record capture driven through the Horizon control API
+ * (`audio record start <wav>` before `studio record start`,
+ * `audio record stop` after `studio record stop`). No external
+ * recorder process is spawned: the client itself writes the float
+ * WAV and reports the capture timeline origin as
+ * `started_unix_ms`, which becomes `startedAtMs`. `stop()` fails
+ * clearly on a failed/error capture, a missing file, or zero audio
+ * data. `terminate()` is the best-effort cleanup used on
+ * interruption/error (it asks the client to stop the capture and
+ * swallows secondary errors so the original error is not masked).
+ */
+export class ControlAudioCapture implements AudioCaptureHandle {
+  readonly source: string;
+  rawPath: string;
+  readonly wavPath: string;
+  startedAtMs: number = Number.NaN;
+  captureMode: string = CONTROL_RECORDING_AUDIO_CAPTURE_MODE;
+  capture_mode: string = CONTROL_RECORDING_AUDIO_CAPTURE_MODE;
+  backend = "control";
+  audioBackend = "control";
+  sampleRate: number | undefined;
+  sample_rate: number | undefined;
+  channels: number | undefined;
+  controlCapture: HorizonControlAudioCapture | null = null;
+  capture: HorizonControlAudioCapture | null = null;
+  readonly outputDevice?: string;
+  readonly sampleFormat?: string;
+  private readonly command: AudioControlCommandFn;
+  private readonly nowFn: () => number;
+  private readonly signal?: AbortSignal;
+  private readonly timeoutSeconds: number;
+  private started = false;
+  private stopPromise: Promise<AudioCaptureStopResult> | null = null;
+  private stopResult: AudioCaptureStopResult | null = null;
+
+  constructor(opts: ControlAudioCaptureStartOptions) {
+    const requestedPath = opts.wavPath ?? opts.rawPath ?? "";
+    if (!requestedPath.trim()) throw new UsageError("control audio capture WAV path must be nonempty");
+    validateControlAudioCapturePath(requestedPath);
+    this.command = normalizeAudioControl(opts.control);
+    this.wavPath = requestedPath;
+    this.rawPath = requestedPath;
+    this.nowFn = opts.nowFn ?? Date.now;
+    this.signal = opts.signal;
+    this.timeoutSeconds = opts.timeoutSeconds ?? 30;
+    this.outputDevice = opts.outputDevice?.trim() ? opts.outputDevice.trim() : undefined;
+    this.sampleFormat = opts.sampleFormat?.trim() ? opts.sampleFormat.trim() : undefined;
+    this.source =
+      opts.source !== undefined && opts.source.trim() !== "" && !/\s/.test(opts.source.trim())
+        ? validateAudioSource(opts.source)
+        : controlAudioSourceToken(this.outputDevice);
+  }
+
+  private applyCapture(capture: HorizonControlAudioCapture): HorizonControlAudioCapture {
+    this.controlCapture = capture;
+    this.capture = capture;
+    this.startedAtMs = capture.started_unix_ms;
+    this.sampleRate = capture.sample_rate;
+    this.sample_rate = capture.sample_rate;
+    this.channels = capture.channels;
+    if (capture.path.trim() !== "") this.rawPath = capture.path;
+    return capture;
+  }
+
+  /** Current upstream capture snapshot (`audio record status`). */
+  async status(): Promise<HorizonControlAudioCapture> {
+    const reply = await this.command("audio record status", this.timeoutSeconds, this.signal);
+    return this.applyCapture(parseControlAudioCapture(reply, "status"));
+  }
+
+  /** Start the upstream capture at the requested WAV path. */
+  async start(): Promise<HorizonControlAudioCapture> {
+    if (this.started) throw new HarnessError(`control audio capture was already started at ${reprValue(this.wavPath)}`);
+    validateControlAudioCapturePath(this.wavPath);
+    let reply: unknown;
+    try {
+      reply = await this.command(`audio record start ${this.wavPath}`, this.timeoutSeconds, this.signal);
+    } catch (error) {
+      throw new HarnessError(`control audio capture failed to start at ${reprValue(this.wavPath)}: ${scrub(error)}`);
+    }
+    let capture: HorizonControlAudioCapture;
+    try {
+      capture = parseControlAudioCapture(reply, "start");
+      const requestedPath = canonicalPath(this.wavPath);
+      const returnedPath = canonicalPath(capture.path);
+      if (returnedPath !== requestedPath) {
+        throw new HarnessError(
+          `control audio capture start reply path ${reprValue(capture.path)} does not match the requested WAV path ${reprValue(this.wavPath)} ` +
+            `(canonical paths ${reprValue(returnedPath)} != ${reprValue(requestedPath)}): refusing capture at a different destination`,
+        );
+      }
+    } catch (error) {
+      // The start command was sent but its reply was malformed or
+      // mismatched: best-effort direct stop so no capture is left
+      // running, without masking the original start error.
+      try {
+        await this.command("audio record stop", this.timeoutSeconds, this.signal);
+      } catch {
+        // best-effort cleanup only
+      }
+      throw error;
+    }
+    const applied = this.applyCapture(capture);
+    this.started = true;
+    return applied;
+  }
+
+  stop(): Promise<AudioCaptureStopResult> {
+    if (!this.stopPromise) this.stopPromise = this.stopOnce();
+    return this.stopPromise;
+  }
+
+  private async stopOnce(): Promise<AudioCaptureStopResult> {
+    if (this.stopResult) return this.stopResult;
+    if (!this.started && !this.controlCapture) {
+      throw new HarnessError(`control audio capture was never started at ${reprValue(this.wavPath)}`);
+    }
+    let capture: HorizonControlAudioCapture;
+    try {
+      const reply = await this.command("audio record stop", this.timeoutSeconds, this.signal);
+      capture = this.applyCapture(parseControlAudioCapture(reply, "stop"));
+    } catch (error) {
+      if (error instanceof HarnessError) throw error;
+      throw new HarnessError(`control audio capture failed to stop at ${reprValue(this.rawPath)}: ${scrub(error)}`);
+    }
+    const stoppedAtMs = Math.round(this.nowFn());
+    let fileBytes = 0;
+    try {
+      fileBytes = (await stat(this.rawPath)).size;
+    } catch {
+      fileBytes = 0;
+    }
+    if (fileBytes <= 0) {
+      throw new HarnessError(
+        `control recording audio capture produced no WAV file at ${reprValue(this.rawPath)} ` +
+          `(capture path ${reprValue(capture.path)}, bytes_written=${capture.bytes_written})`,
+      );
+    }
+    if (capture.bytes_written === 0 || capture.frames_written === 0) {
+      throw new HarnessError(
+        `control recording audio capture produced no audio data at ${reprValue(this.rawPath)} ` +
+          `(bytes_written=${capture.bytes_written}, frames_written=${capture.frames_written}, file_bytes=${fileBytes})`,
+      );
+    }
+    if (!Number.isFinite(this.startedAtMs)) {
+      throw new HarnessError(`control recording audio capture has no started_unix_ms origin at ${reprValue(this.rawPath)}`);
+    }
+    this.stopResult = {
+      rawPath: this.rawPath,
+      raw_path: this.rawPath,
+      source: this.source,
+      startedAtMs: this.startedAtMs,
+      started_at_ms: this.startedAtMs,
+      streamStartedAtMs: this.startedAtMs,
+      stream_started_at_ms: this.startedAtMs,
+      stoppedAtMs,
+      stopped_at_ms: stoppedAtMs,
+      bytes: fileBytes,
+      captureMode: CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+      capture_mode: CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+      backend: "control",
+      audioBackend: "control",
+      audio_backend: "control",
+      sampleRate: capture.sample_rate,
+      sample_rate: capture.sample_rate,
+      channels: capture.channels,
+      dataBytes: capture.bytes_written,
+      data_bytes: capture.bytes_written,
+      controlCapture: capture,
+      capture,
+    };
+    return this.stopResult;
+  }
+
+  /** Best-effort cleanup: stop the upstream capture, swallowing secondary errors. */
+  async terminate(): Promise<void> {
+    if (this.stopResult) return;
+    if (!this.started && !this.controlCapture) return;
+    try {
+      await this.stop();
+    } catch {
+      // Best-effort: try one direct stop command, then give up quietly
+      // so cleanup never masks the original error.
+      try {
+        const reply = await this.command("audio record stop", this.timeoutSeconds, this.signal);
+        this.applyCapture(parseControlAudioCapture(reply, "stop"));
+      } catch {
+        // ignore: cleanup must not mask the original failure
+      }
+    }
+  }
+}
+
+export const HorizonControlAudioCaptureHandle = ControlAudioCapture;
+
+/**
+ * Start a control-API capture (`audio record start <wav>`) and
+ * return its handle with `startedAtMs` set from the capture's
+ * `started_unix_ms`. A failed start is cleaned up best-effort and
+ * rethrown clearly.
+ */
+export async function startControlAudioCapture(opts: ControlAudioCaptureStartOptions): Promise<ControlAudioCapture> {
+  const capture = new ControlAudioCapture(opts);
+  try {
+    await capture.start();
+  } catch (error) {
+    await capture.terminate().catch(() => undefined);
+    if (error instanceof HarnessError) throw error;
+    throw new HarnessError(`control audio capture failed to start at ${reprValue(capture.wavPath)}: ${scrub(error)}`);
+  }
+  return capture;
+}
+
+export const startHorizonControlAudioCapture = startControlAudioCapture;
+export const createControlAudioCapture = startControlAudioCapture;
+
 /** Per-segment evidence for one trim of the whole-record sidecar (no tempo fields exist). */
 export interface AudioSegmentMetadata {
   scene_id: string;
@@ -4685,6 +5890,10 @@ export interface AudioSegmentMetadata {
 export interface AudioOutcome {
   enabled: true;
   capture_mode: string;
+  /** Resolved backend for this outcome (`control` or `pulse`). */
+  audio_backend?: string;
+  capture_backend?: string;
+  backend?: string;
   source: string;
   bitrate: string;
   pulse_server: string | null;
@@ -4750,6 +5959,9 @@ export async function processAudioSegments(
     channels?: number;
     clockSync?: RecordingAudioClockSync | null;
     recordingAudio?: RecordingAudioMetadata | null;
+    /** Capture mode override (`horizon_control_audio_api` for control WAV sidecars). */
+    captureMode?: string;
+    capture_mode?: string;
   },
 ): Promise<AudioOutcome> {
   if (input.segments.length === 0) {
@@ -4760,7 +5972,13 @@ export async function processAudioSegments(
   validateAudioFormat(sampleRate, channels);
   const bitrate = validateAudioBitrate(input.bitrate ?? DEFAULT_AUDIO_BITRATE);
   const source = validateAudioSource((input.segments[0] as AudioSegmentProcessingInput).source);
-  const frameBytes = 2 * channels;
+  const captureMode =
+    input.captureMode ??
+    input.capture_mode ??
+    input.recordingAudio?.capture_mode ??
+    input.clockSync?.capture_mode ??
+    (input.segments[0] as AudioSegmentProcessingInput).trim?.capture_mode ??
+    LIVE_RECORDING_AUDIO_CAPTURE_MODE;
   const segments: AudioSegmentMetadata[] = [];
   const warnings: string[] = [];
   for (const segment of input.segments) {
@@ -4778,6 +5996,7 @@ export async function processAudioSegments(
       trim,
       sampleRate,
       channels,
+      captureMode: trim.capture_mode ?? captureMode,
     });
     const result = await runner(argv, { timeoutMs: 10 * 60 * 1000 });
     if (result.code !== 0) {
@@ -4799,15 +6018,23 @@ export async function processAudioSegments(
     const segmentWarnings: string[] = [];
     try {
       const raw = await readFile(segment.rawPath);
-      const startByte = Math.floor(trim.trimStartSec * sampleRate) * frameBytes;
-      const lengthBytes = Math.floor(trim.targetDurationSec * sampleRate) * frameBytes;
-      const analysis = analyzeRawS16lePeak(raw, { offsetBytes: startByte, byteLength: lengthBytes });
+      // Audio-data extent: the WAV data chunk for control captures
+      // (header excluded), the whole file for legacy raw pulse.
+      const extent = recordingAudioDataExtent(raw, trim.capture_mode ?? captureMode);
+      const segmentFrameBytes = extent.bytesPerSample * channels;
+      const startByte = Math.floor(trim.trimStartSec * sampleRate) * segmentFrameBytes;
+      const lengthBytes = Math.floor(trim.targetDurationSec * sampleRate) * segmentFrameBytes;
+      const analysis = analyzeRecordingAudioPeak(raw, {
+        captureMode: trim.capture_mode ?? captureMode,
+        offsetBytes: startByte,
+        byteLength: lengthBytes,
+      });
       peak = analysis.peak;
       peakDbfs = analysis.peak_dbfs;
       rms = analysis.rms;
-      const availableSec = Math.floor(raw.length / frameBytes) / sampleRate;
+      const availableSec = Math.floor(extent.dataBytes / segmentFrameBytes) / sampleRate;
       paddedSec = Math.max(paddedSec, Math.max(0, trim.trimEndSec - availableSec));
-      if (raw.length < startByte + lengthBytes) {
+      if (extent.dataBytes < startByte + lengthBytes) {
         segmentWarnings.push(
           `live recording audio ends before the kept interval for scene ${reprValue(sceneId)} ends ` +
             `(${availableSec.toFixed(3)}s of sidecar available; padded ${paddedSec.toFixed(3)}s of silence to the exact kept-frame duration)`,
@@ -4831,7 +6058,7 @@ export async function processAudioSegments(
       scene_id: sceneId,
       segment_index: segmentIndex,
       artifact_name: artifactName,
-      capture_mode: trim.capture_mode ?? LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+      capture_mode: trim.capture_mode ?? captureMode,
       source: segment.source,
       raw_path: segment.rawPath,
       recording_audio_path: segment.rawPath,
@@ -4882,7 +6109,10 @@ export async function processAudioSegments(
   const sidecarPath = (input.segments[0] as AudioSegmentProcessingInput).rawPath;
   return {
     enabled: true,
-    capture_mode: LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+    capture_mode: captureMode,
+    audio_backend: audioBackendForCaptureMode(captureMode),
+    capture_backend: audioBackendForCaptureMode(captureMode),
+    backend: audioBackendForCaptureMode(captureMode),
     source,
     bitrate,
     pulse_server: input.pulseServer ?? null,
@@ -7223,8 +8453,14 @@ export interface CinematicVideoArgs {
   audioSource?: string;
   /** AAC mux bitrate (default {@link DEFAULT_AUDIO_BITRATE}). */
   audioBitrate?: string;
+  /** Capture backend selector (`--audio-capture`, default `auto`). */
+  audioCapture?: AudioCaptureBackend | string;
+  /** Alias of {@link CinematicVideoArgs.audioCapture} (kept in sync by the CLI parser). */
+  audioCaptureBackend?: AudioCaptureBackend | string;
   /** Injectable live-capture starter for tests (defaults to {@link startPulseAudioCapture}). */
   audioCaptureFactory?: AudioCaptureFactory;
+  /** Injectable control-capture starter for tests (defaults to {@link startControlAudioCapture}). */
+  controlAudioCaptureFactory?: ControlAudioCaptureFactory;
 }
 
 export interface RecordingOutcome {
@@ -7755,8 +8991,10 @@ export interface NativeRecordingPhaseDeps {
   commandRunner?: CommandRunnerFn;
   /** Wall-clock source for clock-sync sampling (defaults to `Date.now`). */
   nowFn?: () => number;
-  /** Live-audio capture starter override for tests (defaults to {@link startPulseAudioCapture}). */
+  /** Pulse live-audio capture starter override for tests (defaults to {@link startPulseAudioCapture}). */
   audioCaptureFactory?: AudioCaptureFactory;
+  /** Control live-audio capture starter override for tests (defaults to {@link startControlAudioCapture}). */
+  controlAudioCaptureFactory?: ControlAudioCaptureFactory;
 }
 
 export async function runNativeRecordingPhase(
@@ -7846,10 +9084,13 @@ export async function runNativeRecordingPhase(
   let liveAudioPath: string | null = null;
   let liveAudioStopped = false;
   let liveAudioStopResult: AudioCaptureStopResult | null = null;
+  let liveAudioBackend: ResolvedAudioCaptureBackend | null = null;
+  let liveAudioCaptureMode: string = LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+  let liveAudioOutputDevice: string | undefined;
+  let liveAudioSampleFormat: string | undefined;
   const stopLiveAudioCapture = async (): Promise<AudioCaptureStopResult> => {
     if (liveAudioStopResult) return liveAudioStopResult;
     if (!liveAudioHandle) throw new HarnessError("live recording audio capture was never started");
-    liveAudioStopped = true;
     const stopped = await liveAudioHandle.stop();
     if (!stopped || !(stopped.bytes > 0)) {
       throw new HarnessError(
@@ -7858,10 +9099,13 @@ export async function runNativeRecordingPhase(
     }
     if (!Number.isFinite(stopped.startedAtMs)) {
       throw new HarnessError(
-        `live recording audio capture has no parsed Pulse stream-start origin (startedAtMs=${reprValue(stopped.startedAtMs)} ` +
-          `at ${reprValue(stopped.rawPath ?? liveAudioPath ?? "unknown")}); refusing to align on ffmpeg process spawn time`,
+        `live recording audio capture has no capture stream-start origin (startedAtMs=${reprValue(stopped.startedAtMs)} ` +
+          `at ${reprValue(stopped.rawPath ?? liveAudioPath ?? "unknown")}); refusing to align on a process spawn time`,
       );
     }
+    // Only a successful stop disarms cleanup: a failed stop must still
+    // get best-effort terminate() in the finally block below.
+    liveAudioStopped = true;
     liveAudioStopResult = stopped;
     return stopped;
   };
@@ -7887,37 +9131,104 @@ export async function runNativeRecordingPhase(
       );
     }
 
-    // Live player audio: start the whole-record PulseAudio capture
-    // just *before* `studio record start` (during recording there is
-    // only this one native client, so the monitor is unmixed). A
-    // startup failure fails the run clearly — audio is never silently
-    // dropped. The sidecar lives at `<out-dir>/recording-audio.raw`
-    // (root, not the export-cleaned `audio/` dir).
+    // Live player audio: start the whole-record capture just
+    // *before* `studio record start` (during recording there is only
+    // this one native client). A startup failure fails the run
+    // clearly — audio is never silently dropped. Backend selection:
+    // `pulse` forces the legacy ffmpeg PulseAudio monitor capture
+    // (`recording-audio.raw`); `control` requires the client's
+    // `hello` audio feature and captures through the control API
+    // (`recording-audio.wav`, no external recorder spawned); `auto`
+    // prefers control and falls back to pulse. Sidecars live in
+    // `<out-dir>` root (not the export-cleaned `audio/` dir).
     if (liveAudioEnabled) {
-      liveAudioPath = path.join(outDir, RECORDING_AUDIO_FILENAME);
-      await mkdir(path.dirname(liveAudioPath), { recursive: true });
-      const factory: AudioCaptureFactory =
-        deps.audioCaptureFactory ?? args.audioCaptureFactory ?? startPulseAudioCapture;
-      try {
-        liveAudioHandle = await factory({
-          ffmpegPath: args.ffmpegPath,
-          source: liveAudioSource as string,
-          rawPath: liveAudioPath,
-          sampleRate: DEFAULT_AUDIO_SAMPLE_RATE,
-          channels: DEFAULT_AUDIO_CHANNELS,
-          pulseServer: liveAudioPulseServer,
-          nowFn,
-        });
-      } catch (error) {
-        throw new HarnessError(
-          `live recording audio capture failed to start for source ${reprValue(liveAudioSource)} at ${reprValue(liveAudioPath)}: ${scrub(error)}`,
+      const requestedBackend = audioCaptureBackendOf(args);
+      if (requestedBackend === "pulse") {
+        liveAudioBackend = "pulse";
+      } else {
+        const hello = await fetchHelloAudioSupport(control, { signal });
+        // Throws clearly for explicit `control` without the feature.
+        liveAudioBackend = resolveAudioCaptureBackend(requestedBackend, hello.supported);
+        if (hello.error !== null) {
+          console.error(
+            `live recording audio hello probe failed requested_backend=${requestedBackend} selected_backend=${liveAudioBackend}: ${scrub(hello.error)}`,
+          );
+        }
+      }
+      liveAudioCaptureMode =
+        liveAudioBackend === "control" ? CONTROL_RECORDING_AUDIO_CAPTURE_MODE : LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+      console.error(
+        `live recording audio capture backend selected requested_backend=${requestedBackend} backend=${liveAudioBackend} capture_mode=${liveAudioCaptureMode}`,
+      );
+      if (liveAudioBackend === "control") {
+        // Best-effort output info (device/sample format for metadata);
+        // the capture start below is authoritative and fails clearly.
+        try {
+          const statusReply = await control.control("audio status", 15, signal);
+          const status = parseControlAudioStatus(statusReply);
+          const device = typeof status.output?.["device"] === "string" ? (status.output["device"] as string) : undefined;
+          const sampleFormat =
+            typeof status.output?.["sample_format"] === "string" ? (status.output["sample_format"] as string) : undefined;
+          liveAudioOutputDevice = device?.trim() ? device : undefined;
+          liveAudioSampleFormat = sampleFormat?.trim() ? sampleFormat : undefined;
+          console.error(
+            `live recording audio control output device=${liveAudioOutputDevice ?? "unknown"} sample_format=${liveAudioSampleFormat ?? "unknown"} live=${status.live ?? "unknown"}`,
+          );
+        } catch (error) {
+          if (error instanceof InterruptError) throw error;
+          console.error(`live recording audio control status unavailable (continuing to capture start): ${scrub(error)}`);
+        }
+        liveAudioPath = path.join(outDir, RECORDING_AUDIO_CONTROL_FILENAME);
+        await mkdir(path.dirname(liveAudioPath), { recursive: true });
+        const controlFactory: ControlAudioCaptureFactory =
+          deps.controlAudioCaptureFactory ?? args.controlAudioCaptureFactory ?? startControlAudioCapture;
+        try {
+          liveAudioHandle = await controlFactory({
+            control,
+            wavPath: liveAudioPath,
+            rawPath: liveAudioPath,
+            outputDevice: liveAudioOutputDevice,
+            sampleFormat: liveAudioSampleFormat,
+            nowFn,
+            signal,
+          });
+        } catch (error) {
+          throw new HarnessError(
+            `live recording audio control capture failed to start at ${reprValue(liveAudioPath)}: ${scrub(error)}`,
+          );
+        }
+        if (liveAudioHandle.rawPath) liveAudioPath = liveAudioHandle.rawPath;
+        console.error(
+          `started live recording audio capture backend=control capture_mode=${CONTROL_RECORDING_AUDIO_CAPTURE_MODE} ` +
+            `source=${liveAudioHandle.source} path=${liveAudioPath} started_at_ms=${liveAudioHandle.startedAtMs} ` +
+            `sample_rate=${liveAudioHandle.sampleRate ?? liveAudioHandle.sample_rate ?? "unknown"} channels=${liveAudioHandle.channels ?? "unknown"}`,
+        );
+      } else {
+        liveAudioPath = path.join(outDir, RECORDING_AUDIO_FILENAME);
+        await mkdir(path.dirname(liveAudioPath), { recursive: true });
+        const factory: AudioCaptureFactory =
+          deps.audioCaptureFactory ?? args.audioCaptureFactory ?? startPulseAudioCapture;
+        try {
+          liveAudioHandle = await factory({
+            ffmpegPath: args.ffmpegPath,
+            source: liveAudioSource as string,
+            rawPath: liveAudioPath,
+            sampleRate: DEFAULT_AUDIO_SAMPLE_RATE,
+            channels: DEFAULT_AUDIO_CHANNELS,
+            pulseServer: liveAudioPulseServer,
+            nowFn,
+          });
+        } catch (error) {
+          throw new HarnessError(
+            `live recording audio capture failed to start for source ${reprValue(liveAudioSource)} at ${reprValue(liveAudioPath)}: ${scrub(error)}`,
+          );
+        }
+        if (liveAudioHandle.rawPath) liveAudioPath = liveAudioHandle.rawPath;
+        console.error(
+          `started live recording audio capture backend=pulse capture_mode=${LIVE_RECORDING_AUDIO_CAPTURE_MODE} source=${liveAudioSource} path=${liveAudioPath} started_at_ms=${liveAudioHandle.startedAtMs} ` +
+            `process_spawned_at_ms=${liveAudioHandle.processSpawnedAtMs ?? liveAudioHandle.process_spawned_at_ms ?? "unknown"}`,
         );
       }
-      if (liveAudioHandle.rawPath) liveAudioPath = liveAudioHandle.rawPath;
-      console.error(
-        `started live recording audio capture source=${liveAudioSource} path=${liveAudioPath} started_at_ms=${liveAudioHandle.startedAtMs} ` +
-          `process_spawned_at_ms=${liveAudioHandle.processSpawnedAtMs ?? liveAudioHandle.process_spawned_at_ms ?? "unknown"}`,
-      );
     }
 
     // ONE recording for the whole multi-biome take, started before the
@@ -8025,31 +9336,55 @@ export async function runNativeRecordingPhase(
     let recordingAudio: RecordingAudioMetadata | null = null;
     if (liveAudioEnabled) {
       const stopped = await stopLiveAudioCapture();
+      const resolvedCaptureMode = stopped.captureMode ?? stopped.capture_mode ?? liveAudioCaptureMode;
+      const backend = (stopped.backend ?? stopped.audioBackend ?? stopped.audio_backend ?? liveAudioBackend ?? audioBackendForCaptureMode(resolvedCaptureMode)) as string;
       const clockSync = buildRecordingAudioClockSync({
         captureStartedAtMs: stopped.startedAtMs,
         captureStoppedAtMs: stopped.stoppedAtMs,
         samples: liveAudioSamples,
         recordStartBracket: liveAudioRecordStartBracket,
+        captureMode: resolvedCaptureMode,
       });
       const stoppedProcessSpawnedAtMs = stopped.processSpawnedAtMs ?? stopped.process_spawned_at_ms;
-      recordingAudio = {
-        capture_mode: LIVE_RECORDING_AUDIO_CAPTURE_MODE,
-        source: liveAudioSource as string,
-        sample_rate: DEFAULT_AUDIO_SAMPLE_RATE,
-        channels: DEFAULT_AUDIO_CHANNELS,
-        file: RECORDING_AUDIO_FILENAME,
-        raw_path: liveAudioPath as string,
-        bytes: stopped.bytes,
-        // Parsed Pulse stream-start origin (see RecordingAudioClockSync), not spawn.
-        capture_started_at_ms: stopped.startedAtMs,
-        capture_stopped_at_ms: stopped.stoppedAtMs,
-        ...(typeof stoppedProcessSpawnedAtMs === "number" && Number.isFinite(stoppedProcessSpawnedAtMs)
-          ? { process_spawned_at_ms: stoppedProcessSpawnedAtMs }
-          : {}),
-        clock_sync: clockSync,
-      };
+      if (backend === "control") {
+        const controlCapture = stopped.controlCapture ?? stopped.capture ?? liveAudioHandle?.controlCapture ?? liveAudioHandle?.capture;
+        if (!controlCapture) {
+          throw new HarnessError(
+            `live recording audio control capture finished without a capture snapshot at ${reprValue(liveAudioPath)}; ` +
+              `refusing to persist recording_audio metadata without started_unix_ms/counters`,
+          );
+        }
+        recordingAudio = buildControlRecordingAudioMetadata({
+          capture: controlCapture,
+          fileBytes: stopped.bytes,
+          stoppedAtMs: stopped.stoppedAtMs,
+          clockSync,
+          source: stopped.source,
+          outputDevice: liveAudioOutputDevice,
+          sampleFormat: liveAudioSampleFormat,
+          rawPath: liveAudioPath as string,
+        });
+      } else {
+        recordingAudio = {
+          capture_mode: LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+          source: liveAudioSource as string,
+          sample_rate: stopped.sampleRate ?? stopped.sample_rate ?? DEFAULT_AUDIO_SAMPLE_RATE,
+          channels: stopped.channels ?? DEFAULT_AUDIO_CHANNELS,
+          file: RECORDING_AUDIO_FILENAME,
+          raw_path: liveAudioPath as string,
+          bytes: stopped.bytes,
+          audio_backend: "pulse",
+          // Parsed Pulse stream-start origin (see RecordingAudioClockSync), not spawn.
+          capture_started_at_ms: stopped.startedAtMs,
+          capture_stopped_at_ms: stopped.stoppedAtMs,
+          ...(typeof stoppedProcessSpawnedAtMs === "number" && Number.isFinite(stoppedProcessSpawnedAtMs)
+            ? { process_spawned_at_ms: stoppedProcessSpawnedAtMs }
+            : {}),
+          clock_sync: clockSync,
+        };
+      }
       console.error(
-        `stopped live recording audio capture path=${liveAudioPath} bytes=${stopped.bytes} ` +
+        `stopped live recording audio capture backend=${backend} capture_mode=${resolvedCaptureMode} path=${liveAudioPath} bytes=${stopped.bytes} ` +
           `started_at_ms=${stopped.startedAtMs} process_spawned_at_ms=${stoppedProcessSpawnedAtMs ?? "unknown"} ` +
           `stopped_at_ms=${stopped.stoppedAtMs} capture_offset_ms=${clockSync.capture_offset_ms}`,
       );
@@ -8894,6 +10229,8 @@ async function runExportPhase(
     audioEnabled: audioEnabledOf(args),
     audioSource: args.audioSource,
     audioBitrate: args.audioBitrate,
+    audioCapture: args.audioCapture,
+    audioCaptureBackend: args.audioCaptureBackend,
     exportCamera: exportCameraModeOf(args),
     recorder: recorderModeOf(args),
     skipRecord: Boolean(args.skipRecord),
@@ -9120,7 +10457,7 @@ async function runExportPhase(
       }
       const combinedPath = path.join(audioDir, "combined.wav");
       logExport(
-        `[export] audio processing start capture_mode=${LIVE_RECORDING_AUDIO_CAPTURE_MODE} source=${liveAudio.metadata.source} bitrate=${audioOptions.bitrate} segments=${processingInputs.length} sidecar=${liveAudio.sidecarPath} combined_path=${combinedPath}`,
+        `[export] audio processing start capture_mode=${liveAudio.metadata.capture_mode} backend=${liveAudio.metadata.audio_backend ?? audioBackendForCaptureMode(liveAudio.metadata.capture_mode)} source=${liveAudio.metadata.source} bitrate=${audioOptions.bitrate} segments=${processingInputs.length} sidecar=${liveAudio.sidecarPath} combined_path=${combinedPath}`,
       );
       audioOutcome = await processAudioSegments(runner, {
         ffmpegPath: args.ffmpegPath,
@@ -9198,7 +10535,7 @@ async function runExportPhase(
 // CLI / main flow
 // ---------------------------------------------------------------------------
 
-export const CINEMATIC_VIDEO_USAGE = `usage: bun run tools/cinematic_video.ts [--recorder native|browser] [--export-camera replay|pose] [--export-warmup-ms N] --server HOST:PORT --server-api PATH [--web-root DIR --resources PATH] --horizon-client PATH --horizon-resources DIR --out-dir DIR [--scene-config PATH] [--shot-config PATH] [--name NAME] [--chrome-path PATH] [--fps N] [--width N] [--height N] [--browser-width N] [--browser-height N] [--render-distance N] [--crf N] [--ffmpeg-path PATH] [--horizon-args "FLAGS"] [--mcpr PATH] [--manifest PATH] [--skip-record] [--record-only] [--keep-staged-entities] [--audio] [--no-audio] [--audio-source SOURCE] [--audio-bitrate RATE]`;
+export const CINEMATIC_VIDEO_USAGE = `usage: bun run tools/cinematic_video.ts [--recorder native|browser] [--export-camera replay|pose] [--export-warmup-ms N] --server HOST:PORT --server-api PATH [--web-root DIR --resources PATH] --horizon-client PATH --horizon-resources DIR --out-dir DIR [--scene-config PATH] [--shot-config PATH] [--name NAME] [--chrome-path PATH] [--fps N] [--width N] [--height N] [--browser-width N] [--browser-height N] [--render-distance N] [--crf N] [--ffmpeg-path PATH] [--horizon-args "FLAGS"] [--mcpr PATH] [--manifest PATH] [--skip-record] [--record-only] [--keep-staged-entities] [--audio] [--no-audio] [--audio-capture auto|control|pulse] [--audio-source SOURCE] [--audio-bitrate RATE]`;
 
 const VIDEO_OPTIONS = new Set([
   "server",
@@ -9234,6 +10571,7 @@ const VIDEO_OPTIONS = new Set([
   "browser-height",
   "audio",
   "no-audio",
+  "audio-capture",
   "audio-source",
   "audio-bitrate",
 ]);
@@ -9260,16 +10598,23 @@ export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
   if (audioFlag && noAudioFlag) throw new UsageError("--audio and --no-audio cannot be combined");
   const audioSourceRaw = optString(parsed, "audio-source");
   const audioBitrateRaw = optString(parsed, "audio-bitrate");
+  const audioCaptureRaw = optString(parsed, "audio-capture");
   if (!audioFlag && audioSourceRaw !== undefined) {
     throw new UsageError("--audio-source requires --audio");
   }
   if (!audioFlag && audioBitrateRaw !== undefined) {
     throw new UsageError("--audio-bitrate requires --audio");
   }
+  if (!audioFlag && audioCaptureRaw !== undefined) {
+    // Invalid values still fail with the backend message first.
+    validateAudioCaptureBackend(audioCaptureRaw);
+    throw new UsageError("--audio-capture requires --audio");
+  }
   const audioOptions = validateAudioExportOptions({
     audioEnabled: audioFlag,
     audioSource: audioSourceRaw,
     audioBitrate: audioBitrateRaw,
+    audioCapture: audioCaptureRaw,
     exportCamera,
     recordOnly,
     recorder,
@@ -9343,6 +10688,8 @@ export function parseCinematicVideoArgs(argv: string[]): CinematicVideoArgs {
     audioEnabled: audioOptions.enabled,
     audioSource: audioOptions.source,
     audioBitrate: audioOptions.bitrate,
+    audioCapture: audioOptions.captureBackend,
+    audioCaptureBackend: audioOptions.captureBackend,
   };
 }
 
@@ -9353,6 +10700,26 @@ export async function run(
   const runner = deps.commandRunner ?? spawnCommandRunner;
   const signal = deps.signal;
   const outDir = canonicalPath(args.outDir);
+  // Provisional (requested) backend/mode for the initial summary;
+  // success paths below overwrite these with the resolved values.
+  let provisionalAudioBackend: AudioCaptureBackend | null = null;
+  if (audioEnabledOf(args)) {
+    try {
+      provisionalAudioBackend = audioCaptureBackendOf(args);
+    } catch {
+      provisionalAudioBackend = DEFAULT_AUDIO_CAPTURE_BACKEND;
+    }
+  }
+  const provisionalAudioCaptureMode =
+    provisionalAudioBackend === "control"
+      ? CONTROL_RECORDING_AUDIO_CAPTURE_MODE
+      : provisionalAudioBackend === "pulse"
+        ? LIVE_RECORDING_AUDIO_CAPTURE_MODE
+        : null;
+  const provisionalAudioPath = path.join(
+    outDir,
+    provisionalAudioBackend === "control" ? RECORDING_AUDIO_CONTROL_FILENAME : RECORDING_AUDIO_FILENAME,
+  );
   const summary: AnyRecord = {
     generated_at: new Date().toISOString(),
     out_dir: outDir,
@@ -9367,7 +10734,8 @@ export async function run(
     skip_record: Boolean(args.skipRecord),
     record_only: Boolean(args.recordOnly),
     audio_enabled: audioEnabledOf(args),
-    audio_capture_mode: audioEnabledOf(args) ? LIVE_RECORDING_AUDIO_CAPTURE_MODE : null,
+    audio_capture_backend: provisionalAudioBackend,
+    audio_capture_mode: provisionalAudioCaptureMode,
     audio_source: args.audioSource ?? null,
     audio_bitrate: (() => {
       try {
@@ -9378,7 +10746,10 @@ export async function run(
     })(),
     audio: {
       enabled: audioEnabledOf(args),
-      capture_mode: audioEnabledOf(args) ? LIVE_RECORDING_AUDIO_CAPTURE_MODE : null,
+      capture_mode: provisionalAudioCaptureMode,
+      audio_capture_backend: provisionalAudioBackend,
+      capture_backend: provisionalAudioBackend,
+      backend: provisionalAudioBackend,
       source: args.audioSource ?? null,
       bitrate: (() => {
         try {
@@ -9389,8 +10760,8 @@ export async function run(
       })(),
       sample_rate: DEFAULT_AUDIO_SAMPLE_RATE,
       channels: DEFAULT_AUDIO_CHANNELS,
-      recording_audio_path: audioEnabledOf(args) ? path.join(outDir, RECORDING_AUDIO_FILENAME) : null,
-      sidecar_path: audioEnabledOf(args) ? path.join(outDir, RECORDING_AUDIO_FILENAME) : null,
+      recording_audio_path: audioEnabledOf(args) ? provisionalAudioPath : null,
+      sidecar_path: audioEnabledOf(args) ? provisionalAudioPath : null,
       clock_sync: null,
       segments: [] as unknown[],
       files: [] as string[],
@@ -9409,6 +10780,8 @@ export async function run(
       audioEnabled: audioEnabledOf(args),
       audioSource: args.audioSource,
       audioBitrate: args.audioBitrate,
+      audioCapture: args.audioCapture,
+      audioCaptureBackend: args.audioCaptureBackend,
       exportCamera: exportCameraModeOf(args),
       recordOnly: Boolean(args.recordOnly),
       recorder: recorderModeOf(args),
@@ -9499,6 +10872,10 @@ export async function run(
         summary["audio"] = {
           enabled: true,
           capture_mode: outcome.audio.capture_mode,
+          audio_capture_backend: outcome.audio.audio_backend ?? audioBackendForCaptureMode(outcome.audio.capture_mode),
+          audio_backend: outcome.audio.audio_backend ?? audioBackendForCaptureMode(outcome.audio.capture_mode),
+          capture_backend: outcome.audio.audio_backend ?? audioBackendForCaptureMode(outcome.audio.capture_mode),
+          backend: outcome.audio.audio_backend ?? audioBackendForCaptureMode(outcome.audio.capture_mode),
           source: outcome.audio.source,
           bitrate: audioBitrateOf(args),
           sample_rate: outcome.audio.sample_rate,
@@ -9553,6 +10930,12 @@ export async function run(
         summary["audio"] = {
           enabled: true,
           capture_mode: liveAudio.metadata.capture_mode,
+          audio_capture_backend:
+            liveAudio.metadata.audio_backend ?? audioBackendForCaptureMode(liveAudio.metadata.capture_mode),
+          audio_backend: liveAudio.metadata.audio_backend ?? audioBackendForCaptureMode(liveAudio.metadata.capture_mode),
+          capture_backend:
+            liveAudio.metadata.audio_backend ?? audioBackendForCaptureMode(liveAudio.metadata.capture_mode),
+          backend: liveAudio.metadata.audio_backend ?? audioBackendForCaptureMode(liveAudio.metadata.capture_mode),
           source: liveAudio.metadata.source,
           bitrate: audioBitrateOf(args),
           sample_rate: liveAudio.metadata.sample_rate,
@@ -9609,6 +10992,9 @@ export async function run(
         cleanup_errors: exportOutcome.cleanupErrors,
         audio: exportOutcome.audio,
         audio_enabled: exportOutcome.audioEnabled,
+        audio_capture_backend:
+          exportOutcome.audio?.audio_backend ??
+          (exportOutcome.audio ? audioBackendForCaptureMode(exportOutcome.audio.capture_mode) : provisionalAudioBackend),
         audio_capture_mode: exportOutcome.audio?.capture_mode ?? null,
         audio_path: exportOutcome.audioPath,
         audio_duration_sec: exportOutcome.audioDurationSec,
@@ -9624,6 +11010,8 @@ export async function run(
         warnings: [],
       };
       summary["audio_enabled"] = exportOutcome.audioEnabled;
+      summary["audio_capture_backend"] =
+        exportOutcome.audio?.audio_backend ?? (exportOutcome.audio ? audioBackendForCaptureMode(exportOutcome.audio.capture_mode) : provisionalAudioBackend);
       summary["audio_capture_mode"] = exportOutcome.audio?.capture_mode ?? null;
       summary["audio_source"] = exportOutcome.audio?.source ?? args.audioSource ?? null;
       summary["audio_bitrate"] = exportOutcome.audio?.bitrate ?? audioBitrateOf(args);

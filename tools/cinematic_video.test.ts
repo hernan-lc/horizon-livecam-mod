@@ -5458,9 +5458,13 @@ describe("opt-in audio: CLI parsing & validation", () => {
     expect(args.audioEnabled).toBe(false);
     expect(args.audioSource).toBeUndefined();
     expect(args.audioBitrate).toBe("160k");
+    expect(args.audioCapture).toBe("auto");
+    expect(args.audioCaptureBackend).toBe("auto");
     expect(cp.DEFAULT_AUDIO_BITRATE).toBe("160k");
     expect(cp.DEFAULT_AUDIO_ENABLED).toBe(false);
+    expect(cp.DEFAULT_AUDIO_CAPTURE_BACKEND).toBe("auto");
     expect(cp.CINEMATIC_VIDEO_USAGE).toContain("[--audio]");
+    expect(cp.CINEMATIC_VIDEO_USAGE).toContain("[--audio-capture auto|control|pulse]");
     expect(cp.CINEMATIC_VIDEO_USAGE).toContain("[--audio-source SOURCE]");
     const noAudio = cp.parseCinematicVideoArgs([...FULL, "--no-audio"]);
     expect(noAudio.audioEnabled).toBe(false);
@@ -5501,6 +5505,47 @@ describe("opt-in audio: CLI parsing & validation", () => {
     expect(() => cp.validateAudioSource("has space")).toThrow(/--audio-source/);
   });
 
+  test("--audio-capture backend parsing: values, defaults, invalid values, and --audio requirement", () => {
+    for (const backend of ["auto", "control", "pulse"] as const) {
+      const args = cp.parseCinematicVideoArgs([...FULL, "--audio", "--audio-capture", backend]);
+      expect(args.audioCapture).toBe(backend);
+      expect(args.audioCaptureBackend).toBe(backend);
+      expect(cp.audioCaptureBackendOf(args)).toBe(backend);
+    }
+    expect(cp.parseCinematicVideoArgs([...FULL, "--audio", "--audio-capture=control"]).audioCapture).toBe("control");
+    expect(cp.parseCinematicVideoArgs([...FULL, "--audio"]).audioCapture).toBe("auto");
+    expect(cp.validateAudioCaptureBackend(undefined)).toBe("auto");
+    expect(cp.validateAudioCaptureBackend("")).toBe("auto");
+    expect(cp.validateAudioCaptureBackend("CONTROL")).toBe("control");
+    expect(cp.validateAudioCaptureBackend(" Pulse ")).toBe("pulse");
+    expect(cp.parseAudioCaptureBackend).toBe(cp.validateAudioCaptureBackend);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio", "--audio-capture", "bogus"]))
+      .toThrow(/--audio-capture must be one of auto, control, pulse/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio-capture", "control"]))
+      .toThrow(/--audio-capture requires --audio/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--no-audio", "--audio-capture", "pulse"]))
+      .toThrow(/--audio-capture requires --audio/);
+    expect(() => cp.parseCinematicVideoArgs([...FULL, "--audio-capture", "bogus"]))
+      .toThrow(/--audio-capture must be one of auto, control, pulse/);
+    expect(() => cp.validateAudioExportOptions({ audioCaptureBackend: "control" }))
+      .toThrow(/--audio-capture requires --audio/);
+    expect(() => cp.validateAudioExportOptions({ audioEnabled: true, audioCapture: "bogus" }))
+      .toThrow(/--audio-capture must be one of auto, control, pulse/);
+    expect(cp.validateAudioExportOptions({ audioEnabled: true, audioCaptureBackend: "pulse" }).captureBackend).toBe("pulse");
+    expect(cp.validateAudioExportOptions({ audioEnabled: true, audioCapture: "control" }).backend).toBe("control");
+    // Mode/filename constants for both backends.
+    expect(cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE).toBe("horizon_control_audio_api");
+    expect(cp.HORIZON_CONTROL_AUDIO_CAPTURE_MODE).toBe("horizon_control_audio_api");
+    expect(cp.RECORDING_AUDIO_CONTROL_FILENAME).toBe("recording-audio.wav");
+    expect(cp.RECORDING_AUDIO_FILENAME).toBe("recording-audio.raw");
+    expect(cp.audioBytesPerSampleForCaptureMode(cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE)).toBe(4);
+    expect(cp.audioBytesPerSampleForCaptureMode(cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE)).toBe(2);
+    expect(cp.audioBackendForCaptureMode(cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE)).toBe("control");
+    expect(cp.audioBackendForCaptureMode(cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE)).toBe("pulse");
+    expect(cp.recordingAudioFilenameForBackend("control")).toBe("recording-audio.wav");
+    expect(cp.recordingAudioFilenameForBackend("pulse")).toBe("recording-audio.raw");
+  });
+
   test("--audio is live recording audio: any export camera and --record-only are fine, browser recording is not", () => {
     // Audio no longer depends on export mode (export only trims the
     // sidecar), so bare --audio (default replay export) is allowed.
@@ -5514,9 +5559,25 @@ describe("opt-in audio: CLI parsing & validation", () => {
     expect(() => cp.validateAudioExportOptions({ audioEnabled: true, recorder: "browser" }))
       .toThrow(/--recorder native/);
     expect(cp.validateAudioExportOptions({ audioEnabled: true, exportCamera: "replay" }))
-      .toEqual({ enabled: true, source: undefined, bitrate: "160k" });
+      .toEqual({
+        enabled: true,
+        source: undefined,
+        bitrate: "160k",
+        captureBackend: "auto",
+        audioCapture: "auto",
+        audioCaptureBackend: "auto",
+        backend: "auto",
+      });
     expect(cp.validateAudioExportOptions({ audioEnabled: true, exportCamera: "pose", recordOnly: true }))
-      .toEqual({ enabled: true, source: undefined, bitrate: "160k" });
+      .toEqual({
+        enabled: true,
+        source: undefined,
+        bitrate: "160k",
+        captureBackend: "auto",
+        audioCapture: "auto",
+        audioCaptureBackend: "auto",
+        backend: "auto",
+      });
     expect(cp.validateAudioExportOptions({ audioEnabled: true, recorder: "native" }).enabled).toBe(true);
     // --skip-record with the browser flag still reuses a native sidecar.
     expect(cp.validateAudioExportOptions({ audioEnabled: true, recorder: "browser", skipRecord: true }).enabled).toBe(true);
@@ -6414,6 +6475,767 @@ describe("live recording audio: segment processing with a fake runner", () => {
       await expect(
         cp.processAudioSegments(badRunner, { ffmpegPath: "ffmpeg", segments: [], combinedPath: path.join(dir, "c.wav") }),
       ).rejects.toThrow(/at least one live recording segment trim/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("control audio API: hello, backend selection, and capture parsing", () => {
+  const STARTED_UNIX_MS = 1796880000000;
+
+  function controlCapture(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      active: true,
+      failed: false,
+      error: null,
+      path: "/abs/recording-audio.wav",
+      sample_rate: 44100,
+      channels: 2,
+      frames_written: 123,
+      frames_pushed: 123,
+      bytes_written: 984,
+      started_stream_frame: 1000,
+      ended_stream_frame: null,
+      started_unix_ms: STARTED_UNIX_MS,
+      started_tick: 123,
+      duration_seconds: 0.00279,
+      ...overrides,
+    };
+  }
+
+  function controlClockSync(): cp.RecordingAudioClockSync {
+    return cp.buildRecordingAudioClockSync({
+      captureStartedAtMs: STARTED_UNIX_MS,
+      captureStoppedAtMs: STARTED_UNIX_MS + 30000,
+      samples: [{ elapsed_ms: 2000, wall_before_ms: STARTED_UNIX_MS + 2000, wall_after_ms: STARTED_UNIX_MS + 2010 }],
+      captureMode: cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+    });
+  }
+
+  function controlMeta(fileBytes: number, overrides: Record<string, unknown> = {}): cp.RecordingAudioMetadata {
+    return cp.buildControlRecordingAudioMetadata({
+      capture: controlCapture(overrides.capture as Record<string, unknown> | undefined),
+      fileBytes,
+      stoppedAtMs: STARTED_UNIX_MS + 30000,
+      clockSync: controlClockSync(),
+      outputDevice: "devin_output",
+      sampleFormat: "f32le",
+      rawPath: "/out/recording-audio.wav",
+    });
+  }
+
+  test("hello feature detection accepts objects, JSON strings, and envelopes", async () => {
+    expect(cp.helloHasAudioFeature({ protocol: "0.1.2", release: "x", features: ["video", "audio"] })).toBe(true);
+    expect(cp.helloHasAudioFeature({ protocol: "0.1.2", features: ["video"] })).toBe(false);
+    expect(cp.helloHasAudioFeature({ features: "audio" })).toBe(false);
+    expect(cp.helloHasAudioFeature(JSON.stringify({ features: ["audio"] }))).toBe(true);
+    expect(cp.helloHasAudioFeature({ reply: { features: ["audio"] } })).toBe(true);
+    expect(cp.helloHasAudioFeature(null)).toBe(false);
+    expect(cp.helloHasAudioFeature("nope")).toBe(false);
+    expect(cp.hasControlAudioFeature).toBe(cp.helloHasAudioFeature);
+    expect(cp.helloFeatures({ features: ["a", 1, "audio"] })).toEqual(["a", "audio"]);
+    const lines: string[] = [];
+    const probed = await cp.fetchHelloAudioSupport({
+      control: async (line: string) => {
+        lines.push(line);
+        return { protocol: "0.1.2", features: ["audio"] };
+      },
+    });
+    expect(lines).toEqual(["hello"]);
+    expect(probed).toMatchObject({ supported: true, features: ["audio"], error: null });
+    const failed = await cp.fetchHelloAudioSupport(async () => {
+      throw new Error("socket gone");
+    });
+    expect(failed.supported).toBe(false);
+    expect(failed.error).toContain("socket gone");
+  });
+
+  test("backend resolution: pulse forced, control requires the feature, auto prefers control", () => {
+    expect(cp.resolveAudioCaptureBackend("pulse", false)).toBe("pulse");
+    expect(cp.resolveAudioCaptureBackend("pulse", true)).toBe("pulse");
+    expect(cp.resolveAudioCaptureBackend("control", true)).toBe("control");
+    expect(() => cp.resolveAudioCaptureBackend("control", false))
+      .toThrow(/--audio-capture control requires the recording client's control API audio feature.*custom Horizon client/s);
+    expect(cp.resolveAudioCaptureBackend("auto", true)).toBe("control");
+    expect(cp.resolveAudioCaptureBackend("auto", false)).toBe("pulse");
+    expect(cp.resolveAudioCaptureBackend(undefined, true)).toBe("control");
+    expect(cp.selectAudioCaptureBackend).toBe(cp.resolveAudioCaptureBackend);
+    expect(() => cp.resolveAudioCaptureBackend("bogus", true)).toThrow(/--audio-capture must be one of/);
+  });
+
+  test("capture parsing accepts direct and status-nested shapes and rejects failed/error captures", () => {
+    const direct = cp.parseControlAudioCapture({ ok: true, ...controlCapture() });
+    expect(direct).toMatchObject({
+      active: true,
+      failed: false,
+      error: null,
+      path: "/abs/recording-audio.wav",
+      sample_rate: 44100,
+      channels: 2,
+      frames_written: 123,
+      frames_pushed: 123,
+      bytes_written: 984,
+      started_stream_frame: 1000,
+      ended_stream_frame: null,
+      started_unix_ms: STARTED_UNIX_MS,
+      started_tick: 123,
+    });
+    expect(direct.duration_seconds).toBeCloseTo(0.00279, 9);
+    const nested = cp.parseControlAudioCapture({
+      ok: true,
+      live: true,
+      output: { device: "devin_output", sample_rate: 44100, channels: 2, sample_format: "f32le" },
+      capture: controlCapture({ active: false, ended_stream_frame: 1123 }),
+    });
+    expect(nested.active).toBe(false);
+    expect(nested.ended_stream_frame).toBe(1123);
+    expect(cp.parseControlAudioStatus({ ok: true, live: true, output: { device: "devin_output", sample_format: "f32le" }, capture: controlCapture() }))
+      .toMatchObject({ live: true, output: { device: "devin_output", sample_format: "f32le" } });
+    // failed/error captures fail even when the envelope says ok:true.
+    expect(() => cp.parseControlAudioCapture({ ok: true, ...controlCapture({ failed: true }) })).toThrow(/failed=true/);
+    expect(() => cp.parseControlAudioCapture({ ok: true, ...controlCapture({ error: "no live output" }) })).toThrow(/no live output/);
+    expect(() => cp.parseControlAudioCapture({ ok: true, ...controlCapture({ error: "" }) })).not.toThrow();
+    expect(() => cp.parseControlAudioCapture(controlCapture({ sample_rate: 0 }))).toThrow(/sample rate/);
+    expect(() => cp.parseControlAudioCapture(controlCapture({ started_unix_ms: null }))).toThrow(/started_unix_ms/);
+    expect(() => cp.parseControlAudioCapture(controlCapture({ frames_written: -1 }))).toThrow(/frames_written/);
+    expect(() => cp.parseControlAudioCapture("not json")).toThrow(/must be a JSON object/);
+  });
+
+  test("metadata mapping keeps file bytes distinct from data bytes and copies counters", () => {
+    const meta = controlMeta(1028); // 984 data bytes + 44-byte WAV header
+    expect(meta).toMatchObject({
+      capture_mode: "horizon_control_audio_api",
+      audio_backend: "control",
+      source: "devin_output",
+      output_device: "devin_output",
+      sample_format: "f32le",
+      sample_rate: 44100,
+      channels: 2,
+      file: "recording-audio.wav",
+      raw_path: "/out/recording-audio.wav",
+      bytes: 1028,
+      data_bytes: 984,
+      bytes_written: 984,
+      frames_written: 123,
+      frames_pushed: 123,
+      started_stream_frame: 1000,
+      ended_stream_frame: null,
+      started_tick: 123,
+      capture_started_at_ms: STARTED_UNIX_MS,
+      capture_stopped_at_ms: STARTED_UNIX_MS + 30000,
+    });
+    expect(meta.duration_seconds).toBeCloseTo(0.00279, 9);
+    expect(meta.clock_sync.capture_mode).toBe("horizon_control_audio_api");
+    expect(() => controlMeta(1028, { capture: { bytes_written: 0, frames_written: 0 } })).toThrow(/no audio data/);
+    expect(() => controlMeta(100, { capture: { bytes_written: 984, frames_written: 123 } })).toThrow(/exceeds the WAV file size/);
+  });
+
+  test("manifest validation accepts control metadata and legacy pulse metadata unchanged", () => {
+    const control = controlMeta(1028);
+    const manifest = {
+      version: 1,
+      segments: [{ scene_id: "a", start_ms: 0, end_ms: 5000 }],
+      recording_audio: structuredClone(control),
+    };
+    const validated = cp.validateRecordingManifest(structuredClone(manifest));
+    expect(validated.recording_audio?.capture_mode).toBe("horizon_control_audio_api");
+    expect(validated.recording_audio?.data_bytes).toBe(984);
+    expect(validated.recording_audio?.bytes).toBe(1028);
+    // Legacy pulse manifest (no new fields) still validates byte-for-byte.
+    const legacy = structuredClone(control) as unknown as Record<string, unknown>;
+    legacy["capture_mode"] = cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+    legacy["file"] = cp.RECORDING_AUDIO_FILENAME;
+    delete legacy["data_bytes"];
+    delete legacy["bytes_written"];
+    delete legacy["frames_written"];
+    delete legacy["frames_pushed"];
+    delete legacy["started_stream_frame"];
+    delete legacy["ended_stream_frame"];
+    delete legacy["started_tick"];
+    delete legacy["duration_seconds"];
+    delete legacy["audio_backend"];
+    delete legacy["output_device"];
+    delete legacy["sample_format"];
+    (legacy["clock_sync"] as Record<string, unknown>)["capture_mode"] = cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+    expect(cp.validateRecordingAudioMetadata(structuredClone(legacy))).toMatchObject({
+      capture_mode: "live_recording_player_audio",
+      bytes: 1028,
+    });
+    // Present-but-invalid optional counters are rejected.
+    const badFrames = structuredClone(control) as unknown as { frames_written: number };
+    badFrames.frames_written = -1;
+    expect(() => cp.validateRecordingAudioMetadata(badFrames)).toThrow(/frames_written/);
+    const oversizedData = structuredClone(control);
+    oversizedData.data_bytes = 99999;
+    expect(() => cp.validateRecordingAudioMetadata(oversizedData)).toThrow(/data_bytes.*<=.*bytes/s);
+    const mismatchedSync = structuredClone(control);
+    mismatchedSync.clock_sync.capture_mode = cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+    expect(() => cp.validateRecordingAudioMetadata(mismatchedSync)).toThrow(/must match the metadata capture_mode/);
+  });
+
+  test("manifest validation enforces control counter invariants only for control manifests", () => {
+    // Consistent control counters validate: span 1000..1123 = 123
+    // frames, 123 * 2ch * 4 = 984 data bytes = bytes_written.
+    const consistent = controlMeta(1028, { capture: { ended_stream_frame: 1123 } });
+    expect(cp.validateRecordingAudioMetadata(structuredClone(consistent))).toMatchObject({
+      capture_mode: "horizon_control_audio_api",
+      frames_written: 123,
+      data_bytes: 984,
+      bytes_written: 984,
+      started_stream_frame: 1000,
+      ended_stream_frame: 1123,
+    });
+    // Stream-frame span must equal frames_written.
+    const badSpan = structuredClone(consistent);
+    badSpan.ended_stream_frame = 9999;
+    expect(() => cp.validateRecordingAudioMetadata(badSpan)).toThrow(/'ended_stream_frame' - 'started_stream_frame'.*must equal 'frames_written'/s);
+    // data_bytes must equal frames_written * channels * 4.
+    const badData = structuredClone(consistent);
+    badData.data_bytes = 100;
+    expect(() => cp.validateRecordingAudioMetadata(badData)).toThrow(/'data_bytes'.*must equal 'frames_written' \* channels \* 4/s);
+    // bytes_written must equal data_bytes.
+    const badWritten = structuredClone(consistent);
+    badWritten.bytes_written = 100;
+    expect(() => cp.validateRecordingAudioMetadata(badWritten)).toThrow(/'bytes_written'.*must equal 'data_bytes'/s);
+    // The same inconsistencies are tolerated on legacy pulse manifests.
+    const legacy = structuredClone(consistent) as unknown as Record<string, unknown>;
+    legacy["capture_mode"] = cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+    legacy["ended_stream_frame"] = 9999;
+    legacy["data_bytes"] = 100;
+    legacy["bytes_written"] = 100;
+    delete legacy["audio_backend"];
+    (legacy["clock_sync"] as Record<string, unknown>)["capture_mode"] = cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE;
+    expect(cp.validateRecordingAudioMetadata(structuredClone(legacy))).toMatchObject({
+      capture_mode: "live_recording_player_audio",
+    });
+  });
+
+  function makeFloatWav(
+    samples: number[],
+    opts: { sampleRate?: number; channels?: number; extraOddChunk?: boolean } = {},
+  ): Buffer {
+    const sampleRate = opts.sampleRate ?? 44100;
+    const channels = opts.channels ?? 2;
+    const data = Buffer.alloc(samples.length * 4);
+    samples.forEach((value, i) => data.writeFloatLE(value, i * 4));
+    const blockAlign = channels * 4;
+    const fmt = Buffer.alloc(24);
+    fmt.write("fmt ", 0, "ascii");
+    fmt.writeUInt32LE(16, 4);
+    fmt.writeUInt16LE(3, 8); // IEEE float
+    fmt.writeUInt16LE(channels, 10);
+    fmt.writeUInt32LE(sampleRate, 12);
+    fmt.writeUInt32LE(sampleRate * blockAlign, 16);
+    fmt.writeUInt16LE(blockAlign, 20);
+    fmt.writeUInt16LE(32, 22);
+    let extra = Buffer.alloc(0);
+    if (opts.extraOddChunk) {
+      extra = Buffer.alloc(12);
+      extra.write("LIST", 0, "ascii");
+      extra.writeUInt32LE(3, 4);
+      extra.write("abc", 8, "ascii");
+      extra[11] = 0; // pad byte for the odd chunk size
+    }
+    const dataHeader = Buffer.alloc(8);
+    dataHeader.write("data", 0, "ascii");
+    dataHeader.writeUInt32LE(data.length, 4);
+    const riff = Buffer.alloc(12);
+    riff.write("RIFF", 0, "ascii");
+    riff.writeUInt32LE(36 + extra.length + data.length, 4);
+    riff.write("WAVE", 8, "ascii");
+    return Buffer.concat([riff, fmt, extra, dataHeader, data]);
+  }
+
+  test("WAV header parsing chunk-walks past extra chunks and reads float peak/RMS", () => {
+    const canonical = makeFloatWav([0, 0.5, -1, 0.25], { sampleRate: 8000, channels: 1 });
+    const info = cp.parseWavHeader(canonical);
+    expect(info).toMatchObject({
+      formatTag: 3,
+      isFloat: true,
+      channels: 1,
+      sampleRate: 8000,
+      bitsPerSample: 32,
+      bytesPerSample: 4,
+      dataOffset: 44,
+      dataBytes: 16,
+      frames: 4,
+    });
+    const withExtra = makeFloatWav([0.25, -0.5], { sampleRate: 8000, channels: 1, extraOddChunk: true });
+    const extraInfo = cp.parseWavHeader(withExtra);
+    expect(extraInfo.dataOffset).toBe(56);
+    expect(extraInfo.dataBytes).toBe(8);
+    expect(extraInfo.frames).toBe(2);
+    const peak = cp.analyzeFloat32LePeak(canonical.subarray(44));
+    expect(peak.peak).toBe(1);
+    expect(peak.peak_dbfs).toBe(0);
+    expect(peak.samples).toBe(4);
+    const slice = cp.analyzeRecordingAudioPeak(canonical, {
+      captureMode: cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+      offsetBytes: 4,
+      byteLength: 4,
+    });
+    expect(slice.peak).toBeCloseTo(0.5, 9);
+    expect(slice.samples).toBe(1);
+    expect(cp.analyzeFloat32Peak).toBe(cp.analyzeFloat32LePeak);
+    expect(() => cp.parseWavHeader(Buffer.from("not a wav file at all, nope nope"))).toThrow(/RIFF\/WAVE/);
+  });
+
+  test("float WAV trim math uses data bytes at 4 bytes/sample and excludes the header", () => {
+    // 1.5s of stereo float32 at 44100Hz = 44100 * 1.5 * 2ch * 4 bytes.
+    const dataBytes = 44100 * 1.5 * 8;
+    const meta = controlMeta(dataBytes + 44, {
+      capture: { bytes_written: dataBytes, frames_written: dataBytes / 8, frames_pushed: dataBytes / 8 },
+    });
+    const trim = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 0,
+      framesFound: 24,
+      fps: 12,
+      captureOffsetMs: 0,
+      recordingAudio: meta,
+      captureBytes: meta.bytes,
+    });
+    expect(trim.capture_mode).toBe("horizon_control_audio_api");
+    expect(trim.bytesPerSample).toBe(4);
+    expect(trim.dataBytes).toBe(dataBytes);
+    expect(trim.availableDurationSec).toBeCloseTo(1.5, 9);
+    expect(trim.shortfallSec).toBeCloseTo(0.5, 9);
+    // Without `data_bytes` metadata, the 44-byte upstream header is excluded.
+    const bareMeta = structuredClone(meta);
+    delete bareMeta.data_bytes;
+    delete bareMeta.bytes_written;
+    const fallback = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 0,
+      framesFound: 24,
+      fps: 12,
+      captureOffsetMs: 0,
+      recordingAudio: bareMeta,
+      captureBytes: dataBytes + 44,
+    });
+    expect(fallback.availableDurationSec).toBeCloseTo(1.5, 9);
+    // Explicit dataBytes wins over a whole-file captureBytes value.
+    const explicit = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 0,
+      framesFound: 24,
+      fps: 12,
+      captureOffsetMs: 0,
+      captureMode: cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+      captureBytes: 44,
+      dataBytes,
+      sampleRate: 44100,
+      channels: 2,
+    });
+    expect(explicit.availableDurationSec).toBeCloseTo(1.5, 9);
+  });
+
+  test("computeLiveRecordingAudioTrim returns the effective capture mode used for byte math", () => {
+    // Explicit control mode with no sync/meta carrying a mode: the
+    // returned capture_mode is control (not the pulse fallback), and
+    // the byte math uses 4 bytes/sample.
+    const explicitOnly = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 0,
+      framesFound: 24,
+      fps: 12,
+      captureOffsetMs: 0,
+      captureMode: cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+      captureBytes: 44 + 8000,
+      sampleRate: 8000,
+      channels: 1,
+    });
+    expect(explicitOnly.capture_mode).toBe("horizon_control_audio_api");
+    expect(explicitOnly.bytesPerSample).toBe(4);
+    expect(explicitOnly.dataBytes).toBe(8000);
+    // An explicit mode wins over a sync carrying a different mode.
+    const pulseSync = cp.buildRecordingAudioClockSync({
+      captureStartedAtMs: STARTED_UNIX_MS,
+      captureStoppedAtMs: STARTED_UNIX_MS + 30000,
+      samples: [{ elapsed_ms: 0, wall_before_ms: STARTED_UNIX_MS, wall_after_ms: STARTED_UNIX_MS + 10 }],
+      captureMode: cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+    });
+    const explicitWins = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 0,
+      framesFound: 8,
+      fps: 8,
+      clockSync: pulseSync,
+      captureMode: cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+    });
+    expect(explicitWins.capture_mode).toBe("horizon_control_audio_api");
+    // Without an explicit mode the sync mode still propagates.
+    const fromSync = cp.computeLiveRecordingAudioTrim({
+      segmentStartMs: 0,
+      framesFound: 8,
+      fps: 8,
+      clockSync: structuredClone(pulseSync),
+    });
+    expect(fromSync.capture_mode).toBe(cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE);
+  });
+
+  test("control WAV segment argv omits raw input overrides; legacy raw argv is unchanged", () => {
+    const argv = cp.buildAudioSegmentProcessingArgs({
+      ffmpegPath: "ffmpeg",
+      rawPath: "/out/recording-audio.wav",
+      outPath: "/out/audio/segment-000-village.wav",
+      trim: { trimStartSec: 0.6, trimEndSec: 0.85, targetDurationSec: 0.25 },
+      captureMode: cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+    });
+    expect(argv).toEqual([
+      "ffmpeg", "-y",
+      "-i", "/out/recording-audio.wav",
+      "-af", "atrim=start=0.6:end=0.85,asetpts=PTS-STARTPTS,apad,atrim=end=0.25,asetpts=PTS-STARTPTS,aresample=44100",
+      "-c:a", "pcm_s16le", "/out/audio/segment-000-village.wav",
+    ]);
+    expect(argv.slice(0, argv.indexOf("-i"))).toEqual(["ffmpeg", "-y"]);
+    expect(argv.join(" ")).not.toContain("atempo");
+    // Detection also works from the trim's capture_mode + .wav suffix alone.
+    const byTrimMode = cp.buildAudioSegmentProcessingArgs({
+      ffmpegPath: "ffmpeg",
+      rawPath: "/out/recording-audio.wav",
+      outPath: "/o.wav",
+      trim: { trimStartSec: 0, trimEndSec: 1, targetDurationSec: 1, capture_mode: cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE },
+    });
+    expect(byTrimMode.slice(0, byTrimMode.indexOf("-i"))).toEqual(["ffmpeg", "-y"]);
+    // Legacy pulse argv keeps its exact historical shape.
+    const legacy = cp.buildAudioSegmentProcessingArgs({
+      ffmpegPath: "ffmpeg",
+      rawPath: "/out/recording-audio.raw",
+      outPath: "/out/audio/segment-000-village.wav",
+      trim: { trimStartSec: 0.6, trimEndSec: 0.85, targetDurationSec: 0.25 },
+      captureMode: cp.LIVE_RECORDING_AUDIO_CAPTURE_MODE,
+    });
+    expect(legacy).toEqual([
+      "ffmpeg", "-y", "-f", "s16le", "-ar", "44100", "-ac", "2",
+      "-i", "/out/recording-audio.raw",
+      "-af", "atrim=start=0.6:end=0.85,asetpts=PTS-STARTPTS,apad,atrim=end=0.25,asetpts=PTS-STARTPTS,aresample=44100",
+      "-c:a", "pcm_s16le", "/out/audio/segment-000-village.wav",
+    ]);
+  });
+
+  test("ControlAudioCapture start/stop drives audio record commands and reports file vs data bytes", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-control-audio-"));
+    try {
+      const wavPath = path.join(dir, cp.RECORDING_AUDIO_CONTROL_FILENAME);
+      const samples = new Array<number>(123 * 2).fill(0.25);
+      const commands: string[] = [];
+      const control = async (line: string) => {
+        commands.push(line);
+        if (line.startsWith("audio record start ")) {
+          const target = line.slice("audio record start ".length);
+          expect(target).toBe(wavPath);
+          return { ok: true, ...controlCapture({ path: target, frames_written: 0, frames_pushed: 0, bytes_written: 0, duration_seconds: 0 }) };
+        }
+        if (line === "audio record stop") {
+          writeFileSync(wavPath, makeFloatWav(samples));
+          return {
+            ok: true,
+            ...controlCapture({ path: wavPath, active: false, frames_written: 123, frames_pushed: 123, bytes_written: 984, ended_stream_frame: 1123 }),
+          };
+        }
+        throw new Error(`unexpected command ${line}`);
+      };
+      const handle = await cp.startControlAudioCapture({ control, wavPath, nowFn: () => STARTED_UNIX_MS + 30000 });
+      expect(handle.startedAtMs).toBe(STARTED_UNIX_MS);
+      expect(handle.sampleRate).toBe(44100);
+      expect(handle.channels).toBe(2);
+      expect(handle.captureMode).toBe("horizon_control_audio_api");
+      const stopped = await handle.stop();
+      expect(stopped.bytes).toBe(44 + 984);
+      expect(stopped.dataBytes).toBe(984);
+      expect(stopped.startedAtMs).toBe(STARTED_UNIX_MS);
+      expect(stopped.capture?.frames_written).toBe(123);
+      expect(stopped.capture?.ended_stream_frame).toBe(1123);
+      const again = await handle.stop();
+      expect(again).toBe(stopped);
+      expect(commands).toEqual([`audio record start ${wavPath}`, "audio record stop"]);
+      expect(cp.startHorizonControlAudioCapture).toBe(cp.startControlAudioCapture);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ControlAudioCapture rejects failed starts, zero-data stops, and terminate cleans up", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-control-audio-fail-"));
+    try {
+      const wavPath = path.join(dir, "recording-audio.wav");
+      const failedCommands: string[] = [];
+      const failing = async (line: string) => {
+        failedCommands.push(line);
+        return { ok: true, ...controlCapture({ path: wavPath, failed: true, error: "no live output stream" }) };
+      };
+      await expect(cp.startControlAudioCapture({ control: failing, wavPath })).rejects.toThrow(/no live output stream/);
+      // The start command was sent but its reply failed validation, so
+      // cleanup still makes a best-effort direct stop attempt.
+      expect(failedCommands).toEqual([`audio record start ${wavPath}`, "audio record stop"]);
+
+      // Zero-data stop: header-only WAV with bytes_written=0 is rejected.
+      const zeroCommands: string[] = [];
+      const zeroControl = async (line: string) => {
+        zeroCommands.push(line);
+        if (line.startsWith("audio record start ")) {
+          return { ok: true, ...controlCapture({ path: wavPath, frames_written: 0, bytes_written: 0 }) };
+        }
+        writeFileSync(wavPath, makeFloatWav([]));
+        return { ok: true, ...controlCapture({ path: wavPath, active: false, frames_written: 0, frames_pushed: 0, bytes_written: 0 }) };
+      };
+      const zeroHandle = await cp.startControlAudioCapture({ control: zeroControl, wavPath });
+      await expect(zeroHandle.stop()).rejects.toThrow(/no audio data/);
+      expect(zeroCommands).toEqual([`audio record start ${wavPath}`, "audio record stop"]);
+
+      // terminate() on an active capture asks the client to stop (best-effort).
+      const termCommands: string[] = [];
+      const termControl = async (line: string) => {
+        termCommands.push(line);
+        if (line.startsWith("audio record start ")) return { ok: true, ...controlCapture({ path: wavPath }) };
+        writeFileSync(wavPath, makeFloatWav([0.1, 0.1]));
+        return { ok: true, ...controlCapture({ path: wavPath, active: false, frames_written: 1, bytes_written: 8 }) };
+      };
+      const termHandle = await cp.startControlAudioCapture({ control: termControl, wavPath });
+      await termHandle.terminate();
+      expect(termCommands).toEqual([`audio record start ${wavPath}`, "audio record stop"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ControlAudioCapture path validation rejects newline injection and non-round-trippable whitespace, allows single spaces", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-control-path-"));
+    try {
+      const neverCalled = async () => {
+        throw new Error("control must not be called for an invalid path");
+      };
+      // Newline/CR/NUL injection into the newline-delimited control line.
+      for (const bad of [`${dir}/a.wav\n audio record stop`, `${dir}/a.wav\revil`, `${dir}/a\u0000.wav`]) {
+        expect(() => new cp.ControlAudioCapture({ control: neverCalled, wavPath: bad })).toThrow(/must not contain NUL, CR, or LF/);
+        await expect(cp.startControlAudioCapture({ control: neverCalled, wavPath: bad })).rejects.toThrow(/must not contain NUL, CR, or LF/);
+      }
+      // Remaining control characters.
+      expect(() => new cp.ControlAudioCapture({ control: neverCalled, wavPath: `${dir}/a\u0007.wav` })).toThrow(/control characters/);
+      // Tabs/other non-space whitespace cannot round-trip split_whitespace + join(" ").
+      expect(() => new cp.ControlAudioCapture({ control: neverCalled, wavPath: `${dir}/a\tb.wav` })).toThrow(/non-space whitespace/);
+      // Leading/trailing and repeated spaces cannot round-trip either.
+      expect(() => new cp.ControlAudioCapture({ control: neverCalled, wavPath: ` ${dir}/a.wav` })).toThrow(/leading or trailing spaces/);
+      expect(() => new cp.ControlAudioCapture({ control: neverCalled, wavPath: `${dir}/a.wav ` })).toThrow(/leading or trailing spaces/);
+      expect(() => new cp.ControlAudioCapture({ control: neverCalled, wavPath: `${dir}/a  b.wav` })).toThrow(/repeated spaces/);
+      // The exported validator agrees and returns valid paths unchanged.
+      expect(cp.validateControlAudioCapturePath(`${dir}/recording-audio.wav`)).toBe(`${dir}/recording-audio.wav`);
+      expect(() => cp.validateControlAudioCapturePath(`${dir}/a\nb.wav`)).toThrow(/NUL, CR, or LF/);
+
+      // Ordinary single spaces inside the path are supported end to end.
+      const spacedPath = path.join(dir, "my recording audio.wav");
+      const commands: string[] = [];
+      const control = async (line: string) => {
+        commands.push(line);
+        if (line.startsWith("audio record start ")) {
+          const target = line.slice("audio record start ".length);
+          expect(target).toBe(spacedPath);
+          return { ok: true, ...controlCapture({ path: target, frames_written: 0, frames_pushed: 0, bytes_written: 0 }) };
+        }
+        writeFileSync(spacedPath, makeFloatWav([0.25, 0.25]));
+        return { ok: true, ...controlCapture({ path: spacedPath, active: false, frames_written: 1, frames_pushed: 1, bytes_written: 8, ended_stream_frame: 1001 }) };
+      };
+      const handle = await cp.startControlAudioCapture({ control, wavPath: spacedPath });
+      expect(handle.wavPath).toBe(spacedPath);
+      const stopped = await handle.stop();
+      expect(stopped.bytes).toBe(44 + 8);
+      expect(commands).toEqual([`audio record start ${spacedPath}`, "audio record stop"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ControlAudioCapture rejects a start reply path that canonicalizes elsewhere and stops the capture", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-control-mismatch-"));
+    try {
+      const wavPath = path.join(dir, "recording-audio.wav");
+      const otherPath = path.join(dir, "elsewhere.wav");
+      const commands: string[] = [];
+      const control = async (line: string) => {
+        commands.push(line);
+        // Start reply names a different destination than requested.
+        return { ok: true, ...controlCapture({ path: otherPath }) };
+      };
+      await expect(cp.startControlAudioCapture({ control, wavPath })).rejects.toThrow(/does not match the requested WAV path/);
+      expect(commands).toEqual([`audio record start ${wavPath}`, "audio record stop"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ControlAudioCapture malformed start reply still sends a best-effort stop and keeps the original error", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-control-malformed-"));
+    try {
+      const wavPath = path.join(dir, "recording-audio.wav");
+      const commands: string[] = [];
+      const control = async (line: string) => {
+        commands.push(line);
+        if (line.startsWith("audio record start ")) return "this is not a capture object";
+        return { ok: true, ...controlCapture({ path: wavPath, active: false }) };
+      };
+      await expect(cp.startControlAudioCapture({ control, wavPath })).rejects.toThrow(/must be a JSON object/);
+      expect(commands).toEqual([`audio record start ${wavPath}`, "audio record stop"]);
+
+      // A failing cleanup stop must not mask the original start error.
+      const commands2: string[] = [];
+      const control2 = async (line: string) => {
+        commands2.push(line);
+        if (line.startsWith("audio record start ")) return { ok: true, ...controlCapture({ path: wavPath, failed: true, error: "no live output stream" }) };
+        throw new Error("stop exploded");
+      };
+      await expect(cp.startControlAudioCapture({ control: control2, wavPath })).rejects.toThrow(/no live output stream/);
+      expect(commands2).toEqual([`audio record start ${wavPath}`, "audio record stop"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("processAudioSegments trims a float WAV sidecar, measures peaks, and keeps the control mode", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-control-proc-"));
+    try {
+      // Mono 8kHz float WAV: 1s loud (0.5) + 1s silent.
+      const sidecar = path.join(dir, cp.RECORDING_AUDIO_CONTROL_FILENAME);
+      const samples = [...new Array<number>(8000).fill(0.5), ...new Array<number>(8000).fill(0)];
+      const wav = makeFloatWav(samples, { sampleRate: 8000, channels: 1 });
+      writeFileSync(sidecar, wav);
+      const meta = cp.buildControlRecordingAudioMetadata({
+        capture: controlCapture({
+          path: sidecar,
+          sample_rate: 8000,
+          channels: 1,
+          frames_written: 16000,
+          frames_pushed: 16000,
+          bytes_written: 64000,
+          duration_seconds: 2,
+        }),
+        fileBytes: wav.length,
+        stoppedAtMs: STARTED_UNIX_MS + 30000,
+        clockSync: controlClockSync(),
+        rawPath: sidecar,
+      });
+      const trimA = cp.computeLiveRecordingAudioTrim({
+        segmentStartMs: 0, framesFound: 8, fps: 8, captureOffsetMs: 0,
+        recordingAudio: meta, captureBytes: wav.length,
+      });
+      const trimB = cp.computeLiveRecordingAudioTrim({
+        segmentStartMs: 1000, framesFound: 8, fps: 8, captureOffsetMs: 0,
+        recordingAudio: meta, captureBytes: wav.length,
+      });
+      expect(trimA.availableDurationSec).toBeCloseTo(2, 9);
+      expect(trimA.shortfallSec).toBe(0);
+      const calls: string[][] = [];
+      const runner: cp.CommandRunnerFn = async (cmd) => {
+        calls.push([...cmd]);
+        writeFileSync(cmd[cmd.length - 1] as string, "wav-bytes");
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      const combined = path.join(dir, "combined.wav");
+      const outcome = await cp.processAudioSegments(runner, {
+        ffmpegPath: "ffmpeg",
+        segments: [
+          { sceneId: "a", segmentIndex: 0, source: meta.source, rawPath: sidecar, processedPath: path.join(dir, "s0.wav"), trim: trimA },
+          { sceneId: "b", segmentIndex: 1, source: meta.source, rawPath: sidecar, processedPath: path.join(dir, "s1.wav"), trim: trimB },
+        ],
+        combinedPath: combined,
+        recordingAudio: meta,
+      });
+      expect(outcome.capture_mode).toBe("horizon_control_audio_api");
+      expect(outcome.audio_backend).toBe("control");
+      expect(outcome.backend).toBe("control");
+      expect(outcome.sample_rate).toBe(8000);
+      expect(outcome.segments[0]?.peak).toBeCloseTo(0.5, 9);
+      expect(outcome.segments[1]?.peak).toBe(0);
+      expect(outcome.segments[1]?.warnings.join(" ")).toMatch(/silent audio/);
+      for (const call of calls.slice(0, 2)) {
+        expect(call.slice(0, call.indexOf("-i"))).toEqual(["ffmpeg", "-y"]);
+        expect(call.join(" ")).not.toContain("atempo");
+      }
+      // A 1s window at the very end of a 2s capture has no shortfall;
+      // the header is never counted as audio (available stays 2s).
+      expect(outcome.segments[0]?.padded_sec).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("processAudioSegments segment metadata uses the effective capture mode when the trim lacks one", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-control-segmode-"));
+    try {
+      const sidecar = path.join(dir, cp.RECORDING_AUDIO_CONTROL_FILENAME);
+      const samples = new Array<number>(8000).fill(0.5);
+      const wav = makeFloatWav(samples, { sampleRate: 8000, channels: 1 });
+      writeFileSync(sidecar, wav);
+      const meta = cp.buildControlRecordingAudioMetadata({
+        capture: controlCapture({
+          path: sidecar,
+          sample_rate: 8000,
+          channels: 1,
+          frames_written: 8000,
+          frames_pushed: 8000,
+          bytes_written: 32000,
+          duration_seconds: 1,
+        }),
+        fileBytes: wav.length,
+        stoppedAtMs: STARTED_UNIX_MS + 30000,
+        clockSync: controlClockSync(),
+        rawPath: sidecar,
+      });
+      const trim = cp.computeLiveRecordingAudioTrim({
+        segmentStartMs: 0, framesFound: 8, fps: 8, captureOffsetMs: 0,
+        recordingAudio: meta, captureBytes: wav.length,
+      });
+      const trimNoMode = { ...trim, capture_mode: undefined } as unknown as cp.LiveRecordingAudioTrim;
+      const runner: cp.CommandRunnerFn = async (cmd) => {
+        writeFileSync(cmd[cmd.length - 1] as string, "wav-bytes");
+        return { code: 0, stdout: "", stderr: "" };
+      };
+      const outcome = await cp.processAudioSegments(runner, {
+        ffmpegPath: "ffmpeg",
+        segments: [
+          { sceneId: "a", segmentIndex: 0, source: meta.source, rawPath: sidecar, processedPath: path.join(dir, "s0.wav"), trim: trimNoMode },
+        ],
+        combinedPath: path.join(dir, "combined.wav"),
+        recordingAudio: meta,
+        captureMode: cp.CONTROL_RECORDING_AUDIO_CAPTURE_MODE,
+      });
+      expect(outcome.capture_mode).toBe("horizon_control_audio_api");
+      expect(outcome.segments[0]?.capture_mode).toBe("horizon_control_audio_api");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("control sidecar resolution requires the exact WAV file size", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "cinevid-control-sidecar-"));
+    try {
+      const outDir = path.join(dir, "out");
+      mkdirSync(outDir, { recursive: true });
+      const manifestPath = path.join(dir, "recording-manifest.json");
+      const mcprPath = path.join(dir, "multibiome.mcpr");
+      const wav = makeFloatWav([0.1, 0.2], { sampleRate: 8000, channels: 1 });
+      const meta = cp.buildControlRecordingAudioMetadata({
+        capture: controlCapture({ path: path.join(outDir, "recording-audio.wav"), sample_rate: 8000, channels: 1, bytes_written: 8, frames_written: 2, frames_pushed: 2 }),
+        fileBytes: wav.length,
+        stoppedAtMs: STARTED_UNIX_MS + 30000,
+        clockSync: controlClockSync(),
+        rawPath: path.join(outDir, "recording-audio.wav"),
+      });
+      const manifest: cp.RecordingManifest = {
+        version: 1,
+        recording_name: "multibiome",
+        mcpr_path: mcprPath,
+        generated_at: "2026-01-01T00:00:00.000Z",
+        segments: [{ scene_id: "a", start_ms: 0, end_ms: 5000 } as cp.RecordingSegment],
+        recording_audio: meta,
+      };
+      await expect(cp.assertRecordingAudioSidecarForExport({ outDir, manifestPath, mcprPath, manifest })).rejects.toThrow(
+        /sidecar recording-audio\.wav was not found/,
+      );
+      writeFileSync(path.join(outDir, "recording-audio.wav"), wav.subarray(0, wav.length - 4));
+      await expect(cp.assertRecordingAudioSidecarForExport({ outDir, manifestPath, mcprPath, manifest })).rejects.toThrow(/does not match/);
+      writeFileSync(path.join(outDir, "recording-audio.wav"), wav);
+      const ok = await cp.assertRecordingAudioSidecarForExport({ outDir, manifestPath, mcprPath, manifest });
+      // `bytes` is the exact file size (header included), as for pulse.
+      expect(ok.bytes).toBe(wav.length);
+      expect(ok.metadata.data_bytes).toBe(8);
+      expect(ok.metadata.capture_mode).toBe("horizon_control_audio_api");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
