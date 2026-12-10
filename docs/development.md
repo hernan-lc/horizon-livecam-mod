@@ -1,0 +1,66 @@
+# Development and validation
+
+## Source map
+
+- `web/src/`: Vue/TypeScript Studio; components, API client, and tested
+  editor helpers. Open `/` on the mod to use the embedded build.
+- `src/http.rs`: loopback HTTP, authorization, asset routes, and bounded
+  command queue. Mutations run on the game thread at tick end in
+  `src/host_ops.rs`; HTTP handlers never touch `ServerHost`.
+- `src/state.rs`: live snapshots and camera-path interpolation.
+- `tools/`: Bun CLI, native cinematic runner, and validation harnesses.
+
+## Build and check the editor
+
+```bash
+bun install --frozen-lockfile
+bun run build:web
+bun run generate:panel
+bun run check:panel
+bun run typecheck
+bun test
+```
+
+Commit `src/control_panel_inlined.rs` with any change to `web/`. Horizon's
+native-build staging only copies Rust source. The generator embeds the
+deterministically named files in `web/dist/`; don't hand-edit the generated
+file. Run `cargo fmt --check`, `cargo check`, and `cargo test` for Rust
+changes after setting up the SDK path in [Cargo.toml](../Cargo.toml).
+Use the exact revision in [horizon-mod.toml](../horizon-mod.toml).
+
+## Studio browser smoke test
+
+```bash
+bunx playwright install chromium
+bun run build:web
+bun run tools/check_editor_workspace.ts
+```
+
+This serves the production build with the mod's CSP and local API/viewer
+fixtures. It checks the editor workflow, including the path request and
+project JSON, and tests narrow and wide viewports. It does not launch a
+game server, real viewer, or recorded take. Set `LIVECAM_SCREENSHOTS`
+to a directory to save screenshots.
+
+## Browser recording validation
+
+This separate harness needs the running dedicated server with LiveCam,
+the Horizon Web checkout (built `web/dist` and
+`target/debug/horizon-web-relay`), and prepared resources. It starts a
+loopback web host and relay, joins as the camera, runs a short timelapse,
+and checks that the browser's `.mcpr` is a zip with `metaData.json` and
+non-empty `recording.tmcpr`. That is structural evidence, not replay
+fidelity or GPU performance.
+
+```bash
+# Set LIVECAM_TOKEN in your local environment first.
+bun run tools/validate_browser_recording.ts \
+  --server HOST:PORT \
+  --web-root /path/to/horizon-web-checkout \
+  --resources /path/to/resources \
+  --out /tmp/livecamweb.mcpr
+```
+
+Use Playwright's Chromium or pass `--chrome-path` to use a local browser.
+For real scene coverage and the required artifacts, see the
+[validation matrix](validation-matrix.md).
