@@ -304,8 +304,15 @@ fn execute_operator(host: &mut dyn ServerHost, request: operator::Request) -> Ex
                 "the configured camera is not online",
             );
         };
-        debug_assert_eq!(request.action, WorldAction::CameraSpectator);
-        player.is_spectator(host) == Some(true) || player.set_game_mode(host, GameMode::Spectator)
+        match request.action {
+            WorldAction::CameraMode(mode) => {
+                player.game_mode(host) == Some(mode) || player.set_game_mode(host, mode)
+            }
+            WorldAction::CameraHotbar(slot) => {
+                player.set_selected_slot(host, usize::from(slot - 1))
+            }
+            _ => false,
+        }
     };
     if accepted {
         ok(json!({"ok": true}))

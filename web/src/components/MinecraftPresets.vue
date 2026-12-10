@@ -2,7 +2,7 @@
 import { ref, watch } from "vue";
 import { t, type MessageKey } from "../i18n";
 import { useCockpitContext } from "../composables/useCockpit";
-import { CAMERA_SPECTATOR, canRunPreset, WORLD_PRESETS, type MinecraftGrants, type MinecraftPreset } from "../lib/minecraftPresets";
+import { CAMERA_HOTBAR, CAMERA_MODES, canRunPreset, HOTBAR_SLOTS, isCameraPreset, WORLD_PRESETS, type HotbarSlot, type MinecraftGrants, type MinecraftPreset } from "../lib/minecraftPresets";
 import IconButton from "./IconButton.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 
@@ -12,6 +12,7 @@ const reading = ref(false);
 const running = ref(false);
 const grants = ref<MinecraftGrants>();
 const selected = ref<MinecraftPreset>();
+const slot = ref<HotbarSlot>(1);
 const result = ref<MessageKey>();
 let generation = 0;
 
@@ -37,13 +38,13 @@ async function run(): Promise<void> {
   if (!preset || !grants.value || !canRunPreset(preset, grants.value) || running.value) return;
   const request = generation;
   running.value = true;
-  const reply = await cockpit.minecraftOperator.run(preset);
+  const reply = await cockpit.minecraftOperator.run(preset === CAMERA_HOTBAR ? {action: preset, slot:slot.value} : {action:preset});
   running.value = false;
   if (generation !== request) return;
   if (reply.status === 200 && reply.json?.ok) {
     selected.value = undefined;
     result.value = "minecraft.applied";
-    if (preset === CAMERA_SPECTATOR) cockpit.refreshLive();
+    if (isCameraPreset(preset)) cockpit.refreshLive();
   } else {
     result.value = reply.status === 401 ? "minecraft.connect"
       : reply.status === 403 ? "minecraft.revoked" : "minecraft.refused";
@@ -74,13 +75,24 @@ async function run(): Promise<void> {
         </div>
         <fieldset v-if="grants.camera_player">
           <legend class="mb-1 text-xs text-zinc-400">{{ t("minecraft.camera") }}</legend>
-          <button type="button" class="workspace-button"
-            :class="{'workspace-button-primary': selected === CAMERA_SPECTATOR}" :aria-pressed="selected === CAMERA_SPECTATOR"
-            :disabled="running" @click="selected = CAMERA_SPECTATOR; result = undefined">{{ t("minecraft.camera_spectator") }}</button>
+          <div class="flex flex-wrap gap-1.5">
+            <button v-for="preset in CAMERA_MODES" :key="preset" type="button" class="workspace-button"
+              :class="{'workspace-button-primary': selected === preset}" :aria-pressed="selected === preset"
+              :disabled="running" @click="selected = preset; result = undefined">{{ t(`minecraft.${preset}`) }}</button>
+          </div>
+          <div class="flex items-end flex-wrap gap-2 mt-2">
+            <label class="workspace-field">{{ t("minecraft.hotbar") }}
+              <select v-model.number="slot" id="minecraft-hotbar-slot" :disabled="running">
+                <option v-for="number in HOTBAR_SLOTS" :key="number" :value="number">{{ number }}</option>
+              </select>
+            </label>
+            <button type="button" class="workspace-button" :class="{'workspace-button-primary': selected === CAMERA_HOTBAR}" :aria-pressed="selected === CAMERA_HOTBAR"
+              :disabled="running" @click="selected = CAMERA_HOTBAR; result = undefined">{{ t("minecraft.camera_hotbar") }}</button>
+          </div>
         </fieldset>
       </template>
       <p v-if="selected" class="text-xs text-zinc-300">
-        {{ t(selected === CAMERA_SPECTATOR ? "minecraft.confirmCamera" : "minecraft.confirmWorld") }}
+        {{ t(isCameraPreset(selected) ? "minecraft.confirmCamera" : "minecraft.confirmWorld") }}
       </p>
       <p v-if="result" class="text-sm text-zinc-300" role="status">{{ t(result) }}</p>
       <button v-if="selected && grants" id="minecraft-run" type="button" class="workspace-button workspace-button-primary"

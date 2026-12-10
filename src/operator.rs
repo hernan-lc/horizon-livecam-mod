@@ -1,5 +1,5 @@
 //! Opt-in operator actions. Never pass caller-supplied command strings to the host.
-use mod_api::serde_json::Value;
+use mod_api::{GameMode, serde_json::Value};
 use std::time::{Duration, Instant};
 
 pub const PATH: &str = "/v1/operator/minecraft";
@@ -17,16 +17,27 @@ pub enum WorldAction {
     Thunder,
     FreezeDaylight,
     UnfreezeDaylight,
-    CameraSpectator,
+    CameraMode(GameMode),
+    CameraHotbar(u8),
 }
 
 impl WorldAction {
     pub fn parse(value: &Value) -> Option<Self> {
         let obj = value.as_object()?;
+        let action = obj.get("action")?.as_str()?;
+        if action == "camera_hotbar" {
+            if obj.len() != 2 {
+                return None;
+            }
+            let slot = obj.get("slot")?.as_u64()?;
+            return (1..=9)
+                .contains(&slot)
+                .then_some(Self::CameraHotbar(slot as u8));
+        }
         if obj.len() != 1 {
             return None;
         }
-        match obj.get("action")?.as_str()? {
+        match action {
             "dawn" => Some(Self::Dawn),
             "day" => Some(Self::Day),
             "sunset" => Some(Self::Sunset),
@@ -36,7 +47,10 @@ impl WorldAction {
             "thunder" => Some(Self::Thunder),
             "freeze_daylight" => Some(Self::FreezeDaylight),
             "unfreeze_daylight" => Some(Self::UnfreezeDaylight),
-            "camera_spectator" => Some(Self::CameraSpectator),
+            "camera_spectator" => Some(Self::CameraMode(GameMode::Spectator)),
+            "camera_adventure" => Some(Self::CameraMode(GameMode::Adventure)),
+            "camera_survival" => Some(Self::CameraMode(GameMode::Survival)),
+            "camera_creative" => Some(Self::CameraMode(GameMode::Creative)),
             _ => None,
         }
     }
@@ -52,12 +66,12 @@ impl WorldAction {
             Self::Thunder => Some("weather thunder"),
             Self::FreezeDaylight => Some("gamerule minecraft:advance_time false"),
             Self::UnfreezeDaylight => Some("gamerule minecraft:advance_time true"),
-            Self::CameraSpectator => None,
+            Self::CameraMode(_) | Self::CameraHotbar(_) => None,
         }
     }
 
     pub fn permitted(self, world: bool, camera: bool) -> bool {
-        if self == Self::CameraSpectator {
+        if matches!(self, Self::CameraMode(_) | Self::CameraHotbar(_)) {
             camera
         } else {
             world
@@ -98,6 +112,9 @@ mod tests {
             json!({"action":"day","command":"op someone"}),
             json!({"action":"camera_spectator","player":"other"}),
             json!({"action":42}),
+            json!({"action":"camera_hotbar","slot":0}),
+            json!({"action":"camera_hotbar","slot":10}),
+            json!({"action":"camera_hotbar","slot":3,"player":"x"}),
         ] {
             assert!(WorldAction::parse(&invalid).is_none());
         }
@@ -117,13 +134,25 @@ mod tests {
 
     #[test]
     fn grants_are_independent_and_default_deny() {
-        for action in [WorldAction::Day, WorldAction::CameraSpectator] {
+        assert_eq!(
+            WorldAction::parse(&json!({"action":"camera_hotbar","slot":9})),
+            Some(WorldAction::CameraHotbar(9))
+        );
+        assert_eq!(
+            WorldAction::parse(&json!({"action":"camera_creative"})),
+            Some(WorldAction::CameraMode(GameMode::Creative))
+        );
+        for action in [
+            WorldAction::Day,
+            WorldAction::CameraMode(GameMode::Spectator),
+            WorldAction::CameraHotbar(3),
+        ] {
             assert!(!action.permitted(false, false));
             assert!(action.permitted(true, true));
         }
         assert!(WorldAction::Day.permitted(true, false));
         assert!(!WorldAction::Day.permitted(false, true));
-        assert!(!WorldAction::CameraSpectator.permitted(true, false));
-        assert!(WorldAction::CameraSpectator.permitted(false, true));
+        assert!(!WorldAction::CameraMode(GameMode::Spectator).permitted(true, false));
+        assert!(WorldAction::CameraMode(GameMode::Spectator).permitted(false, true));
     }
 }

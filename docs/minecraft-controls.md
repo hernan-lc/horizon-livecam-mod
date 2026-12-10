@@ -9,7 +9,7 @@ limited Minecraft actions, not a general remote console.
 | Viewer controls | Available in Studio | Save, show/hide, open, reload, or take the external viewer full screen. Does not control the game server. |
 | Camera agent token | Off | Read, move or aim the one configured spectator. No world presets or other player access. |
 | `allow_world_commands` | Off | Dawn, day, sunset, night; clear, rain, thunder; pause or resume the daylight cycle. Commands affect the world and other connected players. |
-| `allow_camera_player_commands` | Off | Switch only the configured camera account to spectator, when it is not running a path or timelapse. This cannot grant creative mode or affect another player. |
+| `allow_camera_player_commands` | Off | Change the configured camera account’s game mode (spectator, adventure, survival, creative) or select its hotbar slot. It cannot change another player or run while this camera is playing a path/timelapse. |
 
 The last two require the **owner token** and a direct numeric loopback
 connection. They can be enabled independently in
@@ -39,3 +39,21 @@ forwarded through a proxy.
 For agent camera movement, use the separate [camera API and CLI](camera-agent.md).
 A future IPC or MCP wrapper should expose named actions, keep the grants
 separate, and require approval before changing world state.
+
+
+## Control without a preview
+
+The preview is not a transport for player commands. **Fly camera** can
+stay open with the viewer hidden or unloaded. Use its keyboard/button
+controls, apply XYZ/yaw/pitch, aim at a world point or add a keyframe from
+the confirmed pose. The agent can use the same camera operations without
+a browser. Mouse-drag framing needs an open preview, but no camera or
+player preset requires one.
+
+Use spectator mode for LiveCam flight. The owner can switch the configured
+player to another mode deliberately; this does not widen the agent grant.
+Inventory mutation, attacks, use/place/break, client-only screens, and
+pointer input on a real connected client are not emulated by this mod.
+The pinned SDK's generic gameplay-action API is for fake players; honest
+support for those real-player inputs would need a separate opt-in client
+integration rather than pretending they happened on the server.

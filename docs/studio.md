@@ -129,12 +129,14 @@ server. Most users should start with the usual Horizon Web viewer.
 
 ## Fly the camera
 
-Select **Fly camera** above a connected preview. The mode always uses the
+Select **Fly camera** in the preview toolbar. You can use the keyboard
+controls, direction buttons, exact pose and aiming even with no viewer. The mode always uses the
 server's configured spectator camera, not another player selected in the
 inspector.
 
-- With the preview focused, use **WASD** or the arrows to move, **Space**
-  to rise, and **Q** to descend. Drag the preview to change yaw and pitch.
+- With the flight controls focused, use **WASD** or the arrows to move, **Space**
+  to rise, and **Q** to descend. Use **Alt + arrows** or the look buttons
+  to turn without a viewer; drag the preview for mouse/touch framing.
 - On touch screens, hold the direction buttons and drag the preview to
   look around. Pick a fine, normal, or fast speed.
 - **Aim at coordinates** turns the camera toward an exact point without
@@ -152,5 +154,5 @@ game tick rate. If an agent is also moving the same camera, take turns.
 Use the preview toolbar to reconnect, hide/show, open in another tab, or
 enter full screen. **Minecraft controls** in the header shows only the
 presets allowed by the server. The owner must explicitly enable world
-presets or switching the camera player to spectator. See the
+presets or the configured camera player’s mode and hotbar controls. See the
 [Minecraft controls and permissions guide](minecraft-controls.md).

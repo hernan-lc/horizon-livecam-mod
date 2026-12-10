@@ -68,9 +68,9 @@ const server = Bun.serve({
     if (route === "/v1/operator/minecraft") {
       if (req.headers.get("Authorization") !== "Bearer fixture-token") return Response.json({error:"unauthorized"}, {status:401});
       if (req.method === "GET") return Response.json({world: worldGrant, camera_player: cameraPlayerGrant});
-      const { action } = await req.json();
-      if (action === "camera_spectator" ? !cameraPlayerGrant : !worldGrant) return Response.json({error:"disabled"}, {status:403});
-      operatorAction = action;
+      const { action, slot } = await req.json();
+      if (action.startsWith("camera_") ? !cameraPlayerGrant : !worldGrant) return Response.json({error:"disabled"}, {status:403});
+      operatorAction = action === "camera_hotbar" ? action + ":" + slot : action;
       return Response.json({ok:true});
     }
     if (route === "/v1/agent/camera/pose") {
@@ -165,6 +165,34 @@ try {
   await page.locator("#viewer-save").click();
   await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
   assert(viewerRequests > 0);
+  await page.getByRole("button", {name:"Hide preview",exact:true}).click();
+  await page.locator("#pilot-toggle").click();
+  await page.locator("#pilot-keyboard").waitFor();
+  assert.equal(await page.locator("#pilot-surface").count(), 0);
+  await page.locator("#pilot-pose-toggle").click();
+  await page.locator("#pilot-pose-x").fill("101");
+  await page.locator("#pilot-pose-z").fill("-151");
+  await page.locator("#pilot-pose-apply").click();
+  await page.locator("#pilot-telemetry").getByText(/101.0/).waitFor();
+  assert.equal(pilotPose.x, 101);
+  const beforeTurn = pilotPose.yaw;
+  await page.getByRole("button", { name: "Look right", exact: true }).click();
+  await page.waitForTimeout(220);
+  assert(pilotPose.yaw > beforeTurn);
+  await page.locator("#pilot-aim-toggle").click();
+  await page.locator("#pilot-target-x").fill("305");
+  await page.locator("#pilot-target-y").fill("128");
+  await page.locator("#pilot-target-z").fill("610");
+  await page.locator("#pilot-aim-apply").click();
+  await page.locator("#pilot-telemetry").getByText(/80.0°/).waitFor();
+  await capture(page, "livecam-pilot-viewer-hidden.png");
+  await page.keyboard.press("Escape");
+  await page.locator("#pilot-keyboard").waitFor({state:"hidden"});
+  await page.getByRole("button", {name:"Show preview",exact:true}).last().click();
+  await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
+  pilotPose = {x: 100, y: 82, z: -152, yaw: 0, pitch: 0};
+  pilotWrites = [];
+
   await page.locator("#viewer-fullscreen").click();
   await page.getByRole("button",{name:"Exit full screen"}).waitFor();
   assert(await page.evaluate(() => Boolean(document.fullscreenElement)));
@@ -193,6 +221,15 @@ try {
   await page.locator("#minecraft-run").click();
   await page.getByText("Horizon accepted the action.",{exact:true}).waitFor();
   assert.equal(operatorAction, "camera_spectator");
+  await page.getByRole("button",{name:"Creative",exact:true}).click();
+  await page.locator("#minecraft-run").click();
+  await page.getByText("Horizon accepted the action.",{exact:true}).waitFor();
+  assert.equal(operatorAction, "camera_creative");
+  await page.locator("#minecraft-hotbar-slot").selectOption("5");
+  await page.getByRole("button",{name:"Select hotbar slot",exact:true}).click();
+  await page.locator("#minecraft-run").click();
+  await page.getByText("Horizon accepted the action.",{exact:true}).waitFor();
+  assert.equal(operatorAction, "camera_hotbar:5");
   await capture(page, "livecam-minecraft-camera-permission.png");
 
   await page.keyboard.press("Escape");
@@ -205,6 +242,7 @@ try {
   pilotBlocked = false;
   await page.locator("#pilot-toggle").click();
   await page.locator("#pilot-surface").waitFor();
+  await page.locator("#pilot-keyboard").focus();
   const priorZ = pilotPose.z;
   await page.keyboard.down("w");
   await page.waitForTimeout(350);
@@ -216,12 +254,13 @@ try {
   await page.waitForTimeout(170);
   assert.equal(pilotWrites.length, idleWrites);
   const surface = (await page.locator("#pilot-surface").boundingBox())!;
-  await page.mouse.move(surface.x+surface.width*.65,surface.y+surface.height*.4);
+  const priorLook = {...pilotPose};
+  await page.mouse.move(surface.x+surface.width*.8,surface.y+surface.height*.18);
   await page.mouse.down();
-  await page.mouse.move(surface.x+surface.width*.65+40,surface.y+surface.height*.4+20,{steps:4});
+  await page.mouse.move(surface.x+surface.width*.8+40,surface.y+surface.height*.18+20,{steps:4});
   await page.mouse.up();
   await page.waitForTimeout(220);
-  assert(pilotPose.yaw > 0 && pilotPose.pitch > 0);
+  assert(pilotPose.yaw > priorLook.yaw && pilotPose.pitch > priorLook.pitch, `drag should rotate from ${JSON.stringify(priorLook)} to ${JSON.stringify(pilotPose)}`);
   await page.getByRole("button", { name: "Aim at coordinates" }).click();
   await page.locator("#pilot-target-x").fill("305");
   await page.locator("#pilot-target-y").fill("128");

@@ -71,7 +71,7 @@ export function useCameraPilot(api: Dependencies) {
       schedule();
     }
   }
-  async function aim(target: [number, number, number]): Promise<boolean> {
+  async function update(request: () => Promise<CameraPoseState>): Promise<boolean> {
     if (!enabled.value || inFlight || !confirmed.value) return false;
     release();
     const run = generation;
@@ -79,7 +79,7 @@ export function useCameraPilot(api: Dependencies) {
     inFlight = true;
     aiming.value = true;
     try {
-      const state = await api.aim(target);
+      const state = await request();
       if (run !== generation) return false;
       if (state.player !== player) { stop("camera"); return false; }
       confirmed.value = state;
@@ -128,5 +128,8 @@ export function useCameraPilot(api: Dependencies) {
     schedule();
   }
   onScopeDispose(() => stop());
-  return { enabled, loading, aiming, confirmed, issue, pace, hold, unhold, look, aim, release, releaseKeyboard, start, stop };
+  return { enabled, loading, aiming, confirmed, issue, pace, hold, unhold, look,
+    aim: (target: [number, number, number]) => update(() => api.aim(target)),
+    setPose: (pose: CameraPose) => update(() => api.move(pose)),
+    release, releaseKeyboard, start, stop };
 }
