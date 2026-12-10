@@ -647,11 +647,22 @@ fails clearly if it is absent).
 **Opt-in live recording audio (`--audio`, native recorder).** Add
 `--audio` to record the game audio a real player receives, exactly
 as received, and mux it as an AAC track (`--audio-bitrate`, default
-`160k`). The *recording* client — not the export client — is launched
-with `HORIZON_AUDIO=1` and no `HORIZON_NO_AUDIO`, and PulseAudio is
-captured for the whole live recording: started just before
-`studio record start`, stopped after `studio record stop`, into
-`recording-audio.raw` (raw s16le, `44100Hz`, stereo) in `--out-dir`.
+`160k`). The capture backend is selected with `--audio-capture
+auto|control|pulse` (default `auto`): `control` captures through
+the recording client's control API (`hello` must advertise the
+`audio` feature — this needs a compatible/custom Horizon client
+build with a live output stream) into `recording-audio.wav`
+(32-bit float WAV at the live output's actual rate/channels), while
+`pulse` forces the legacy ffmpeg PulseAudio monitor capture into
+`recording-audio.raw` (raw s16le, `44100Hz`, stereo); `auto` prefers
+control and falls back to pulse, logging the selected backend. The
+*recording* client — not the export client — is launched with
+`HORIZON_AUDIO=1` and no `HORIZON_NO_AUDIO`, and the capture runs
+for the whole live recording: started just before
+`studio record start`, stopped after `studio record stop`, in
+`--out-dir`. No parity with a vanilla Java client is claimed for
+the control API beyond what the custom client's output mix proves;
+the pulse fallback remains available everywhere.
 Positional attenuation/panning therefore follows the recording
 player's eye (the game sets its audio listener from the render
 camera every frame), and its timing is recording time, 1:1 with a
@@ -663,33 +674,48 @@ of bracketed `studio record status` replies with the
 `studio_record_status` stays the authoritative elapsed source — see
 `docs/cinematic-production.md` for the exact semantics and
 tolerance). The capture origin
-`capture_started_at_ms` is the Pulse input stream's wallclock
-initial PTS parsed from ffmpeg's input header
-(`Duration: ..., start: <epoch seconds>`, with `-wallclock 1
--fragment_size 4096 -frame_size 1024` passed before `-i`) — not the
-ffmpeg process spawn time, which precedes Pulse initialization and
-is kept only as diagnostic `process_spawned_at_ms`. Startup waits a
-bounded time for that header and fails clearly if it is missing or
-malformed rather than falling back to spawn time. This is
+`capture_started_at_ms` is never a process spawn time: in `pulse`
+mode it is the Pulse input stream's wallclock initial PTS parsed
+from ffmpeg's input header (`Duration: ..., start: <epoch
+seconds>`, with `-wallclock 1 -fragment_size 4096 -frame_size 1024`
+passed before `-i`), with spawn kept only as diagnostic
+`process_spawned_at_ms` and startup waiting a bounded time for that
+header (failing clearly if missing/malformed rather than falling
+back to spawn); in `control` mode it is the capture's
+`started_unix_ms` from `audio record start`, which removes the
+ffmpeg startup latency from the origin. Both modes stay
 control-plane synchronization with residual uncertainty in tens of
 ms under CPU load, not sample-accurate hardware timestamps (and
 `--skip-record` recomputes the estimate from the stored raw
-samples, so older takes benefit). Export launches silently
-and only trims the sidecar at each segment's kept-frame recording
-interval (accounting for `trim_start_ms`; the export warmup head
-never shifts production audio), pads an exact-duration tail only if
-the capture ends short, concatenates, and muxes AAC — nothing is
-tempo-adjusted, and the old frame-stepped export capture is gone.
-A capture that cannot start, whose ffmpeg Pulse stream-start
-header is missing/malformed, that produces no bytes, or that cannot
-be clock-synced fails clearly; `--skip-record --audio` requires the
-matching sidecar + metadata and otherwise instructs a re-record
-with `--audio`. Requirements: a PulseAudio server with a monitor
-source (`pactl` is probed via `pactl get-default-source`, falling
-back to `devin_output.monitor`; override with `--audio-source
-SOURCE`); when `PULSE_SERVER` is unset the harness resolves it from
-the caller's `~/.config/pulse/*-runtime` symlinks (the client's
-isolated `XDG_CONFIG_HOME` is not used for discovery). Browser
+samples, so older takes benefit). Manifest `recording_audio`
+`bytes` is always the actual sidecar file size (WAV header included
+for control captures, so exact-size relocation validation is
+unchanged); control captures additionally record header-excluded
+`data_bytes` and the capture counters (`capture_mode:
+horizon_control_audio_api`, vs `live_recording_player_audio` for
+pulse). Export launches silently and only trims the sidecar at
+each segment's kept-frame recording interval (accounting for
+`trim_start_ms`; the export warmup head never shifts production
+audio) — decoding control float WAVs as self-describing WAVs with
+the same trim/pad/resample chain (no raw `-f s16le/-ar/-ac` input
+overrides, no tempo adjustment anywhere) and legacy pulse raw
+sidecars exactly as before — pads an exact-duration tail only if
+the capture ends short, concatenates, and muxes AAC; the old
+frame-stepped export capture is gone. A capture that cannot start,
+that reports failure/error or zero data, whose ffmpeg Pulse
+stream-start header is missing/malformed, that produces no bytes,
+or that cannot be clock-synced fails clearly; `--skip-record
+--audio` accepts either sidecar format (by manifest capture mode)
+and requires the matching sidecar + metadata, otherwise
+instructing a re-record with `--audio`. Requirements: for
+`control`, a compatible/custom client build advertising the
+`audio` feature with a live output stream; for `pulse`, a
+PulseAudio server with a monitor source (`pactl` is probed via
+`pactl get-default-source`, falling back to `devin_output.monitor`;
+override with `--audio-source SOURCE`); when `PULSE_SERVER` is
+unset the harness resolves it from the caller's
+`~/.config/pulse/*-runtime` symlinks (the client's isolated
+`XDG_CONFIG_HOME` is not used for discovery). Browser
 recording rejects `--audio` (native only); `--record-only --audio`
 records the sidecar for a later export. Sound assets must be
 prepared before recording (`horizon-prepare sounds`) — without them
@@ -902,11 +928,13 @@ Artifacts in `--out-dir`: `cinematic.mp4` (the deliverable; with
 `--audio` it carries the muxed AAC track),
 `multibiome.mcpr` + `recording-manifest.json` (reusable recording and
 its per-scene timing; with `--audio` the manifest also carries
-`recording_audio` clock-sync metadata), `recording-audio.raw` (with
+`recording_audio` clock-sync metadata), `recording-audio.wav`
+(control backend) or `recording-audio.raw` (pulse backend) (with
 `--audio`: the whole-record live-audio sidecar export trims),
 `audio/` (with `--audio`: per-segment trimmed `.wav` files and
 `combined.wav` behind the mux; `summary.json`'s `audio` section
-reports `capture_mode` (`live_recording_player_audio`), the source,
+reports `capture_mode` (`horizon_control_audio_api` or
+`live_recording_player_audio`), the backend, the source,
 sidecar/clock-sync, per-segment recording-interval trims/durations/
 peak, and warnings), `summary.json`
 (full run evidence), `frames/`
@@ -917,8 +945,9 @@ native-client game/home/XDG dirs; the caller's `HOME` is preserved for
 X/EGL and isolation uses the `--home` flag plus `HORIZON_HOME`/XDG).
 `--skip-record` reuses an existing `.mcpr` + manifest (`--mcpr` /
 `--manifest`, defaulting to the files above) and runs only the export
-phase (with `--audio`, only when the matching `recording-audio.raw`
-sidecar + manifest clock-sync metadata are present — otherwise it
+phase (with `--audio`, only when the matching recording-audio
+sidecar — `.wav` or `.raw` by manifest capture mode — plus manifest
+clock-sync metadata are present — otherwise it
 fails instructing a re-record with `--audio`); `--record-only` stops
 after the manifest (and the sidecar, with `--audio`).
 
