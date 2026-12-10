@@ -18,6 +18,10 @@ to the demo world's coordinates; in other worlds, check framing and
 terrain before playback. The cut between shots is in the video, not in
 either project.
 
+![Opening frame: a diamond-armored stand and a creeper at the lookout above a village](media/lookout.webp)
+
+[Watch the video in the README](../README.md#demo-the-lookout)
+
 ## What was verified
 
 The video contains 240 frames from native Vulkan rendering in Horizon
