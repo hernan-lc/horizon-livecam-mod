@@ -4,6 +4,8 @@ const DEFAULT_PATH_TELEPORT_INTERVAL_TICKS: u64 = 1;
 pub struct LivecamConfig {
     pub bind: String,
     pub token: String,
+    pub camera_agent_token: String,
+    pub pilot_revision: u64,
     pub camera_player: String,
     pub cors_origin: Option<String>,
     pub path_teleport_interval_ticks: u64,
@@ -14,6 +16,8 @@ impl Default for LivecamConfig {
         Self {
             bind: "127.0.0.1:8765".to_owned(),
             token: "change-me".to_owned(),
+            camera_agent_token: String::new(),
+            pilot_revision: 0,
             camera_player: "CameraBot".to_owned(),
             cors_origin: None,
             path_teleport_interval_ticks: DEFAULT_PATH_TELEPORT_INTERVAL_TICKS,
@@ -22,6 +26,20 @@ impl Default for LivecamConfig {
 }
 
 impl LivecamConfig {
+    pub fn scoped_camera_enabled(&self) -> bool {
+        self.enabled()
+            && self
+                .bind
+                .parse::<std::net::SocketAddr>()
+                .is_ok_and(|addr| addr.ip().is_loopback())
+            && (32..=128).contains(&self.camera_agent_token.len())
+            && self.camera_agent_token != self.token
+            && self
+                .camera_agent_token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }
+
     pub fn enabled(&self) -> bool {
         !self.token.is_empty() && self.token != "change-me" && self.token.len() >= 16
     }
@@ -31,6 +49,10 @@ pub const DEFAULT_CONFIG: &str = r#"# Livecam server control plane.
 # The listener stays disabled until token is replaced by a secret of at least 16 characters.
 bind = "127.0.0.1:8765"
 token = "change-me"
+
+# Optional scoped camera credential for a local CLI/agent, never the owner token.
+# Generate with: openssl rand -hex 32. Requires a numeric loopback bind.
+camera_agent_token = ""
 
 # Default spectator account driven by camera endpoints.
 camera_player = "CameraBot"
@@ -59,6 +81,7 @@ pub fn parse_config(text: &str) -> LivecamConfig {
         match key {
             "bind" if !value.is_empty() => config.bind = value,
             "token" => config.token = value,
+            "camera_agent_token" => config.camera_agent_token = value,
             "camera_player" if valid_player_name(&value) => config.camera_player = value,
             "cors_origin" => {
                 config.cors_origin = (!value.is_empty()).then_some(value);

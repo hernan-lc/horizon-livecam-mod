@@ -86,6 +86,13 @@ inspected pose. Applying the pose explicitly uses
 `POST /v1/camera/teleport`. Viewer setup and project import/export are
 described in the [Studio guide](studio.md).
 
+## Scoped local camera control
+
+[`GET/POST /v1/agent/camera/pose`](camera-agent.md#http-contract) reads, moves
+or aims only the configured spectator. Studio uses the existing owner
+credential; a local agent may instead use the [optional scoped token and JSON CLI](camera-agent.md).
+It does not expose the regular API to that token.
+
 ## GET /v1/status
 
 Snapshot refreshed at every server-tick end:

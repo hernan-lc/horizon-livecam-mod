@@ -2,10 +2,14 @@
 //! on the server thread (from `server_tick`); HTTP worker threads never see
 //! a host.
 
-use crate::state::{self, ActivePath, CommandAction, PlayerSnapshot, duration_ms_to_ticks};
+use crate::{
+    pilot,
+    state::{self, ActivePath, CommandAction, PlayerSnapshot, duration_ms_to_ticks},
+};
 use mod_api::serde_json::{Value, json};
 use mod_api::{ChunkArea, ChunkAreaMode, ChunkPos, GameMode, PlayerRef, ServerHost};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
 
 type ExecResult = (u16, Value);
 
@@ -130,8 +134,129 @@ fn start_path(
     }))
 }
 
+fn pilot_failure(status: u16, code: &'static str, error: impl Into<String>) -> ExecResult {
+    (status, json!({ "code": code, "error": error.into() }))
+}
+
+fn pilot_blocked(
+    path_player: Option<&str>,
+    timelapse: Option<&str>,
+    camera: &str,
+) -> Option<&'static str> {
+    if path_player.is_some_and(|name| name.eq_ignore_ascii_case(camera)) {
+        Some("path")
+    } else if timelapse.is_some_and(|name| name.eq_ignore_ascii_case(camera)) {
+        Some("timelapse")
+    } else {
+        None
+    }
+}
+
+fn execute_pilot(host: &mut dyn ServerHost, request: pilot::Request) -> ExecResult {
+    let config = state::read_config();
+    if !config.enabled() || config.pilot_revision != request.config_revision {
+        return pilot_failure(
+            401,
+            "camera_authorization_changed",
+            "camera authorization changed",
+        );
+    }
+    // No caller-supplied player. Re-check the configured spectator on the
+    // server thread so a queued request cannot move a player who changed modes.
+    let name = config.camera_player.clone();
+    let Some(player) = host.players().player_by_name(&name) else {
+        return pilot_failure(404, "camera_offline", "configured camera is not connected");
+    };
+    if player.is_spectator(host) != Some(true) {
+        return pilot_failure(
+            409,
+            "camera_not_spectator",
+            "configured camera must already be a spectator",
+        );
+    }
+    let tick = state::SHARED.tick.load(std::sync::atomic::Ordering::SeqCst);
+    let entity = player.entity();
+    let (Some([x, y, z]), Some([yaw, pitch])) = (entity.position(host), entity.rotation(host))
+    else {
+        return pilot_failure(
+            503,
+            "camera_pose_unavailable",
+            "camera pose is not available",
+        );
+    };
+    let current = state::PathPoint {
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+    };
+    if !current.finite() {
+        return pilot_failure(
+            503,
+            "camera_pose_unavailable",
+            "camera pose is not available",
+        );
+    }
+    let eye = entity
+        .eye_position(host)
+        .filter(|eye| eye.iter().all(|coord| coord.is_finite()));
+    let blocked = pilot_blocked(
+        state::lock_active_path()
+            .as_ref()
+            .map(|path| path.player.as_str()),
+        state::timelapse_owner().as_deref(),
+        &name,
+    );
+    let Some(motion) = request.motion else {
+        return ok(pilot::response(&name, tick, current, eye, blocked));
+    };
+    if blocked.is_some() {
+        return pilot_failure(
+            409,
+            "camera_busy",
+            "configured camera is running a path or timelapse",
+        );
+    }
+    let mut last_tick = state::SHARED
+        .last_pilot_tick
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if *last_tick == Some(tick) {
+        return pilot_failure(
+            409,
+            "camera_rate_limited",
+            "only one camera move is allowed per server tick",
+        );
+    }
+    let next = match pilot::apply_motion(motion, current, eye) {
+        Ok(pose) => pose,
+        Err(error) => return pilot_failure(400, "camera_invalid_pose", error),
+    };
+    if request.expired(Instant::now()) {
+        return pilot_failure(
+            409,
+            "camera_input_expired",
+            "camera input expired waiting for a server tick",
+        );
+    }
+    if !entity.teleport_to(host, next.position(), Some(next.rotation())) {
+        return pilot_failure(
+            409,
+            "camera_move_refused",
+            "camera movement refused by the server",
+        );
+    }
+    *last_tick = Some(tick);
+    let updated_eye = entity
+        .eye_position(host)
+        .filter(|eye| eye.iter().all(|coord| coord.is_finite()));
+    ok(pilot::response(&name, tick, next, updated_eye, None))
+}
+
 fn execute(host: &mut dyn ServerHost, action: CommandAction) -> ExecResult {
     match action {
+        CommandAction::Pilot(request) => execute_pilot(host, request),
         CommandAction::Teleport {
             player,
             position,
@@ -511,6 +636,23 @@ pub fn refresh_snapshot(host: &mut dyn ServerHost, tick: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pilot_only_interlocks_paths_and_timelapses_owning_its_camera() {
+        assert_eq!(
+            pilot_blocked(Some("CameraBot"), None, "camerabot"),
+            Some("path")
+        );
+        assert_eq!(
+            pilot_blocked(None, Some("CameraBot"), "CameraBot"),
+            Some("timelapse")
+        );
+        assert_eq!(
+            pilot_blocked(Some("CameraOther"), Some("CameraOther"), "CameraBot"),
+            None
+        );
+        assert_eq!(pilot_blocked(None, None, "CameraBot"), None);
+    }
 
     #[test]
     fn clear_active_path_clears_another_players_path() {

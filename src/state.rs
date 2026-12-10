@@ -216,6 +216,7 @@ impl Snapshot {
 
 #[derive(Debug)]
 pub enum CommandAction {
+    Pilot(crate::pilot::Request),
     Teleport {
         player: Option<String>,
         position: [f64; 3],
@@ -314,6 +315,7 @@ pub struct Shared {
     pub tick: AtomicU64,
     pub next_command_id: AtomicU64,
     pub current_tick_rate: AtomicU32,
+    pub last_pilot_tick: Mutex<Option<u64>>,
 }
 
 impl Shared {
@@ -330,6 +332,7 @@ impl Shared {
             tick: AtomicU64::new(0),
             next_command_id: AtomicU64::new(1),
             current_tick_rate: AtomicU32::new(20),
+            last_pilot_tick: Mutex::new(None),
         }
     }
 }
@@ -339,6 +342,8 @@ impl LivecamConfig {
         Self {
             bind: String::new(),
             token: String::new(),
+            camera_agent_token: String::new(),
+            pilot_revision: 0,
             camera_player: String::new(),
             cors_origin: None,
             path_teleport_interval_ticks: 2,

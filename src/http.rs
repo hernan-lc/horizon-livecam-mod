@@ -2,11 +2,11 @@
 //! mutating requests are enqueued and executed on the server thread in
 //! `server_tick` (see `host_ops`), then answered through an mpsc reply.
 
-use crate::config::LivecamConfig;
 use crate::state::{self, CommandAction, MAX_DURATION_MS, MAX_PATH_POINTS, PathPoint};
+use crate::{config::LivecamConfig, pilot};
 use mod_api::serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -200,6 +200,8 @@ fn reason_phrase(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
+        409 => "Conflict",
         408 => "Request Timeout",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -644,20 +646,132 @@ const POST_PATHS: [&str; 8] = [
     "/v1/timelapse/stop",
 ];
 
-pub fn dispatch(request: &HttpRequest) -> Response {
+#[derive(Clone, Copy)]
+struct Connection {
+    peer: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+}
+
+impl Connection {
+    fn is_loopback(self) -> bool {
+        [self.peer, self.local]
+            .into_iter()
+            .all(|address| address.is_some_and(|address| address.ip().is_loopback()))
+    }
+}
+
+fn dispatch(request: &HttpRequest, connection: Connection) -> Response {
     let config: LivecamConfig = state::read_config().clone();
-    let route_path = request
-        .path
-        .split('?')
-        .next()
-        .unwrap_or(&request.path)
-        .to_owned();
-    let mut response = dispatch_inner(request, &route_path, &config);
+    let route_path = request.path.split('?').next().unwrap_or(&request.path);
+    if route_path == pilot::PATH {
+        // No CORS headers even when the owner allowed another origin for the
+        // legacy API. The built-in same-origin panel needs none.
+        let mut response = parse_pilot_request(request, &config, connection)
+            .map(|pilot| enqueue_and_wait(CommandAction::Pilot(pilot)))
+            .unwrap_or_else(|response| response);
+        response
+            .extra_headers
+            .push(("Cache-Control".to_owned(), "no-store".to_owned()));
+        return response;
+    }
+    let mut response = dispatch_inner(request, route_path, &config);
     response.cors_origin = cors_allow_origin(
         header_value(&request.headers, "origin"),
         &config.cors_origin,
     );
     response
+}
+
+fn pilot_http_error(status: u16, code: &str, error: impl Into<String>) -> Response {
+    Response::json(status, json!({ "code": code, "error": error.into() }))
+}
+
+fn parse_pilot_request(
+    req: &HttpRequest,
+    config: &LivecamConfig,
+    connection: Connection,
+) -> Result<pilot::Request, Response> {
+    if !config.enabled() {
+        return Err(pilot_http_error(
+            503,
+            "camera_listener_disabled",
+            "listener is disabled",
+        ));
+    }
+    // Normal owner grant is unaffected by the separate agent grant. A scoped
+    // credential needs both the configured loopback listener and real TCP
+    // loopback endpoints. Forwarding/tunneling this API is not supported.
+    let owner = is_authorized(&req.headers, &config.token);
+    if !owner {
+        if !config.scoped_camera_enabled()
+            || !is_authorized(&req.headers, &config.camera_agent_token)
+        {
+            let mut response = pilot_http_error(401, "camera_unauthorized", "unauthorized");
+            response
+                .extra_headers
+                .push(("WWW-Authenticate".to_owned(), "Bearer".to_owned()));
+            return Err(response);
+        }
+        if !connection.is_loopback()
+            || req.headers.iter().any(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "forwarded" | "via" | "x-real-ip" | "cf-connecting-ip"
+                ) || name.starts_with("x-forwarded-")
+            })
+        {
+            return Err(pilot_http_error(
+                403,
+                "camera_loopback_required",
+                "camera agent requires a direct loopback connection",
+            ));
+        }
+    }
+    let motion = match req.method.to_ascii_uppercase().as_str() {
+        "GET" if req.body.is_empty() => None,
+        "POST" if req.body.len() > pilot::MAX_BODY_BYTES => {
+            return Err(pilot_http_error(
+                413,
+                "camera_body_too_large",
+                "camera request body too large",
+            ));
+        }
+        "POST" => {
+            let json_content = header_value(&req.headers, "content-type").is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+            });
+            if !json_content {
+                return Err(pilot_http_error(
+                    400,
+                    "camera_invalid_pose",
+                    "camera payload must be application/json",
+                ));
+            }
+            Some(
+                parse_json_body(&req.body)
+                    .and_then(|value| pilot::parse_motion(&value))
+                    .map_err(|error| pilot_http_error(400, "camera_invalid_pose", error))?,
+            )
+        }
+        "GET" => {
+            return Err(pilot_http_error(
+                400,
+                "camera_invalid_pose",
+                "GET does not accept a body",
+            ));
+        }
+        _ => {
+            return Err(pilot_http_error(
+                405,
+                "camera_method_not_allowed",
+                "method not allowed",
+            ));
+        }
+    };
+    Ok(pilot::Request::new(config.pilot_revision, motion))
 }
 
 fn dispatch_inner(request: &HttpRequest, route_path: &str, config: &LivecamConfig) -> Response {
@@ -1175,7 +1289,13 @@ fn handle_conn_with_deadline(mut stream: TcpStream, request_timeout: Duration) {
         headers,
         body,
     };
-    let response = dispatch(&request);
+    let response = dispatch(
+        &request,
+        Connection {
+            peer: stream.peer_addr().ok(),
+            local: stream.local_addr().ok(),
+        },
+    );
     respond(&mut stream, response);
 }
 
@@ -1777,11 +1897,103 @@ mod tests {
     }
 
     #[test]
+    fn pilot_auth_separates_owner_and_agent_and_refuses_forwarding() {
+        let mut config = LivecamConfig {
+            token: "owner-camera-test-token".to_owned(),
+            camera_agent_token: "agent-camera-test-32-bytes-long-secret".to_owned(),
+            pilot_revision: 11,
+            ..LivecamConfig::default()
+        };
+        let loopback = Connection {
+            peer: Some("127.0.0.1:39001".parse().unwrap()),
+            local: Some("127.0.0.1:8765".parse().unwrap()),
+        };
+        let remote = Connection {
+            peer: Some("192.0.2.10:39005".parse().unwrap()),
+            ..loopback
+        };
+        let remote_listener = Connection {
+            local: Some("192.0.2.10:8765".parse().unwrap()),
+            ..loopback
+        };
+        let make = |token: &str| HttpRequest {
+            method: "GET".to_owned(),
+            path: pilot::PATH.to_owned(),
+            headers: vec![("authorization".to_owned(), format!("Bearer {token}"))],
+            body: Vec::new(),
+        };
+        let owner = make(&config.token);
+        let mut agent = make(&config.camera_agent_token);
+        assert!(parse_pilot_request(&owner, &config, remote).is_ok());
+        assert_eq!(
+            parse_pilot_request(&agent, &config, loopback)
+                .ok()
+                .unwrap()
+                .config_revision,
+            11
+        );
+        for not_local in [
+            remote,
+            remote_listener,
+            Connection {
+                peer: None,
+                ..loopback
+            },
+        ] {
+            assert_eq!(
+                parse_pilot_request(&agent, &config, not_local)
+                    .err()
+                    .unwrap()
+                    .status,
+                403
+            );
+        }
+        agent
+            .headers
+            .push(("x-forwarded-for".to_owned(), "127.0.0.1".to_owned()));
+        assert_eq!(
+            parse_pilot_request(&agent, &config, loopback)
+                .err()
+                .unwrap()
+                .status,
+            403
+        );
+        agent.headers.pop();
+        config.bind = "0.0.0.0:8765".to_owned();
+        assert_eq!(
+            parse_pilot_request(&agent, &config, loopback)
+                .err()
+                .unwrap()
+                .status,
+            401
+        );
+        assert!(parse_pilot_request(&owner, &config, remote).is_ok());
+        config.bind = "127.0.0.1:8765".to_owned();
+        for token in ["", config.token.as_str(), "short"] {
+            config.camera_agent_token = token.to_owned();
+            assert_eq!(
+                parse_pilot_request(&agent, &config, loopback)
+                    .err()
+                    .unwrap()
+                    .status,
+                401
+            );
+        }
+        config.camera_agent_token = "agent-camera-test-32-bytes-long-secret".to_owned();
+        agent.path = "/v1/status".to_owned();
+        assert_eq!(dispatch_inner(&agent, &agent.path, &config).status, 401);
+        agent.path = "/v1/tick-rate".to_owned();
+        agent.method = "POST".to_owned();
+        assert_eq!(dispatch_inner(&agent, &agent.path, &config).status, 401);
+    }
+
+    #[test]
     fn loopback_panel_status_auth_and_cors() {
         let previous = state::read_config().clone();
         {
             let mut config = state::lock_config();
             config.token = "loopback-test-token-16".to_owned();
+            config.camera_agent_token = "agent-local-loopback-test-long-token".to_owned();
             config.bind = "127.0.0.1:0".to_owned();
             config.cors_origin = Some("http://127.0.0.1:8080".to_owned());
             config.camera_player = "CameraBot".to_owned();
@@ -1802,6 +2014,26 @@ mod tests {
             let _ = stream.read_to_string(&mut text);
             text
         };
+
+        let pilot_get = raw(
+            "GET /v1/agent/camera/pose HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer agent-local-loopback-test-long-token\r\nOrigin: http://127.0.0.1:8080\r\n\r\n",
+        );
+        assert!(pilot_get.starts_with("HTTP/1.1 503"), "{pilot_get}");
+        assert!(pilot_get.contains("server is not running"));
+        assert!(pilot_get.contains("Cache-Control: no-store"));
+        assert!(
+            !pilot_get.contains("Access-Control-Allow-Origin"),
+            "{pilot_get}"
+        );
+        let scoped_other = raw(
+            "GET /v1/players HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer agent-local-loopback-test-long-token\r\n\r\n",
+        );
+        assert!(scoped_other.starts_with("HTTP/1.1 401"), "{scoped_other}");
+        let spoofed = raw(
+            "GET /v1/agent/camera/pose HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer agent-local-loopback-test-long-token\r\nForwarded: for=127.0.0.1\r\n\r\n",
+        );
+        assert!(spoofed.starts_with("HTTP/1.1 403"), "{spoofed}");
+        assert!(!spoofed.contains("agent-local-loopback-test-long-token"));
 
         let panel = raw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(panel.starts_with("HTTP/1.1 200"), "{panel}");
