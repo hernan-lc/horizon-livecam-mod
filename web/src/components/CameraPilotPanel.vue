@@ -11,7 +11,7 @@ import IconButton from "./IconButton.vue";
 const props = defineProps<{ ready: boolean }>();
 const cockpit = useCockpitContext();
 const { running } = cockpit.sequence;
-const { enabled, loading, aiming, confirmed, issue, pace, hold, unhold, look, aim, setPose, release, releaseKeyboard, start, stop } = useCameraPilot(cockpit.cameraPilot);
+const { enabled, loading, aiming, confirmed, issue, pace, hold, unhold, look, aim, setPose, release, releaseKeyboard, saveConfirmed, start, stop } = useCameraPilot(cockpit.cameraPilot);
 const active = computed(() => enabled.value && !running.value);
 const surface = ref<HTMLElement | null>(null);
 const keyboardTarget = ref<HTMLElement | null>(null);
@@ -119,7 +119,7 @@ function releaseDirection(event: PointerEvent): void { unhold(`pointer-${event.p
 function startDrag(event: PointerEvent): void {
   if (event.button !== 0) return;
   surface.value?.setPointerCapture(event.pointerId);
-  keyboardTarget.value?.focus();
+  surface.value?.focus();
   lastDrag.set(event.pointerId, { x: event.clientX, y: event.clientY });
 }
 function drag(event: PointerEvent): void {
@@ -198,7 +198,7 @@ onUnmounted(() => {
               <IconButton id="pilot-aim-toggle" icon="center" size="sm" :aria-label="t('pilot.aimTarget')"
                 :title="t('pilot.aimTarget')" :aria-expanded="aimOpen" @click="aimOpen = !aimOpen; if (aimOpen) positionOpen = false" />
               <button id="pilot-add-key" type="button" class="workspace-button" :disabled="!confirmed"
-                @click="confirmed && cockpit.cameraPilot.addKey(confirmed)">{{ t("timeline.add") }}</button>
+                @click="saveConfirmed(cockpit.cameraPilot.addKey)">{{ t("timeline.add") }}</button>
             </div>
             <form v-if="positionOpen" class="pilot-target" @submit.prevent="moveNow">
               <label v-for="axis in poseFields" :key="axis">

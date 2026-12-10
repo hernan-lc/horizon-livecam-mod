@@ -31,6 +31,7 @@ let pilotWrites: Array<typeof pilotPose> = [];
 let pilotActiveWrites = 0;
 let maxPilotWrites = 0;
 let pilotBlocked = false;
+let pilotOffline = false;
 let worldGrant = false;
 let cameraPlayerGrant = false;
 let operatorAction: string | undefined;
@@ -74,6 +75,7 @@ const server = Bun.serve({
       return Response.json({ok:true});
     }
     if (route === "/v1/agent/camera/pose") {
+      if (pilotOffline) return Response.json({error:"offline",code:"camera_offline"},{status:404});
       if (req.headers.get("Authorization") !== "Bearer fixture-token") return Response.json({error:"unauthorized"}, {status:401});
       if (req.method === "POST") {
         if (pilotBlocked) return Response.json({code:"camera_busy",error:"camera busy"},{status:409});
@@ -160,6 +162,12 @@ try {
   await page.locator("#token").fill("fixture-token");
   await page.getByRole("button", { name: "Connect / refresh" }).click();
   await page.getByText("Server online", { exact: true }).waitFor();
+  await page.locator("#pilot-toggle").click();
+  await page.locator("#pilot-keyboard").waitFor();
+  assert.equal(await page.locator("#viewer-frame").count(),0);
+  await page.keyboard.press("Escape");
+  await page.locator("#pilot-keyboard").waitFor({state:"hidden"});
+
   await page.getByRole("button", { name: "Connect viewer", exact: true }).click();
   await page.locator("#viewer-url").fill(`http://127.0.0.1:${viewer.port}/viewer`);
   await page.locator("#viewer-save").click();
@@ -186,7 +194,13 @@ try {
   await page.locator("#pilot-aim-apply").click();
   await page.locator("#pilot-telemetry").getByText(/80.0°/).waitFor();
   await capture(page, "livecam-pilot-viewer-hidden.png");
-  await page.keyboard.press("Escape");
+  pilotOffline = true;
+  await page.locator("#pilot-add-key").click();
+  await page.getByText("Connect the configured camera as a spectator.",{exact:true}).waitFor();
+  assert.equal(await page.locator("#keyframes-list button").count(),0,"disconnected camera must not save stale pose");
+  pilotOffline = false;
+  await page.getByRole("button", {name:"Close dialog",exact:true}).last().click();
+
   await page.locator("#pilot-keyboard").waitFor({state:"hidden"});
   await page.getByRole("button", {name:"Show preview",exact:true}).last().click();
   await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
@@ -194,8 +208,8 @@ try {
   pilotWrites = [];
 
   await page.locator("#viewer-fullscreen").click();
+  await page.waitForFunction(() => Boolean(document.fullscreenElement));
   await page.getByRole("button",{name:"Exit full screen"}).waitFor();
-  assert(await page.evaluate(() => Boolean(document.fullscreenElement)));
   await page.getByRole("button",{name:"Exit full screen"}).click();
   await page.getByRole("button",{name:"Exit full screen"}).waitFor({state:"hidden"});
 
@@ -269,6 +283,7 @@ try {
   await page.locator("#pilot-telemetry").getByText(/80.0° \/ 23.0°/).waitFor();
   await capture(page, "livecam-pilot.png");
   await page.locator("#pilot-add-key").click();
+  await page.locator("#keyframes-list button").first().waitFor();
   assert.equal(await page.locator("#keyframes-list button").count(), 1);
   await page.locator("#pilot-surface").focus();
   await page.keyboard.press("Escape");
@@ -282,7 +297,7 @@ try {
     await page.getByRole("button", { name: "Record preview", exact: true }).click();
     await page.locator("#take-begin").click();
     await page.getByText("Recording", { exact: true }).waitFor();
-    await page.waitForTimeout(850); // give the real desktop capture time to produce frames
+    await page.waitForTimeout(950); // give the real desktop capture time to produce frames
     await page.getByRole("button", { name: "Stop recording", exact: true }).click();
     const event = page.waitForEvent("download");
     await page.getByRole("button", { name: "Download video", exact: true }).click();
