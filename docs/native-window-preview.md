@@ -18,8 +18,8 @@ bun run tools/native_window_preview.ts \
 ```
 
 Replace the example display number and window ID. Copy the URL printed by the
-tool into **Connect viewer** in Studio. Keep the URL private and do not include
-it in a shared Project JSON. Close the tool with Ctrl+C when done. Its URL
+tool into **Connect viewer** in Studio. Keep the URL private; Studio does not
+save it across reloads or include it in a Project JSON. Close the tool with Ctrl+C when done. Its URL
 changes when restarted; the default Studio origin matches the mod's default
 loopback address, and a different local origin must be specified exactly.
 

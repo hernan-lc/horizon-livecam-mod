@@ -517,9 +517,19 @@ export function normalizeViewerUrl(raw: unknown): string {
   return u.href;
 }
 
+/** The optional native viewer uses a local capability URL, not project data. */
+export function isPrivateNativePreviewUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost") &&
+      /^\/native-preview\/[a-f0-9]{48}\/$/.test(url.pathname);
+  } catch { return false; }
+}
+
 export function loadViewerUrl(storage: StorageLike, key: string = VIEWER_URL_KEY): string {
   try {
-    return normalizeViewerUrl(storage.getItem(key) || "");
+    const url = normalizeViewerUrl(storage.getItem(key) || "");
+    return isPrivateNativePreviewUrl(url) ? "" : url;
   } catch {
     return "";
   }
@@ -528,7 +538,8 @@ export function loadViewerUrl(storage: StorageLike, key: string = VIEWER_URL_KEY
 export function saveViewerUrl(storage: StorageLike, key: string, raw: unknown): string {
   const url = normalizeViewerUrl(raw);
   try {
-    storage.setItem(key, url);
+    if (isPrivateNativePreviewUrl(url)) storage.removeItem(key);
+    else storage.setItem(key, url);
   } catch {
     /* memory fallback still holds it via caller */
   }
@@ -625,7 +636,10 @@ export function buildScoutExport(options: ScoutExportOptions = {}): ScoutExport 
     ),
   };
   if (!isBlank(options.player)) data.player = String(options.player).trim();
-  if (!isBlank(options.viewerUrl)) data.viewer_url = normalizeViewerUrl(options.viewerUrl);
+  if (!isBlank(options.viewerUrl)) {
+    const url = normalizeViewerUrl(options.viewerUrl);
+    if (!isPrivateNativePreviewUrl(url)) data.viewer_url = url;
+  }
   return data;
 }
 
@@ -654,6 +668,7 @@ export function parseScoutExportImport(rawText: string): ScoutExportImport {
   if (!Array.isArray(rawKeyframes)) fail("import keyframes must be an array");
   const bookmarks = rawBookmarks.map(normalizeBookmark);
   const keyframes = rawKeyframes.map(validateKeyframe);
+  const viewerUrl = isBlank(data.viewer_url) ? undefined : normalizeViewerUrl(data.viewer_url);
   return {
     bookmarks,
     keyframes,
@@ -663,6 +678,6 @@ export function parseScoutExportImport(rawText: string): ScoutExportImport {
         : String(parseDurationMs(data.duration_ms)),
     player:
       typeof data.player === "string" && data.player.trim() ? data.player.trim() : undefined,
-    viewerUrl: isBlank(data.viewer_url) ? undefined : normalizeViewerUrl(data.viewer_url),
+    viewerUrl: viewerUrl && !isPrivateNativePreviewUrl(viewerUrl) ? viewerUrl : undefined,
   };
 }

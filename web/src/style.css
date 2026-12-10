@@ -60,7 +60,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid #a9baff; outline-
 .transport-clock small { color: #a2aebf; font: 11px var(--font-mono); }
 .transport-controls { display: flex; align-items: center; gap: 3px; }
 .sequence-control { justify-self: end; min-width: 0; display: flex; align-items: center; gap: 5px; }
-.sequence-now { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: #85e2b5; }
+.timeline-shot-label, .sequence-now { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: #85e2b5; }
 .sequence-row { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; border: 1px solid #383e4a; border-radius: 4px; padding: 3px 6px; font-size: 13px; }
 .take-indicator { color: #ffb8c0; font-size: 11px; font-weight: 650; white-space: nowrap; padding-inline: 4px; }
 .take-indicator::before { content: "●"; margin-right: 4px; }

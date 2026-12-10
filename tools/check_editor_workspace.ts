@@ -251,6 +251,9 @@ try {
   assert.equal((await shotListDownload).suggestedFilename(), "livecam-sequence.json");
   const beforeSequence = commands.length;
   await page.locator("#sequence-play").click();
+  await page.locator(".timeline-shot-label").filter({hasText:"02-village-reveal"}).waitFor();
+  assert.equal(await page.locator("#keyframes-list button").count(), 25);
+  assert(await page.locator("#keyframes-list button").first().isDisabled());
   await page.locator("#sticky-status-text").getByText("Sequence finished.", {exact:true}).waitFor();
   const sentShots = commands.slice(beforeSequence).filter(entry => entry.route === "/v1/camera/path");
   assert.equal(sentShots.length, 2);

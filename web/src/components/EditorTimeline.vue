@@ -11,7 +11,10 @@ const cockpit = useCockpitContext();
 const { keyframes, pathDuration, statusData, pathStatus, effectiveSelectedKeyframeIndex: selected } = cockpit;
 const clearOpen = ref(false);
 const strip = ref<HTMLElement | null>(null);
-const { duration, progress, progressOnDraft, paintedOnDraft, wallTime } = pathStatus;
+const { duration, progress, progressOnDraft, paintedOnDraft, paintedProgress, wallTime } = pathStatus;
+const { current: liveShot } = cockpit.sequence;
+const points = computed(() => liveShot.value ? liveShot.value.points.map(([x, y, z, yaw, pitch]) => ({ x, y, z, yaw, pitch })) : keyframes.value);
+const shownDuration = computed(() => liveShot.value?.durationMs ?? duration.value);
 const zoomed = ref(false);
 const RULER_DIVISIONS = 4;
 const durationSeconds = computed({
@@ -20,9 +23,9 @@ const durationSeconds = computed({
     pathDuration.value = value === "" ? "" : String(Math.round(Number(value) * MS_PER_SECOND));
   },
 });
-const count = computed(() => keyframes.value.length);
-const playhead = computed(() => paintedOnDraft.value ?? (selected.value >= 0 && duration.value !== null ? keyFraction(selected.value, count.value) : null));
-const ticks = computed(() => rulerTicks(duration.value ?? 0, RULER_DIVISIONS));
+const count = computed(() => points.value.length);
+const playhead = computed(() => liveShot.value ? (paintedProgress.value ?? 0) : (paintedOnDraft.value ?? (selected.value >= 0 && duration.value !== null ? keyFraction(selected.value, count.value) : null)));
+const ticks = computed(() => rulerTicks(shownDuration.value ?? 0, RULER_DIVISIONS));
 const laneWidth = computed(() => timelineZoomWidth(count.value, zoomed.value));
 const progressText = computed(() => new Intl.NumberFormat(locale.value, { style: "percent" }).format(progress.value ?? 0));
 const wallTimeText = computed(() => new Intl.NumberFormat(locale.value, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format((wallTime.value ?? 0) / MS_PER_SECOND));
@@ -54,9 +57,10 @@ function onKeyNavigation(event: KeyboardEvent, index: number): void {
     <header class="timeline-toolbar">
       <div class="timeline-heading">
         <h2>{{ t('timeline.heading') }}</h2>
+        <span v-if="liveShot" class="timeline-shot-label" role="status">{{ liveShot.name }}</span>
         <span class="timeline-count">{{ t(count === 1 ? "timeline.keysOne" : "timeline.keysOther", { count }) }}</span>
       </div>
-      <div class="timeline-tools">
+      <div v-if="!liveShot" class="timeline-tools">
         <label class="duration-field" :title="t('timeline.durationHint', { rate: NOMINAL_TPS })">
           <span>{{ t('timeline.duration') }}</span>
           <input id="path-duration" v-model="durationSeconds" type="number" :min="MIN_DURATION_STEP_S" :max="MAX_DURATION_MS / MS_PER_SECOND" :step="MIN_DURATION_STEP_S" :aria-label="t('timeline.durationName')" />
@@ -80,21 +84,22 @@ function onKeyNavigation(event: KeyboardEvent, index: number): void {
       <div ref="strip" class="timeline-scroll">
         <div class="timeline-track" :class="{ 'is-zoomed': zoomed }" :style="{ '--lane-width': `${laneWidth}px` }">
           <div class="timeline-ruler" aria-hidden="true">
-            <span v-for="tick in ticks" :key="tick.fraction" class="ruler-tick" :style="{ left: `${tick.fraction * 100}%` }">{{ duration !== null ? tick.label : "—" }}</span>
+            <span v-for="tick in ticks" :key="tick.fraction" class="ruler-tick" :style="{ left: `${tick.fraction * 100}%` }">{{ shownDuration !== null ? tick.label : "—" }}</span>
           </div>
           <div class="timeline-lane">
             <p v-if="count === 0" class="timeline-empty">{{ t('timeline.empty') }}</p>
-            <div v-if="playhead !== null" class="timeline-marker" :class="{ 'is-live': progressOnDraft !== null }" :style="{ left: `${playhead * 100}%` }" aria-hidden="true" />
+            <div v-if="playhead !== null" class="timeline-marker" :class="{ 'is-live': liveShot || progressOnDraft !== null }" :style="{ left: `${playhead * 100}%` }" aria-hidden="true" />
             <ol id="keyframes-list" class="timeline-key-list" :aria-label="t('timeline.list')">
-              <li v-for="(keyframe, index) in keyframes" :key="index" :style="{ left: `${keyFraction(index, count) * 100}%` }">
+              <li v-for="(keyframe, index) in points" :key="index" :style="{ left: `${keyFraction(index, count) * 100}%` }">
                 <button
                   type="button"
                   class="timeline-key"
-                  :class="{ 'is-selected': index === selected }"
+                  :class="{ 'is-selected': !liveShot && index === selected }"
+                  :disabled="Boolean(liveShot)"
                   :data-keyframe-index="index"
                   :aria-label="t('timeline.select', { number: index + 1, name: labelKeyframe(keyframe, index, t) })"
-                  :aria-current="index === selected ? 'true' : undefined"
-                  :title="`${labelKeyframe(keyframe, index, t)} · ${duration === null ? t('timeline.invalid') : timecode(keyFraction(index, count) * duration)}`"
+                  :aria-current="!liveShot && index === selected ? 'true' : undefined"
+                  :title="`${labelKeyframe(keyframe, index, t)} · ${shownDuration === null ? t('timeline.invalid') : timecode(keyFraction(index, count) * shownDuration)}`"
                   @click="cockpit.selectKeyframe(index)"
                   @keydown="onKeyNavigation($event, index)"
                 >
@@ -110,7 +115,7 @@ function onKeyNavigation(event: KeyboardEvent, index: number): void {
     <div class="timeline-meta">
       <span v-if="progress !== null" class="text-emerald-300">{{ t('timeline.live', { progress: progressText }) }}</span>
       <span v-else>{{ t('timeline.spacing') }}</span>
-      <span v-if="wallTime !== null" :title="t('timeline.estimateHint', { rate: statusData?.current_tick_rate ?? NOMINAL_TPS })">{{ t('timeline.estimate', { time: wallTimeText }) }}</span>
+      <span v-if="!liveShot && wallTime !== null" :title="t('timeline.estimateHint', { rate: statusData?.current_tick_rate ?? NOMINAL_TPS })">{{ t('timeline.estimate', { time: wallTimeText }) }}</span>
     </div>
     <ConfirmDialog v-model="clearOpen" :title="t('timeline.clearTitle')" title-id="clear-timeline-title"
       :description="t('timeline.clearNote')" :confirm-label="t('timeline.clearConfirm')" @confirm="cockpit.clearKeyframes" />

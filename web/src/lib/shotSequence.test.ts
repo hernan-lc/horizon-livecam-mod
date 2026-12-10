@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { StatusJson } from "./api";
 import { formatSequence, fromPath, fromScoutJson, parseShotSequence, playShots } from "./shotSequence";
+import { buildScoutExport, parseScoutExportImport, saveViewerUrl, loadViewerUrl, VIEWER_URL_KEY } from "./panelLogic";
 import { displayedProgress } from "./pathTimeline";
 
 const shot = fromPath("Lookout", { player: "Ignored", duration_ms: 5000, points: [[0, 80, 0, 0, 0], [5, 80, 0, 0, 0]] });
@@ -83,4 +84,16 @@ test("visual progress smooths a poll interval but never pretends the shot is fin
   expect(displayedProgress(0.5, 10000, 100, 20)).toBeCloseTo(0.59);
   expect(displayedProgress(0.98, 500, 100, 20)).toBeCloseTo(0.99);
   expect(displayedProgress(1, 500, 100, 20)).toBe(1);
+});
+
+
+test("the private native preview URL stays in memory and out of project JSON", () => {
+  const url = "http://127.0.0.1:49123/native-preview/" + "cd".repeat(24) + "/";
+  const data = new Map<string, string>();
+  const store = { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value); },
+    removeItem: (key: string) => { data.delete(key); } };
+  expect(saveViewerUrl(store, VIEWER_URL_KEY, url)).toBe(url);
+  expect(loadViewerUrl(store)).toBe("");
+  expect(JSON.stringify(buildScoutExport({ viewerUrl: url }))).not.toContain("/native-preview/");
+  expect(parseScoutExportImport(JSON.stringify({ viewer_url: url })).viewerUrl).toBeUndefined();
 });

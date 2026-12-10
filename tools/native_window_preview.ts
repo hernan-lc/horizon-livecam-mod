@@ -95,7 +95,7 @@ requestAnimationFrame(draw);`;
 async function main(): Promise<void> {
   const options = readOptions(process.argv.slice(2));
   if (!options) { console.log(HELP); return; }
-  const secretPath = "/" + randomBytes(24).toString("hex") + "/";
+  const secretPath = "/native-preview/" + randomBytes(24).toString("hex") + "/";
   const viewers = new Set<Bun.ServerWebSocket<null>>();
   let latestFrame: Buffer | undefined;
   const server = Bun.serve<null>({
