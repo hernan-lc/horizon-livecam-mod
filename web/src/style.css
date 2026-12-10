@@ -63,7 +63,11 @@ button:focus-visible, input:focus-visible { outline: 2px solid #a9baff; outline-
 .pilot-buttons button { touch-action: none; }
 @media (max-width: 420px) {
   .workspace-header-main { flex-wrap: wrap; }
-  .studio-preview-with-pilot .preview-toolbar-actions { flex-wrap: wrap; justify-content: flex-end; }
+  .studio-preview-with-pilot { --preview-toolbar-height: 61px; }
+  .studio-preview-with-pilot > .workspace-panel-bar { flex-direction: column; align-items: stretch; justify-content: center; gap: 2px; }
+  .studio-preview-with-pilot .preview-toolbar-actions { flex-wrap: nowrap; justify-content: space-between; }
+  .studio-preview-with-pilot .preview-toolbar-actions > button,
+  .studio-preview-with-pilot .preview-toolbar-actions > div > button { min-width: 38px; padding-inline: 5px; }
   .studio-preview-with-pilot > .workspace-panel-bar { gap: 4px; padding-inline: 6px; }
   .preview-toolbar-actions { gap: 1px; }
   .studio-preview-with-pilot .workspace-panel-label > span { display: none; }
