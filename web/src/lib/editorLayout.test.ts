@@ -192,7 +192,7 @@ describe("verification chips", () => {
 describe("guide steps", () => {
   test("targets the preview, transport, timeline, rails, and token/viewer inputs", () => {
     const selectors = E.GUIDE_STEPS.map((s) => s.element);
-    for (const required of ["#preview-stage", "#transport-bar", "#editor-timeline", "#library-rail", "#inspector-rail", "#token", "#viewer-url"]) {
+    for (const required of ["#preview-stage", "#transport-bar", "#editor-timeline", "#library-rail", "#inspector-rail", "#connection-open", "#viewer-settings"]) {
       expect(selectors, required).toContain(required);
     }
     for (const step of E.GUIDE_STEPS) {
@@ -204,8 +204,8 @@ describe("guide steps", () => {
   });
 
   test("guideStepsPresent filters to resolvable targets only", () => {
-    const present = E.guideStepsPresent((sel) => sel === "#token" || sel === "#preview-stage");
-    expect(present.map((s) => s.element)).toEqual(["#preview-stage", "#token"]);
+    const present = E.guideStepsPresent((sel) => sel === "#connection-open" || sel === "#preview-stage");
+    expect(present.map((s) => s.element)).toEqual(["#preview-stage", "#connection-open"]);
     expect(E.guideStepsPresent(() => false)).toEqual([]);
   });
 });
@@ -231,21 +231,21 @@ describe("named guide tours", () => {
 
   test("render-setup covers token, verify strip, viewer URL, and help center", () => {
     const selectors = E.GUIDE_TOURS["render-setup"].steps.map((s) => s.element);
-    for (const required of ["#token", "#preview-stage", "#preview-verify", "#viewer-url", "#help-open"]) {
+    for (const required of ["#connection-open", "#preview-stage", "#preview-verify", "#viewer-settings", "#help-open"]) {
       expect(selectors, required).toContain(required);
     }
   });
 
   test("camera-path covers manual pose, add key, timeline, duration, play/stop", () => {
     const selectors = E.GUIDE_TOURS["camera-path"].steps.map((s) => s.element);
-    for (const required of ["#x", "#teleport", "#transport-add-key", "#editor-timeline", "#path-duration", "#transport-play-path"]) {
+    for (const required of ["#x", "#teleport", "#path-add-current", "#editor-timeline", "#path-duration", "#path-send"]) {
       expect(selectors, required).toContain(required);
     }
   });
 
   test("timelapse covers advanced tick rate, start/stop transport, external recording", () => {
     const selectors = E.GUIDE_TOURS.timelapse.steps.map((s) => s.element);
-    for (const required of ["#section-advanced-server-toggle", "#tlstart", "#transport-bar", "#preview-stage"]) {
+    for (const required of ["#section-advanced-server-toggle", "#section-studio-timelapse-toggle", "#preview-stage"]) {
       expect(selectors, required).toContain(required);
     }
     const text = E.GUIDE_TOURS.timelapse.steps.map((s) => s.description).join(" ");
@@ -262,7 +262,7 @@ describe("named guide tours", () => {
 
   test("guideStepsForTour filters missing targets and falls back for unknown ids", () => {
     expect(E.guideStepsForTour("render-setup", () => false)).toEqual([]);
-    expect(E.guideStepsForTour("render-setup", (sel) => sel === "#token").map((s) => s.element)).toEqual(["#token"]);
+    expect(E.guideStepsForTour("render-setup", (sel) => sel === "#connection-open").map((s) => s.element)).toEqual(["#connection-open"]);
     expect(E.guideStepsForTour("camera-path", () => true).length).toBe(E.GUIDE_TOURS["camera-path"].steps.length);
     const unknown = "nope" as E.GuideTourId;
     expect(E.guideStepsForTour(unknown, () => true)).toEqual([...E.GUIDE_STEPS]);

@@ -1,0 +1,203 @@
+/// <reference lib="dom" />
+/// <reference lib="dom.iterable" />
+/**
+ * Optional browser smoke test. Serves the production assets with the
+ * mod's CSP and stubs only the API and the external viewer over loopback.
+ * Run after bun run build:web, with Playwright Chromium installed.
+ */
+import assert from "node:assert/strict";
+import { mkdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { chromium, type Page } from "playwright";
+
+const root = new URL("..", import.meta.url).pathname;
+const dist = path.join(root, "web/dist");
+const outDir = process.env.LIVECAM_SCREENSHOTS;
+const image = process.env.LIVECAM_DEMO_STILL;
+const csp = (await readFile(path.join(root, "src/http.rs"), "utf8"))
+  .match(/PANEL_CONTENT_SECURITY_POLICY: &str = "([^"]+)"/)?.[1]?.replace(/\\\s+/g, " ");
+assert(csp, "the Rust panel CSP could not be read");
+assert(!csp.includes("unsafe-inline"));
+const commands: Array<{ route: string; authorization: string | null; body: unknown }> = [];
+let active = false;
+let denyConnection = false;
+const actors = [
+  { name: "Camera", spectator: true, position: [100, 82, -152], rotation: [34, 9] },
+  { name: "Builder", game_mode: "creative", position: [122, 67, -172], rotation: [90, 0] },
+];
+const status = () => ({
+  ok: true, server_active: true, tick: 420, current_tick_rate: 80, camera_player: "Camera", players: actors,
+  active_path: active ? { player: "Camera", elapsed_ticks: 72, duration_ticks: 160, progress: 0.45 } : null,
+});
+let viewerRequests = 0;
+const viewer = Bun.serve({
+  hostname: "127.0.0.1", port: 0,
+  fetch(req) {
+    if (new URL(req.url).pathname === "/still" && image) return new Response(Bun.file(image));
+    viewerRequests++;
+    return new Response(`<!doctype html><html lang="en"><head><title>Viewer fixture</title><style>
+      html,body{margin:0;background:#11141a;color:#fff;font:12px system-ui;height:100%}
+      img{width:100%;height:100%;object-fit:contain;display:block}strong{position:absolute;bottom:12px;left:14px;background:#14171d;padding:5px 8px;border:1px solid #48505a;border-radius:4px;letter-spacing:.06em}
+      </style></head><body>${image ? '<img src="/still" alt="Static Horizon sample scene">' : ''}<strong>VIEWER FIXTURE · NOT LIVE</strong></body></html>`,
+      { headers: { "Content-Type": "text/html; charset=utf-8" } });
+  },
+});
+const server = Bun.serve({
+  hostname: "127.0.0.1", port: 0,
+  async fetch(req) {
+    const route = new URL(req.url).pathname;
+    if (route === "/") return new Response(Bun.file(path.join(dist, "index.html")), { headers: {
+      "Content-Security-Policy": csp, "X-Frame-Options": "DENY", "Content-Type": "text/html; charset=utf-8",
+    } });
+    if (route === "/assets/app.css" || route === "/assets/app.js") return new Response(Bun.file(path.join(dist, route.slice(1))));
+    if (req.method === "GET" && route === "/v1/status") {
+      return denyConnection || req.headers.get("Authorization") !== "Bearer fixture-token"
+        ? Response.json({ error: "unauthorized" }, { status: 401 })
+        : Response.json(status());
+    }
+    if (req.method === "GET" && route === "/v1/players") return Response.json({ players: actors });
+    if (req.method === "POST" && route.startsWith("/v1/")) {
+      commands.push({ route, authorization: req.headers.get("Authorization"), body: await req.json() });
+      if (route === "/v1/camera/path") active = true;
+      if (route === "/v1/camera/stop") active = false;
+      return Response.json({ ok: true });
+    }
+    return new Response(null, { status: route === "/favicon.ico" ? 204 : 404 });
+  },
+});
+
+async function noPageOverflow(page: Page) {
+  const overflow = await page.evaluate(() => {
+    if (document.documentElement.scrollWidth <= window.innerWidth) return [];
+    return [...document.querySelectorAll("body *")]
+      .filter(el => !el.closest(".timeline-scroll") && el.getBoundingClientRect().right > window.innerWidth + 1)
+      .map(el => `${el.tagName}#${el.id}.${el.getAttribute("class") ?? ""} (${Math.round(el.getBoundingClientRect().right)}px)`)
+      .slice(0, 12);
+  });
+  assert.equal(overflow.length, 0, `Unexpected horizontal page overflow at ${page.viewportSize()?.width}px: ${overflow.join(", ")}`);
+}
+async function capture(page: Page, name: string, fullPage = false) {
+  if (!outDir) return;
+  await page.screenshot({ path: path.join(outDir, name), fullPage, animations: "disabled" });
+}
+
+const errors: string[] = [];
+const browser = await chromium.launch({ headless: true });
+try {
+  if (outDir) await mkdir(outDir, { recursive: true });
+  const page = await browser.newPage({ viewport: { width: 1512, height: 900 }, acceptDownloads: true });
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => { if (m.text().includes("Content Security Policy")) errors.push(m.text()); });
+  await page.goto(`http://127.0.0.1:${server.port}/`);
+  await page.getByRole("heading", { name: "LiveCam Studio" }).waitFor();
+  assert(await page.locator("#path-send").isDisabled());
+  assert(!await page.locator("#token").isVisible());
+  assert(!await page.locator("#viewer-url").isVisible());
+  await noPageOverflow(page);
+  await capture(page, "livecam-studio-empty.png");
+
+  await page.locator("#connection-open").click();
+  await page.locator("#token").fill("fixture-token");
+  await page.getByRole("button", { name: "Connect / refresh" }).click();
+  await page.getByText("Server online", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Connect viewer", exact: true }).click();
+  await page.locator("#viewer-url").fill(`http://127.0.0.1:${viewer.port}/viewer`);
+  await page.locator("#viewer-save").click();
+  await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
+  assert(viewerRequests > 0);
+  await page.getByRole("button", { name: "Hide preview", exact: true }).click();
+  await page.getByRole("heading", { name: "Preview hidden" }).waitFor();
+  await page.getByRole("button", { name: "Show preview", exact: true }).last().click();
+  await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
+
+  for (const [name, x] of [["Ridge wide", "100"], ["Village pass", "118"], ["Final reveal", "142"]]) {
+    await page.locator("#key-name").fill(name!);
+    await page.locator("#x").fill(x!);
+    await page.locator("#path-add-current").click();
+  }
+  assert.equal(await page.locator("#keyframes-list button").count(), 3);
+  await page.getByRole("button", { name: /Select keyframe 2: Village pass/ }).click();
+  assert.equal(await page.locator("#x").inputValue(), "118");
+  assert.equal(commands.length, 0, "selecting does not teleport");
+  await page.locator("#x").fill("122");
+  await page.getByRole("button", { name: "Update key" }).click();
+  await page.getByRole("button", { name: "Move selected key later" }).click();
+  assert.match(await page.locator("[data-keyframe-index='2']").getAttribute("aria-label") ?? "", /Village pass/);
+  await page.getByRole("button", { name: "Move selected key earlier" }).click();
+  await page.locator("#path-duration").fill("0");
+  assert(await page.locator("#path-send").isDisabled());
+  await page.locator("#path-duration").fill("8");
+  await page.locator("#path-send").click();
+  await page.getByText("Live · 45%", { exact: true }).waitFor();
+  assert.deepEqual(commands[0], {
+    route: "/v1/camera/path", authorization: "Bearer fixture-token",
+    body: { duration_ms: 8000, points: [[100,80,0,0,0],[122,80,0,0,0],[142,80,0,0,0]] },
+  });
+  await page.getByText("Est. 2.0 s in game").waitFor();
+  await page.getByRole("button", { name: "Stop camera path", exact: true }).click();
+  await page.getByText("Live · 45%", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(commands[1]?.route, "/v1/camera/stop");
+
+  await page.locator("#workspace-export").click();
+  await page.locator("#export-generate").click();
+  const json = JSON.parse(await page.locator("#export-out").inputValue());
+  assert.equal(json.keyframes[1].x, 122);
+  assert(!JSON.stringify(json).includes("fixture-token"));
+  const download = page.waitForEvent("download");
+  await page.locator("#export-download").click();
+  assert.equal((await download).suggestedFilename(), "livecam-scouting.json");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator(":focus").getAttribute("id"), "workspace-export");
+  await page.locator("#path-clear").click();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal(await page.locator("#keyframes-list button").count(), 3);
+  await page.getByRole("button", { name: "Delete selected key" }).click();
+  assert.equal(await page.locator("#keyframes-list button").count(), 2);
+  assert.equal(await page.locator("#x").inputValue(), "142", "deletion loads the newly selected pose");
+  await page.locator("#workspace-export").click();
+  await page.locator("#import-in").fill(JSON.stringify(json));
+  await page.locator("#import-apply").click();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#x").inputValue(), "100", "import selects and loads the first pose");
+  await page.locator("[data-keyframe-index='1']").click();
+
+  const before = await page.locator("#library-rail").boundingBox();
+  await page.getByRole("button", { name: "Collapse scene library" }).click();
+  assert((await page.locator("#library-rail").boundingBox())!.width < before!.width);
+  await page.getByRole("button", { name: "Expand scene library" }).click();
+  await page.locator("#resize-left-rail").focus();
+  await page.keyboard.press("ArrowRight");
+  assert((await page.locator("#library-rail").boundingBox())!.width > before!.width);
+  await page.keyboard.press("ArrowLeft");
+  await page.getByRole("button", { name: "Editor guide", exact: true }).click();
+  await page.locator(".driver-popover").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator(".driver-popover").waitFor({ state: "hidden" });
+  await page.mouse.move(1500, 880);
+  await page.evaluate(() => { (document.activeElement as HTMLElement | null)?.blur(); });
+  await capture(page, "livecam-studio-desktop.png");
+
+  for (const [width, height, mode] of [[768, 900, "square"], [390, 844, "compact"], [320, 720, "compact"]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.locator(`[data-viewport-mode="${mode}"]`).waitFor();
+    await noPageOverflow(page);
+    const preview = await page.locator("#preview-stage").boundingBox();
+    const timeline = await page.locator("#editor-timeline").boundingBox();
+    const inspector = await page.locator("#inspector-rail").boundingBox();
+    assert(preview && timeline && inspector && preview.y < timeline.y && timeline.y < inspector.y);
+    if (width === 390) await capture(page, "livecam-studio-mobile.png", true);
+  }
+
+  assert(!await page.evaluate(() => JSON.stringify(localStorage).includes("fixture-token")));
+  denyConnection = true;
+  await page.locator("#connection-open").click();
+  await page.getByRole("button", { name: "Connect / refresh" }).click();
+  await page.getByText("Check connection", { exact: true }).waitFor({ state: "attached" });
+  assert.equal(await page.locator("#players-body").getByText("No players yet").count(), 1);
+  assert.deepEqual(errors, []);
+  console.log("Editor smoke passed: strict CSP, viewer, editing, play/stop, JSON, focus, guides and 4 viewport sizes.");
+} finally {
+  await browser.close();
+  server.stop(true);
+  viewer.stop(true);
+}

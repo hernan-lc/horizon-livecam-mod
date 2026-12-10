@@ -1,200 +1,108 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
-import { formatCompactPose, formatDurationLabel, keyCountLabel, keyframeLabel, pathPlayBlockerLabel } from "../lib/panelLogic";
-import { ICON_PATHS } from "../lib/icons";
+import { keyframeLabel, MAX_PATH_POINTS } from "../lib/panelLogic";
+import { keyFraction, rulerTicks, serverProgress, timecode, timelineDuration, wallTimeEstimate } from "../lib/pathTimeline";
 import IconButton from "./IconButton.vue";
-import EmptyState from "./ui/EmptyState.vue";
+import WorkspaceDialog from "./WorkspaceDialog.vue";
 
 const cockpit = useCockpitContext();
-const { keyframes, pathDuration, canPlayPath, effectiveSelectedKeyframeIndex } = cockpit;
-
-const playTitle = computed(() => {
-  if (canPlayPath.value) {
-    return `Send this path to the camera: ${keyCountLabel(keyframes.value.length)} over ${formatDurationLabel(pathDuration.value)}`;
-  }
-  // pathPlayBlockerLabel also covers the over-max case ("remove N excess
-  // keys"), where keysNeededToPlay alone would wrongly say "add 0 more".
-  const blocker = pathPlayBlockerLabel(keyframes.value.length) ?? "adjust the key count";
-  return `A path needs at least 2 keyframes — ${blocker} first`;
+const { keyframes, pathDuration, statusData, effectiveSelectedKeyframeIndex: selected } = cockpit;
+const clearOpen = ref(false);
+const strip = ref<HTMLElement | null>(null);
+const duration = computed(() => timelineDuration(pathDuration.value));
+const durationSeconds = computed({
+  get: () => pathDuration.value === "" ? "" : Number(pathDuration.value) / 1000,
+  set: (value: string | number) => {
+    pathDuration.value = value === "" ? "" : String(Math.round(Number(value) * 1000));
+  },
 });
+const count = computed(() => keyframes.value.length);
+const progress = computed(() => serverProgress(statusData.value?.active_path?.progress));
+const liveHead = computed(() => {
+  // Changing the draft's duration while the server plays must not imply a matching scale.
+  const activeTicks = statusData.value?.active_path?.duration_ticks;
+  return duration.value !== null && activeTicks === Math.ceil(duration.value / 50) ? progress.value : null;
+});
+const playhead = computed(() => liveHead.value ?? (selected.value >= 0 && duration.value !== null ? keyFraction(selected.value, count.value) : null));
+const ticks = computed(() => rulerTicks(duration.value ?? 0, 4));
+const wallTime = computed(() => duration.value === null ? null : wallTimeEstimate(duration.value, statusData.value?.current_tick_rate));
+const laneWidth = computed(() => Math.max(220, (count.value - 1) * 88 + 104));
 
-function yawPitch(keyframe: (typeof keyframes.value)[number]): string {
-  return `yaw ${keyframe.yaw} · pitch ${keyframe.pitch}`;
-}
+watch(selected, (i) => {
+  if (i < 0 || !strip.value) return;
+  const button = strip.value.querySelector<HTMLElement>(`[data-keyframe-index="${i}"]`);
+  if (!button) return;
+  const parent = strip.value.getBoundingClientRect();
+  const child = button.getBoundingClientRect();
+  if (child.left < parent.left) strip.value.scrollLeft += child.left - parent.left - 8;
+  else if (child.right > parent.right) strip.value.scrollLeft += child.right - parent.right + 8;
+}, { flush: "post" });
 </script>
 
 <template>
-  <section
-    id="editor-timeline"
-    aria-label="Camera timeline"
-    class="editor-timeline shrink-0 border-t border-zinc-800 bg-zinc-900"
-  >
-    <div class="flex shrink-0 flex-wrap items-center gap-2 px-3 pt-2.5">
-      <h2 class="flex items-center gap-1.5 text-[11px] font-semibold tracking-widest text-zinc-400 uppercase">
-        <svg
-          class="h-3.5 w-3.5 text-sky-400"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          aria-hidden="true"
-          focusable="false"
-        >
-          <path v-for="(d, i) in ICON_PATHS.layers" :key="i" :d="d" />
-        </svg>
-        Timeline
-        <span class="rounded-full bg-zinc-800 px-1.5 py-px font-mono text-[10px] text-zinc-300 normal-case">
-          {{ keyCountLabel(keyframes.length) }}
-        </span>
-      </h2>
-
-      <div class="ml-auto flex flex-wrap items-center gap-1.5">
-        <label class="flex items-center gap-1.5 text-xs text-zinc-400">
-          Duration
-          <input
-            id="path-duration"
-            v-model="pathDuration"
-            type="number"
-            min="1"
-            max="86400000"
-            step="1"
-            title="Total path duration in milliseconds. The server converts at a nominal 20 ticks/sec, so a higher tick rate finishes sooner in wall-clock time."
-            aria-label="Path duration in milliseconds"
-            class="w-24 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-          />
-          <span class="font-mono text-zinc-500">{{ formatDurationLabel(pathDuration) }}</span>
+  <section id="editor-timeline" class="editor-timeline" aria-label="Camera timeline">
+    <header class="timeline-toolbar">
+      <div class="timeline-heading">
+        <h2>Timeline</h2>
+        <span class="timeline-count">{{ count }} {{ count === 1 ? "key" : "keys" }}</span>
+      </div>
+      <div class="timeline-tools">
+        <label class="duration-field" title="Nominal time at 20 ticks per second">
+          <span>Duration</span>
+          <input id="path-duration" v-model="durationSeconds" type="number" min="0.001" max="86400" step="0.001" aria-label="Path duration in seconds" />
+          <span>s</span>
         </label>
-        <IconButton
-          id="path-add-current"
-          icon="diamond"
-          label="Add camera key"
-          title="Add the current inspector pose as a new keyframe at the end of the timeline (uses the key/bookmark name field)"
-          @click="cockpit.addCurrentPoseAsKeyframe"
-        />
-        <IconButton
-          id="path-send"
-          icon="play"
-          label="Play path"
-          variant="primary"
-          :disabled="!canPlayPath"
-          :title="playTitle"
-          @click="cockpit.sendPath"
-        />
-        <IconButton
-          id="path-stop"
-          icon="stop"
-          label="Stop"
-          variant="danger"
-          title="Stop the camera / running path"
-          @click="cockpit.stopCamera"
-        />
-        <IconButton
-          id="path-clear"
-          icon="trash"
-          label="Clear"
-          variant="danger"
-          title="Remove all keyframes from the timeline (does not stop a path already running — use Stop for that)"
-          @click="cockpit.clearKeyframes"
-        />
+        <IconButton id="path-add-current" icon="plus" label="Add key" size="sm" aria-label="Add camera key" :disabled="count >= MAX_PATH_POINTS" @click="cockpit.addCurrentPoseAsKeyframe" />
+        <div class="timeline-edit-actions" aria-label="Selected key actions">
+          <IconButton icon="chevronLeft" size="sm" variant="ghost" aria-label="Move selected key earlier" :disabled="selected <= 0" @click="cockpit.moveKeyframe(selected, -1)" />
+          <IconButton icon="chevronRight" size="sm" variant="ghost" aria-label="Move selected key later" :disabled="selected < 0 || selected >= count - 1" @click="cockpit.moveKeyframe(selected, 1)" />
+          <IconButton icon="trash" size="sm" variant="ghost" aria-label="Delete selected key" :disabled="selected < 0" @click="cockpit.deleteKeyframe(selected)" />
+          <IconButton id="path-clear" icon="x" size="sm" variant="ghost" aria-label="Clear timeline" :disabled="!count" @click="clearOpen = true" />
+        </div>
+      </div>
+    </header>
+
+    <div class="timeline-content">
+      <div class="timeline-track-label" aria-hidden="true"><span>01</span><strong>Camera</strong></div>
+      <div ref="strip" class="timeline-scroll">
+        <div class="timeline-track" :style="{ minWidth: `${laneWidth}px` }">
+          <div class="timeline-ruler" aria-hidden="true">
+            <span v-for="tick in ticks" :key="tick.fraction" class="ruler-tick" :style="{ left: `${tick.fraction * 100}%` }">{{ duration !== null ? tick.label : "—" }}</span>
+          </div>
+          <div class="timeline-lane">
+            <p v-if="count === 0" class="timeline-empty">Add two camera keys to build a path.</p>
+            <div v-if="playhead !== null" class="timeline-marker" :class="{ 'is-live': liveHead !== null }" :style="{ left: `${playhead * 100}%` }" aria-hidden="true" />
+            <ol id="keyframes-list" class="timeline-key-list" aria-label="Camera keyframes in playback order">
+              <li v-for="(keyframe, index) in keyframes" :key="index" :style="{ left: `${keyFraction(index, count) * 100}%` }">
+                <button
+                  type="button"
+                  class="timeline-key"
+                  :class="{ 'is-selected': index === selected }"
+                  :data-keyframe-index="index"
+                  :aria-label="`Select keyframe ${index + 1}: ${keyframeLabel(keyframe, index)}`"
+                  :aria-current="index === selected ? 'true' : undefined"
+                  :title="`${keyframeLabel(keyframe, index)} · ${duration === null ? 'Invalid duration' : timecode(keyFraction(index, count) * duration)}`"
+                  @click="cockpit.selectKeyframe(index)"
+                >
+                  <span class="key-diamond" aria-hidden="true"></span>
+                  <span class="key-label">{{ keyframeLabel(keyframe, index) }}</span>
+                </button>
+              </li>
+            </ol>
+          </div>
+        </div>
       </div>
     </div>
-
-    <div class="timeline-scroll overflow-x-auto px-3 pt-2.5 pb-2">
-      <ol id="keyframes-list" class="flex min-w-max items-stretch gap-2" aria-label="Camera keyframes in playback order">
-        <li v-if="keyframes.length === 0" class="w-full min-w-64">
-          <EmptyState
-            compact
-            icon="diamond"
-            title="No camera keys yet"
-            description="Frame a pose, then add a camera key."
-          />
-        </li>
-        <template v-for="(keyframe, index) in keyframes" :key="index">
-          <li
-            class="w-44 shrink-0 rounded-lg border bg-zinc-950 transition-colors"
-            :class="
-              index === effectiveSelectedKeyframeIndex
-                ? 'border-sky-500 ring-1 ring-sky-500/60'
-                : 'border-zinc-700 hover:border-zinc-500'
-            "
-          >
-            <button
-              type="button"
-              class="block w-full rounded-t-lg px-2.5 pt-2 pb-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-inset"
-              :title="`Load keyframe #${index + 1} “${keyframeLabel(keyframe, index)}” into the inspector pose`"
-              :aria-label="`Load keyframe ${index + 1}, ${keyframeLabel(keyframe, index)}, into the inspector`"
-              :aria-current="index === effectiveSelectedKeyframeIndex ? 'true' : undefined"
-              @click="cockpit.selectKeyframe(index)"
-            >
-              <span class="flex items-baseline gap-1.5">
-                <span
-                  class="font-mono text-[10px] font-bold"
-                  :class="index === effectiveSelectedKeyframeIndex ? 'text-sky-300' : 'text-zinc-500'"
-                  >#{{ index + 1 }}</span
-                >
-                <span class="truncate text-xs font-semibold text-zinc-100">{{
-                  keyframeLabel(keyframe, index)
-                }}</span>
-              </span>
-              <span class="mt-0.5 block truncate font-mono text-[11px] text-zinc-400">{{
-                formatCompactPose(keyframe)
-              }}</span>
-              <span class="block truncate font-mono text-[10px] text-zinc-600">{{ yawPitch(keyframe) }}</span>
-            </button>
-            <div class="flex items-center gap-1 px-2 pb-2">
-              <IconButton
-                icon="eye"
-                size="sm"
-                :title="`Load key #${index + 1} into the inspector`"
-                :aria-label="`Load keyframe ${index + 1} into the inspector`"
-                @click="cockpit.selectKeyframe(index)"
-              />
-              <IconButton
-                icon="chevronLeft"
-                size="sm"
-                title="Move this key earlier in the path"
-                :aria-label="`Move keyframe ${index + 1} earlier`"
-                :disabled="index === 0"
-                @click="cockpit.moveKeyframe(index, -1)"
-              />
-              <IconButton
-                icon="chevronRight"
-                size="sm"
-                title="Move this key later in the path"
-                :aria-label="`Move keyframe ${index + 1} later`"
-                :disabled="index === keyframes.length - 1"
-                @click="cockpit.moveKeyframe(index, 1)"
-              />
-              <span class="flex-1"></span>
-              <IconButton
-                icon="trash"
-                size="sm"
-                variant="danger"
-                :title="`Delete keyframe #${index + 1} “${keyframeLabel(keyframe, index)}”`"
-                :aria-label="`Delete keyframe ${index + 1}`"
-                @click="cockpit.deleteKeyframe(index)"
-              />
-            </div>
-          </li>
-          <li v-if="index < keyframes.length - 1" class="flex shrink-0 items-center text-zinc-600" aria-hidden="true">
-            <svg
-              class="h-4 w-4"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              focusable="false"
-            >
-              <path v-for="(d, i) in ICON_PATHS.chevronRight" :key="i" :d="d" />
-            </svg>
-          </li>
-        </template>
-      </ol>
+    <div class="timeline-meta">
+      <span v-if="progress !== null" class="text-emerald-300">Live · {{ Math.round(progress * 100) }}%</span>
+      <span v-else>Equal spacing · nominal time</span>
+      <span v-if="wallTime !== null" :title="`Estimated wall-clock time at ${statusData?.current_tick_rate} ticks per second`">Est. {{ (wallTime / 1000).toFixed(wallTime < 10000 ? 1 : 0) }} s in game</span>
     </div>
+    <WorkspaceDialog v-model="clearOpen" title="Clear camera keys?" title-id="clear-timeline-title">
+      <p class="mb-4 text-sm text-zinc-300">This removes every key in the editor. It does not stop a path already running.</p>
+      <button type="button" class="workspace-button" @click="clearOpen = false">Cancel</button>
+      <button type="button" class="workspace-button ml-2 border-red-800 text-red-200" @click="cockpit.clearKeyframes(); clearOpen = false">Clear keys</button>
+    </WorkspaceDialog>
   </section>
 </template>

@@ -1,142 +1,46 @@
 <script setup lang="ts">
-import { computed } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
-import { formatCompactPose, formatDurationLabel, keyCountLabel, keyframeLabel, pathPlayBlockerLabel, pathPlayStatusLabel } from "../lib/panelLogic";
+import { keyframeLabel } from "../lib/panelLogic";
 import IconButton from "./IconButton.vue";
 import PanelSection from "./PanelSection.vue";
 import PoseFields from "./PoseFields.vue";
-import FormField from "./ui/FormField.vue";
-import StatusPill from "./ui/StatusPill.vue";
 
 const cockpit = useCockpitContext();
-const { pose, chunkRadius, tickRate, bookmarkName, keyframes, pathDuration, canPlayPath, selectedKeyframe, effectiveSelectedKeyframeIndex } =
-  cockpit;
-
-const playTitle = computed(() => {
-  if (canPlayPath.value) {
-    return `Play the automatic camera path: ${keyCountLabel(keyframes.value.length)} over ${formatDurationLabel(pathDuration.value)}`;
-  }
-  // pathPlayBlockerLabel also covers the over-max case ("remove N excess
-  // keys"), where keysNeededToPlay alone would wrongly say "add 0 more".
-  const blocker = pathPlayBlockerLabel(keyframes.value.length) ?? "adjust the key count";
-  return `Automatic path needs at least 2 keys — the timeline (bottom) currently has ${keyCountLabel(keyframes.value.length)} (${blocker})`;
-});
-// Capitalized shared status ("Ready to play" / "Add 1 more key to play" /
-// "Too many keys to play") so the pill is accurate even over the max.
-const readinessLabel = computed(() => {
-  const label = pathPlayStatusLabel(keyframes.value.length);
-  return label.charAt(0).toUpperCase() + label.slice(1);
-});
+const { pose, chunkRadius, tickRate, keyframeName, selectedKeyframe, effectiveSelectedKeyframeIndex } = cockpit;
 </script>
 
 <template>
   <div class="bg-zinc-950">
-    <!-- Core manual controls first: pose + Teleport/Stop. -->
-    <PanelSection
-      title="Manual camera"
-      icon="camera"
-      section-id="manual-camera"
-      hint="Manual pose — always available alongside automatic below. Blank yaw/pitch on teleport keeps current rotation."
-    >
-      <PoseFields :pose="pose" />
-      <div class="mt-2.5 flex flex-wrap gap-1.5">
-        <IconButton
-          icon="teleport"
-          label="Teleport"
-          variant="primary"
-          title="Teleport the camera player to this exact pose (blank yaw/pitch keeps the current rotation)"
-          @click="cockpit.teleport"
-        />
-        <IconButton
-          icon="stop"
-          label="Stop"
-          variant="danger"
-          title="Stop the camera / any running path"
-          @click="cockpit.stopCamera"
-        />
-      </div>
-
-      <p
-        v-if="selectedKeyframe"
-        class="mt-2 truncate text-[11px] text-sky-300"
-        :title="`${keyframeLabel(selectedKeyframe, effectiveSelectedKeyframeIndex)} — ${formatCompactPose(selectedKeyframe)}`"
-      >
-        Selected key #{{ effectiveSelectedKeyframeIndex + 1 }} · {{ keyframeLabel(selectedKeyframe, effectiveSelectedKeyframeIndex) }} ·
-        <span class="font-mono">{{ formatCompactPose(selectedKeyframe) }}</span>
+    <PanelSection title="Camera pose" icon="camera" section-id="manual-camera">
+      <p v-if="selectedKeyframe" class="inspector-selection">
+        <span>KEY {{ effectiveSelectedKeyframeIndex + 1 }}</span>
+        <strong class="truncate">{{ keyframeLabel(selectedKeyframe, effectiveSelectedKeyframeIndex) }}</strong>
       </p>
+      <label for="key-name" class="workspace-field mb-3">Key name
+        <input id="key-name" v-model="keyframeName" placeholder="Untitled key" />
+      </label>
+      <PoseFields :pose="pose" />
+      <div class="mt-3 grid gap-2">
+        <button type="button" class="workspace-button workspace-button-primary" :disabled="!selectedKeyframe" @click="cockpit.updateSelectedKeyframe()">Update key</button>
+        <button id="teleport" type="button" class="workspace-button" @click="cockpit.teleport()">Apply pose to camera</button>
+      </div>
     </PanelSection>
 
-    <!-- Core automatic controls second, before any advanced server
-         details, so path/timelapse actions stay visible in a normal
-         desktop viewport without scrolling the rail. -->
-    <PanelSection
-      title="Automatic · Path & timelapse"
-      icon="layers"
-      section-id="automatic-path"
-      hint="Path/timelapse from timeline keys; manual stays available above."
-    >
-      <p class="mb-2 flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-400">
-        <StatusPill :label="keyCountLabel(keyframes.length)" tone="muted" :dot="false" />
-        <StatusPill :label="formatDurationLabel(pathDuration)" tone="muted" :dot="false" />
-        <StatusPill :label="readinessLabel" :tone="canPlayPath ? 'ok' : 'warn'" :dot="false" />
-      </p>
-
-      <FormField
-        label="Key / bookmark name"
-        for-id="key-name"
-        class="mb-2"
-        hint="Optional name stamped on the next camera key you add. Same name field as the bookmark name in the scene library."
-      >
-        <input
-          id="key-name"
-          v-model="bookmarkName"
-          type="text"
-          placeholder="Optional name for the next key (e.g. dawn wide)"
-          title="Optional name stamped on the next camera key you add. Same name field as the bookmark name in the scene library."
-          aria-label="Optional name for the next camera keyframe or bookmark"
-          class="w-full rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-sm text-zinc-100 placeholder:text-zinc-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 sm:py-1.5"
-        />
-      </FormField>
-
+    <PanelSection title="Timelapse" icon="zap" section-id="studio-timelapse" default-collapsed>
       <div class="flex flex-wrap gap-1.5">
-        <IconButton
-          icon="diamond"
-          label="Add key"
-          title="Add the manual pose above as a camera keyframe on the timeline"
-          @click="cockpit.addCurrentPoseAsKeyframe"
-        />
-        <IconButton
-          icon="play"
-          label="Play path"
-          variant="primary"
-          :disabled="!canPlayPath"
-          :title="playTitle"
-          @click="cockpit.sendPath"
-        />
-        <IconButton
-          icon="zap"
-          label="Timelapse start"
-          title="Start timelapse from the manual pose at the tick rate in Advanced below (recording still happens in your viewer/browser)"
-          @click="cockpit.timelapseStart"
-        />
-        <IconButton
-          icon="stop"
-          label="Timelapse stop"
-          variant="danger"
-          title="Stop timelapse mode"
-          @click="cockpit.timelapseStop"
-        />
+        <IconButton id="tlstart" icon="zap" label="Timelapse start" aria-label="Start timelapse" @click="cockpit.timelapseStart" />
+        <IconButton id="tlstop" icon="stop" label="Timelapse stop" aria-label="Stop timelapse" @click="cockpit.timelapseStop" />
       </div>
     </PanelSection>
 
     <!-- Advanced server controls last: the core workflows above do
          not need these, so they may require scrolling the rail. -->
     <PanelSection
-      title="Advanced · Server controls"
+      title="Server controls"
       icon="grid"
       section-id="advanced-server"
       default-collapsed
-      hint="View center, chunk area, and tick rate. Core manual/automatic actions above work without these."
+      hint="View center, chunk area, and tick rate. Optional server controls."
     >
       <div class="flex flex-wrap gap-1.5">
         <IconButton

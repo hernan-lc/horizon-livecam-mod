@@ -14,7 +14,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
 <template>
   <div class="bg-zinc-950">
     <PanelSection
-      title="Players · Live scene"
+      title="Players"
       icon="user"
       section-id="players"
       hint="Live players from /v1/status. Load, bookmark, or add a pose to the timeline."
@@ -23,7 +23,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
         <IconButton
           id="players"
           icon="refresh"
-          label="Refresh players"
+          aria-label="Refresh players"
           size="sm"
           title="Refresh the live player list from the server"
           @click="cockpit.refreshPlayers"
@@ -33,12 +33,13 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
             id="auto-refresh"
             v-model="autoRefresh"
             type="checkbox"
+            role="switch"
             title="Automatically refresh status and players on an interval"
-            class="h-3.5 w-3.5 accent-sky-500"
+            class="workspace-switch"
           />
           Auto-refresh
         </label>
-        <label class="inline-flex items-center gap-1 text-xs text-zinc-400">
+        <label v-if="autoRefresh" class="inline-flex items-center gap-1 text-xs text-zinc-400">
           every
           <input
             id="auto-interval"
@@ -54,7 +55,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
           s
         </label>
       </ActionGroup>
-      <p id="status-summary" class="mt-2 wrap-anywhere font-mono text-[11px] leading-relaxed text-zinc-400" :title="statusSummary">
+      <p id="status-summary" class="sr-only" :title="statusSummary">
         {{ statusSummary }}
       </p>
 
@@ -70,7 +71,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
         <li
           v-for="(row, index) in playerRows"
           :key="index"
-          class="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-2"
+          class="workspace-library-row"
         >
           <div class="flex items-center gap-2">
             <span class="min-w-0 flex-1 truncate text-sm font-medium text-zinc-100">{{ row.player.name || "Player" }}</span>
@@ -109,7 +110,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
     </PanelSection>
 
     <PanelSection
-      title="Bookmarks · Saved poses"
+      title="Bookmarks"
       icon="bookmark"
       section-id="bookmarks"
       hint="Non-secret poses kept only in this browser. Saving with an existing name overwrites it (that is Edit)."
@@ -146,7 +147,7 @@ const { bookmarkName, bookmarks, autoRefresh, autoInterval, statusSummary, playe
         <li
           v-for="bookmark in bookmarks"
           :key="bookmark.name"
-          class="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-2"
+          class="workspace-library-row"
         >
           <div class="flex items-baseline gap-2">
             <span class="min-w-0 flex-1 truncate text-sm font-medium text-zinc-100">{{ bookmark.name }}</span>

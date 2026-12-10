@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { useCockpitContext } from "../composables/useCockpit";
 import IconButton from "./IconButton.vue";
-import PanelSection from "./PanelSection.vue";
 import ActionGroup from "./ui/ActionGroup.vue";
 
 const cockpit = useCockpitContext();
@@ -11,13 +10,8 @@ const areaClass =
 </script>
 
 <template>
-  <PanelSection
-    title="Share · Export / import"
-    icon="download"
-    section-id="share-export"
-    default-collapsed
-    hint="Scouting JSON (bookmarks, keys, path points). Never includes a token; import never imports one."
-  >
+  <div>
+    <p class="mb-3 text-xs text-zinc-400">Camera keys and bookmarks only. No video or credentials.</p>
     <ActionGroup compact label="Export actions">
       <IconButton
         id="export-generate"
@@ -75,5 +69,5 @@ const areaClass =
         @click="cockpit.importExport"
       />
     </div>
-  </PanelSection>
+  </div>
 </template>
