@@ -13,7 +13,11 @@ server mod moves the camera but doesn't record or encode video.
 A slow move past the lookout, followed by an aerial reveal of the village.
 Captured in Horizon's native client. **10 seconds · 720p · 24 fps · no audio.**
 
-<!-- Lookout video link -->
+https://github.com/user-attachments/assets/a24893d9-df88-4d97-b722-6e0c6b96ce25
+
+[![Opening frame: a diamond-armored stand and a creeper at the lookout above a village](docs/media/lookout.webp)](https://github.com/user-attachments/assets/a24893d9-df88-4d97-b722-6e0c6b96ce25)
+
+[Watch or download the MP4](https://github.com/user-attachments/assets/a24893d9-df88-4d97-b722-6e0c6b96ce25)
 
 [Demo notes and both editable camera paths](docs/demo-lookout.md)
 
