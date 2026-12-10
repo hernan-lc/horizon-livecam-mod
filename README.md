@@ -19,13 +19,19 @@ https://github.com/user-attachments/assets/a24893d9-df88-4d97-b722-6e0c6b96ce25
 
 ## From the editor
 
-Create three keyframes, play the route, and download the take without leaving
-Studio. This walkthrough uses a local bridge to a real Horizon single-player
-world; it is not a dedicated-server compatibility test.
+Import the original lookout and village paths, play them as one sequence,
+and record the preview without leaving Studio. The walkthrough uses a
+real Horizon single-player world over a loopback test bridge, not a
+dedicated-server compatibility test.
 
-https://github.com/user-attachments/assets/4c966025-9719-46b4-ac6c-7cf68ed9ca60
+https://github.com/user-attachments/assets/7a4357a1-fbbf-4867-9891-f991818be8ec
 
-The game-only output is separate from the walkthrough shown above.
+## Recorded from Studio
+
+Both shots in one browser recording. The preview's original idle lead-in
+was trimmed for this demo.
+
+https://github.com/user-attachments/assets/9db010f8-23ca-4de7-9f76-9d6bb8aa367c
 
 ## Quick start
 
