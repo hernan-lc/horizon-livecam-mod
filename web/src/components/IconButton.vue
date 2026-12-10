@@ -67,7 +67,7 @@ const sizeClass = computed(() =>
     :aria-label="accessibleName || undefined"
     :disabled="disabled"
     :class="[
-      'group relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border font-medium shadow-sm transition-colors',
+      'group relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border font-medium transition-colors',
       'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950',
       'disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-zinc-800',
       variantClass,
@@ -95,7 +95,7 @@ const sizeClass = computed(() =>
     <span
       v-if="tooltipVisible && tooltipText"
       aria-hidden="true"
-      class="pointer-events-none fixed z-50 rounded-md border border-zinc-600 bg-zinc-900 px-2 py-1 text-center text-xs font-normal whitespace-normal text-zinc-100 opacity-100 shadow-xl"
+      class="pointer-events-none fixed z-50 rounded-md border border-zinc-600 bg-zinc-900 px-2 py-1 text-center text-xs font-normal whitespace-normal text-zinc-100 opacity-100"
       :style="tooltipStyle"
       >{{ tooltipText }}</span
     >

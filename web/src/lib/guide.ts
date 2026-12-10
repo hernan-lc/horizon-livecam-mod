@@ -21,6 +21,7 @@ function elementPresentAndVisible(selector: string): boolean {
   if (typeof document === "undefined") return false;
   const el = document.querySelector(selector);
   if (!el) return false;
+  if (el.closest("dialog:not([open])")) return false;
   const rect = el.getBoundingClientRect();
   return rect.width > 0 && rect.height > 0;
 }

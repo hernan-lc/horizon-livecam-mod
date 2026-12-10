@@ -16,13 +16,13 @@ export const LAYOUT_KEY = "livecam.layout.v1";
 
 export const LEFT_RAIL_MIN = 180;
 export const LEFT_RAIL_MAX = 520;
-export const LEFT_RAIL_DEFAULT = 290;
+export const LEFT_RAIL_DEFAULT = 226;
 export const RIGHT_RAIL_MIN = 240;
 export const RIGHT_RAIL_MAX = 560;
-export const RIGHT_RAIL_DEFAULT = 330;
-export const TIMELINE_MIN = 96;
+export const RIGHT_RAIL_DEFAULT = 282;
+export const TIMELINE_MIN = 156;
 export const TIMELINE_MAX = 420;
-export const TIMELINE_DEFAULT = 190;
+export const TIMELINE_DEFAULT = 214;
 /** Collapsed rails shrink to an icon strip instead of disappearing. */
 export const RAIL_COLLAPSED_WIDTH = 44;
 /** Keyboard resize step for the splitter handles (Shift = x3). */
@@ -313,13 +313,13 @@ export const GUIDE_STEPS: readonly GuideStepInfo[] = [
   {
     element: "#preview-stage",
     title: "Preview",
-    description: "External viewer renders the video. The chips verify server, camera body, and viewer embed.",
+    description: "External viewer renders the video. Use Viewer settings to connect it.",
     side: "bottom",
   },
   {
     element: "#transport-bar",
     title: "Transport",
-    description: "Teleport, play the path, stop, add a key, timelapse, and verify — all on the server.",
+    description: "Step between camera keys or play the path on the server.",
     side: "top",
   },
   {
@@ -337,17 +337,17 @@ export const GUIDE_STEPS: readonly GuideStepInfo[] = [
   {
     element: "#inspector-rail",
     title: "Inspector",
-    description: "Manual pose on top, automatic path & timelapse below it. Advanced server controls start collapsed.",
+    description: "Edit the selected key or pose. Timelapse and server controls stay below.",
     side: "left",
   },
   {
-    element: "#token",
+    element: "#connection-open",
     title: "Token & player",
     description: "Token is session-only — never stored or exported. Player defaults to the server camera.",
     side: "bottom",
   },
   {
-    element: "#viewer-url",
+    element: "#viewer-settings",
     title: "Viewer URL",
     description: "Optional saved viewer URL for the embedded preview; this page never renders video itself.",
     side: "top",
@@ -397,7 +397,7 @@ export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
     description: "Token, verification strip, viewer URL, and the Help Center builder.",
     steps: [
       {
-        element: "#token",
+        element: "#connection-open",
         title: "Token & player",
         description: "Paste the session token first; a blank player uses the server camera. Nothing is stored.",
         side: "bottom",
@@ -405,7 +405,7 @@ export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
       {
         element: "#preview-stage",
         title: "Preview status",
-        description: "Chips verify server and camera. “Viewer ready” only means the iframe loaded — not pixels.",
+        description: "The external viewer is independent of the camera controls. An iframe load does not verify rendered video.",
         side: "bottom",
       },
       {
@@ -415,7 +415,7 @@ export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
         side: "bottom",
       },
       {
-        element: "#viewer-url",
+        element: "#viewer-settings",
         title: "Viewer URL",
         description: "The saved non-secret viewer address. Apply an autoplay URL from Help to fill this in.",
         side: "top",
@@ -446,7 +446,7 @@ export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
         side: "top",
       },
       {
-        element: "#transport-add-key",
+        element: "#path-add-current",
         title: "Add key",
         description: "Adds the current pose to the timeline. A playable path needs at least two keys.",
         side: "top",
@@ -454,7 +454,7 @@ export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
       {
         element: "#editor-timeline",
         title: "Timeline",
-        description: "Keys play in order. Click a card to reload it; reorder or delete from the card buttons.",
+        description: "Select a diamond to edit the key; reorder or delete with the timeline controls.",
         side: "bottom",
       },
       {
@@ -464,7 +464,7 @@ export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
         side: "bottom",
       },
       {
-        element: "#transport-play-path",
+        element: "#path-send",
         title: "Play & stop",
         description: "Play sends the path to the server; Stop halts it and clears the view center.",
         side: "top",
@@ -483,15 +483,15 @@ export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
         side: "left",
       },
       {
-        element: "#tlstart",
+        element: "#section-studio-timelapse-toggle",
         title: "Start timelapse",
         description: "Sets spectator mode, tick rate, and pose/path on the server only. It renders no video.",
         side: "top",
       },
       {
-        element: "#transport-bar",
-        title: "Transport",
-        description: "Stop the timelapse here to reset the tick rate to 20; Refresh re-reads server status.",
+        element: "#section-studio-timelapse-toggle",
+        title: "Stop timelapse",
+        description: "Use Timelapse → Stop in the inspector to restore the normal tick rate.",
         side: "top",
       },
       {

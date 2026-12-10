@@ -267,6 +267,9 @@ bun run build:web
 bun test
 bun run typecheck
 bun run tools/generate_control_panel_inlined.ts --check
+# Optional Chromium smoke test using a loopback API/viewer fixture:
+bunx playwright install chromium
+bun run tools/check_editor_workspace.ts
 ```
 
 ## Quick start
@@ -309,90 +312,39 @@ All `/v1/*` endpoints require `Authorization: Bearer <token>`.
 
 ## Scouting cockpit panel (`GET /`)
 
-Open `http://127.0.0.1:8765/` in a local browser while the server runs. It is
-a Vite + Vue 3 + Tailwind single-page editor workspace served by the mod
-at `/` (plus `/assets/app.js` and `/assets/app.css`) — **the mod server
-does not render video**; rendering remains the external Horizon
-Web/native viewer's job. Paste the `livecam-server.toml` token into the
-header token field per session (kept only in page memory — never
-`localStorage`, cookies, or exports), optionally set the player name, and:
+Open `http://127.0.0.1:8765/` while the server is running. In **Connection**,
+paste the session token from `livecam-server.toml` and optionally pick the
+camera player. The token stays in page memory, never local storage or JSON.
 
-- **Preview stage (center, first):** a compact verification strip
-  (server power-style status chip, camera-body presence, viewer
-  embedded/hidden/no-URL chip, and a *Verify* button that re-reads
-  `/v1/status` and reloads the frame — verification only; this page
-  cannot power the server on, and video rendering stays external).
-  Optionally paste your Horizon Web/native viewer URL (stored locally,
-  non-secret; http/https only, blank allowed) and *Save*, *Open in new
-  tab* (`noopener,noreferrer`; reported as *requested*, since a severed
-  opener makes `window.open` return null even on success), or
-  *Show/Hide* the embedded iframe (a saved URL shows by default; the
-  `load` event drives the viewer chip). That external viewer does all
-  rendering — if framing/mixed-content rules block the iframe, use the
-  new-tab button beside this editor. The iframe carries
-  `allow="cross-origin-isolated"` (harmless for non-isolated viewers;
-  helps compatible isolated embeds) and stays `no-referrer`. The header
-  **Help** button opens the Help Center drawer (hidden until requested)
-  with the render checklist and an autoplay URL builder — see
-  *Feedback & help* below for exactly when Minecraft can appear.
-- **Transport bar (under the preview):** Teleport, Play path, Stop, Add
-  key, Timelapse start/stop, and Refresh, plus a key-count/duration/
-  readiness summary that accurately pluralizes how many keys are still
-  needed to play.
-- **Keyframe timeline (bottom):** keyframe cards in playback order
-  (click one to load it into the inspector; reorder, delete, *Clear*),
-  `duration_ms` with its human label, and *Add camera key* / *Play path*
-  (`POST /v1/camera/path`, at least 2 keys) / *Stop*. Keyframes persist
-  in this browser's `localStorage` only; the duration is nominal-tick
-  based (see [Paths](#architecture)).
-- **Scene library (left rail):** live players (`/v1/status` +
-  `/v1/players`, manual *Refresh* or *Auto-refresh* 1–60 s; status line
-  shows tick, tick rate, camera player, and active-path progress; each
-  player row can load its pose into the inspector, bookmark it, or add
-  it to the timeline), bookmarks (name + *Save current pose*, or a player
-  row; load, edit-by-overwrite, add-to-timeline, or delete — stored only
-  in this browser, non-secret), and **Share · Export/import** at the
-  bottom of the rail: *Generate/Copy/Download* produces JSON
-  (`kind: "livecam-scouting-data"`) with bookmarks, keyframes, path
-  points (`[x,y,z,yaw,pitch]`), duration, player, and viewer URL if set,
-  and *Import* restores such a payload. It is scouting data, not a full
-  shot-config file, and never contains or imports a token.
-- **Inspector (right rail):** manual and automatic controls are both
-  visible together, core actions first. *Manual camera* (`x/y/z/yaw/pitch`;
-  blank yaw/pitch on teleport keeps the current rotation; inputs are
-  validated client-side — finite numbers, pitch −90..90, server
-  coordinate limits) with Teleport/Stop, then *Automatic · Path &
-  timelapse* (key/duration/readiness chips, optional key/bookmark name,
-  Add key / Play path / Timelapse start/stop). Lower in the rail,
-  *Advanced · Server controls* (collapsed by default) holds the
-  view-center set/clear, chunk-area set/clear (radius 0–32), and
-  tick-rate fields the core actions do not need (timelapse start uses
-  that tick rate); the rail may scroll for those, but not for the core
-  manual/automatic actions.
-- **Responsive editor modes:** the shell classifies width *and* aspect
-  ratio into three modes. Compact/mobile (narrow or portrait) keeps a
-  vertically scrolling preview-first page with touch-sized icon-first
-  controls. Intermediate/square (tablet, medium windows, or near-1:1
-  aspect ratios such as 900×900) keeps the preview dominant across the
-  top and puts the scene library/inspector side-by-side beneath it.
-  Wide/desktop landscape keeps the three-column Replay-style editor with
-  collapsible/resizable rails and timeline. Resize handles are desktop
-  wide-mode only; compact/square modes never depend on desktop rail
-  chrome. Reusable `web/src/components/ui/` primitives (`FormField`,
-  `StatusPill`, `EmptyState`, `ActionGroup`) keep labels, empty states,
-  verification chips, and wrapped action rows consistent across modes.
+1. **Preview:** choose **Connect viewer** and enter your Horizon viewer URL.
+   If the browser blocks embedding, open the viewer in a new tab. The mod
+   does not render or record video; the external viewer handles that.
+2. **Build the camera path:** enter a pose in the Inspector, or add a pose
+   from **Scene library → Players / Bookmarks**. **Add key** places the
+   inspector pose on the timeline. Select, edit and update a key, or move
+   it earlier/later. Selection does not move the in-game camera;
+   **Apply pose to camera** does.
+3. **Play:** set **Duration** and use Play or Stop under the preview. The
+   server evenly spaces the keys across that duration. The timeline shows
+   confirmed progress, not video scrubbing. Duration is nominal at 20 ticks
+   per second; the editor estimates elapsed time at the server's tick rate.
+4. **Save/share:** keys and bookmarks stay in this browser. **Project JSON**
+   imports or exports them with the path duration and viewer configuration,
+   without the session token. It is not a video file.
+
+The desktop view has resizable/collapsible side panels. Tablet and mobile
+keep the preview and timeline first and stack or reflow the tools underneath.
+Timelapse and optional server controls sit below the Inspector's pose fields.
+
 - **Feedback & help:** the UI is minimalist — essential labels and
   chips only, with explanations in hover/focus tooltips (inline SVG
   icon buttons, no external assets) plus `title`/`aria-label`. Every
-  result/error is mirrored as a one-line summary in the sticky “Last
-  result” bar at the top, with full text in the collapsible output at
-  the bottom. Auto-refresh updates status silently, without moving your
-  scroll. The header *Guide* button starts an optional short
+  result/error is summarized in the footer, with the full response under
+  **Log**. Auto-refresh updates status silently, without moving your scroll. The header *Guide* button starts an optional short
   [driver.js](https://driverjs.com) tour (bundled locally into
   `app.js`/`app.css`; it positions via CSSOM styles, so the strict
   panel CSP is unchanged) covering preview, transport, timeline,
-  library, inspector, and the token/viewer inputs — hidden until
-  requested. The header **Help** button opens the **Help Center**
+  library, inspector, and the connection/viewer controls. The header **Help** button opens the **Help Center**
   slide-over (also hidden until requested) with four sections:
   a **Minecraft render checklist** (server known/on, camera body
   online, viewer URL saved/embedded — all verified live; resources
@@ -404,7 +356,7 @@ header token field per session (kept only in page memory — never
   `http://127.0.0.1:8080/`, an explicit path like `/horizon.html`
   preserved — server address default `127.0.0.1:25565`, relay default
   `ws://127.0.0.1:8081/`, camera name defaulting to the `/v1/status`
-  `camera_player` then the header player field; it emits exactly
+  `camera_player` then the Connection dialog player field; it emits exactly
   `<base>?autoplay=1&camera=1&resources=local-resources.zip&env=HORIZON_COSMETICS%3D0&relay=<encodeURIComponent(relay)>&args=<encodeURIComponent("--control --server <addr> --name <camera> --render-distance 2")>`
   with **Apply to preview** (saves + shows), **Copy URL**, and
   **Open in new tab**; builder inputs persist as non-secret

@@ -1500,9 +1500,9 @@ mod tests {
             "livecam.bookmarks.v1",
             "livecam.keyframes.v1",
             "livecam.viewerUrl.v1",
-            // Tailwind-generated utilities prove the stylesheet is the
+            // Workspace styling proves the stylesheet is the
             // built app CSS, not an empty placeholder.
-            ".sticky",
+            ".workspace-header",
         ] {
             assert!(app.contains(marker), "panel app missing marker: {marker}");
         }
@@ -1840,7 +1840,7 @@ mod tests {
             css.contains("Content-Type: text/css; charset=utf-8"),
             "{css}"
         );
-        assert!(css.contains(".sticky"), "{css}");
+        assert!(css.contains(".workspace-header"), "{css}");
         assert!(css.contains("X-Content-Type-Options: nosniff"), "{css}");
 
         let asset_wrong_method = raw("POST /assets/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
