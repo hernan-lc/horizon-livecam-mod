@@ -217,6 +217,7 @@ impl Snapshot {
 #[derive(Debug)]
 pub enum CommandAction {
     Pilot(crate::pilot::Request),
+    Operator(crate::operator::Request),
     Teleport {
         player: Option<String>,
         position: [f64; 3],

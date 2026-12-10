@@ -8,6 +8,7 @@ import { downloadBlob } from "../lib/downloadBlob";
  * (a plain ref) and in Authorization headers.
  */
 import { computed, onUnmounted, reactive, ref, watch, type InjectionKey, inject } from "vue";
+import type { MinecraftPreset } from "../lib/minecraftPresets";
 import { type CameraPoseState, parseCameraPose } from "../lib/cameraPilot";
 import { PilotError } from "./useCameraPilot";
 import { useShotSequence } from "./useShotSequence";
@@ -922,6 +923,10 @@ export function useCockpit() {
     playingRequest,
     sequence,
     cameraPilot,
+    minecraftOperator: {
+      grants: () => api.getMinecraftGrants(),
+      run: (preset: MinecraftPreset) => api.runMinecraftPreset(preset),
+    },
     updateSelectedKeyframe,
     clearKeyframes,
     generateExport: generateExportFromUi,

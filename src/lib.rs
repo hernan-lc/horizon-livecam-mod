@@ -2,6 +2,7 @@ mod config;
 mod control_panel_inlined;
 mod host_ops;
 mod http;
+mod operator;
 mod pilot;
 mod state;
 

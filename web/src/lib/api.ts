@@ -3,6 +3,7 @@
  * from the in-memory getter on every request and sent only as the
  * `Authorization: Bearer …` header — it is never persisted here.
  */
+import type { MinecraftGrants, MinecraftPreset } from "./minecraftPresets";
 import type { CameraPose, CameraPoseState } from "./cameraPilot";
 import type { PathBody, TeleportBody } from "./panelLogic";
 
@@ -96,6 +97,14 @@ export class LivecamApi {
 
   aimPilotAt(target: [number, number, number]): Promise<ApiResult<CameraPoseState>> {
     return this.request<CameraPoseState>("/v1/agent/camera/pose", { op: "aim", target });
+  }
+
+  getMinecraftGrants(): Promise<ApiResult<MinecraftGrants>> {
+    return this.request<MinecraftGrants>("/v1/operator/minecraft");
+  }
+
+  runMinecraftPreset(action: MinecraftPreset): Promise<ApiResult<{ ok: boolean }>> {
+    return this.request<{ ok: boolean }>("/v1/operator/minecraft", { action });
   }
 
   getPlayers(): Promise<ApiResult<PlayersJson>> {

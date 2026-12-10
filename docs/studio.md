@@ -145,3 +145,12 @@ Flight is for framing, not for animating an active path. Stop a path or
 timelapse before flying. Movement releases when the tab loses focus or the
 pointer is cancelled. Control rate is limited by network latency and the
 game tick rate. If an agent is also moving the same camera, take turns.
+
+
+## Viewer and Minecraft controls
+
+Use the preview toolbar to reconnect, hide/show, open in another tab, or
+enter full screen. **Minecraft controls** in the header shows only the
+presets allowed by the server. The owner must explicitly enable world
+presets or switching the camera player to spectator. See the
+[Minecraft controls and permissions guide](minecraft-controls.md).

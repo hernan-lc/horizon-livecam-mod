@@ -62,12 +62,15 @@ button:focus-visible, input:focus-visible { outline: 2px solid #a9baff; outline-
 .pilot-target input { width: 56px; min-width: 0; padding-inline: 4px; }
 .pilot-buttons button { touch-action: none; }
 @media (max-width: 420px) {
+  .workspace-header-main { flex-wrap: wrap; }
+  .studio-preview-with-pilot .preview-toolbar-actions { flex-wrap: wrap; justify-content: flex-end; }
   .studio-preview-with-pilot > .workspace-panel-bar { gap: 4px; padding-inline: 6px; }
   .preview-toolbar-actions { gap: 1px; }
   .studio-preview-with-pilot .workspace-panel-label > span { display: none; }
   .pilot-panel { max-width: calc(100% - 16px); }
 }
 .studio-preview-viewport { flex: 1; min-height: 0; display: grid; position: relative; isolation: isolate; background: #101217; }
+.fullscreen-exit { position: absolute; z-index: 5; top: 8px; right: 8px; }
 .studio-preview-viewport iframe { width: 100%; height: 100%; min-height: 0; border: 0; background: #101217; }
 .preview-placeholder { min-height: 100%; display: flex; position: relative; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 9px; padding: 20px; }
 .preview-placeholder h3 { font-weight: 650; font-size: clamp(17px, 2vw, 22px); letter-spacing: -.025em; }

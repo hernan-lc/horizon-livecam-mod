@@ -31,6 +31,9 @@ let pilotWrites: Array<typeof pilotPose> = [];
 let pilotActiveWrites = 0;
 let maxPilotWrites = 0;
 let pilotBlocked = false;
+let worldGrant = false;
+let cameraPlayerGrant = false;
+let operatorAction: string | undefined;
 const CUT_FIXTURE_MS = 420;
 const actors = [
   { name: "Camera", spectator: true, position: [100, 82, -152], rotation: [34, 9] },
@@ -62,6 +65,14 @@ const server = Bun.serve({
       "Content-Security-Policy": csp, "X-Frame-Options": "DENY", "Content-Type": "text/html; charset=utf-8",
     } });
     if (route === "/assets/app.css" || route === "/assets/app.js") return new Response(Bun.file(path.join(dist, route.slice(1))));
+    if (route === "/v1/operator/minecraft") {
+      if (req.headers.get("Authorization") !== "Bearer fixture-token") return Response.json({error:"unauthorized"}, {status:401});
+      if (req.method === "GET") return Response.json({world: worldGrant, camera_player: cameraPlayerGrant});
+      const { action } = await req.json();
+      if (action === "camera_spectator" ? !cameraPlayerGrant : !worldGrant) return Response.json({error:"disabled"}, {status:403});
+      operatorAction = action;
+      return Response.json({ok:true});
+    }
     if (route === "/v1/agent/camera/pose") {
       if (req.headers.get("Authorization") !== "Bearer fixture-token") return Response.json({error:"unauthorized"}, {status:401});
       if (req.method === "POST") {
@@ -154,6 +165,38 @@ try {
   await page.locator("#viewer-save").click();
   await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
   assert(viewerRequests > 0);
+  await page.locator("#viewer-fullscreen").click();
+  await page.getByRole("button",{name:"Exit full screen"}).waitFor();
+  assert(await page.evaluate(() => Boolean(document.fullscreenElement)));
+  await page.getByRole("button",{name:"Exit full screen"}).click();
+  await page.getByRole("button",{name:"Exit full screen"}).waitFor({state:"hidden"});
+
+  await page.locator("#minecraft-open").click();
+  await page.getByText("Minecraft presets are off.",{exact:false}).waitFor();
+  assert.equal(await page.locator("#minecraft-run").count(), 0);
+  await page.keyboard.press("Escape");
+  worldGrant = true;
+  await page.locator("#minecraft-open").click();
+  await page.getByRole("button",{name:"Sunset",exact:true}).click();
+  assert.equal(operatorAction, undefined);
+  assert.equal(await page.getByRole("button",{name:"Switch camera to spectator",exact:true}).count(), 0);
+  await page.locator("#minecraft-run").click();
+  await page.getByText("Horizon accepted the action.",{exact:true}).waitFor();
+  assert.equal(operatorAction, "sunset");
+  await capture(page, "livecam-minecraft-world-presets.png");
+  await page.keyboard.press("Escape");
+  worldGrant = false;
+  cameraPlayerGrant = true;
+  await page.locator("#minecraft-open").click();
+  await page.getByRole("button",{name:"Switch camera to spectator",exact:true}).click();
+  assert.equal(await page.getByRole("button",{name:"Sunset",exact:true}).count(), 0);
+  await page.locator("#minecraft-run").click();
+  await page.getByText("Horizon accepted the action.",{exact:true}).waitFor();
+  assert.equal(operatorAction, "camera_spectator");
+  await capture(page, "livecam-minecraft-camera-permission.png");
+
+  await page.keyboard.press("Escape");
+
 
   pilotBlocked = true;
   await page.locator("#pilot-toggle").click();
@@ -412,7 +455,7 @@ try {
   await page.getByText("Check connection", { exact: true }).waitFor({ state: "attached" });
   assert.equal(await page.locator("#players-body").getByText("No players yet").count(), 1);
   assert.deepEqual(errors, []);
-  console.log("Editor smoke passed: strict CSP, viewer, editing, play/stop, JSON file import, focus, guides and 4 viewport sizes.");
+  console.log("Editor smoke passed: strict CSP, viewer, editing, play/stop, JSON file import, pilot, operator permissions, fullscreen, focus, guides and 4 viewport sizes.");
   if (captureTest) console.log("Real Chromium preview capture and video download passed.");
 } finally {
   await browser.close();

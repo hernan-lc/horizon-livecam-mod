@@ -5,6 +5,8 @@ pub struct LivecamConfig {
     pub bind: String,
     pub token: String,
     pub camera_agent_token: String,
+    pub allow_world_commands: bool,
+    pub allow_camera_player_commands: bool,
     pub pilot_revision: u64,
     pub camera_player: String,
     pub cors_origin: Option<String>,
@@ -17,6 +19,8 @@ impl Default for LivecamConfig {
             bind: "127.0.0.1:8765".to_owned(),
             token: "change-me".to_owned(),
             camera_agent_token: String::new(),
+            allow_world_commands: false,
+            allow_camera_player_commands: false,
             pilot_revision: 0,
             camera_player: "CameraBot".to_owned(),
             cors_origin: None,
@@ -26,12 +30,15 @@ impl Default for LivecamConfig {
 }
 
 impl LivecamConfig {
+    pub fn loopback_configured(&self) -> bool {
+        self.bind
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback())
+    }
+
     pub fn scoped_camera_enabled(&self) -> bool {
         self.enabled()
-            && self
-                .bind
-                .parse::<std::net::SocketAddr>()
-                .is_ok_and(|addr| addr.ip().is_loopback())
+            && self.loopback_configured()
             && (32..=128).contains(&self.camera_agent_token.len())
             && self.camera_agent_token != self.token
             && self
@@ -53,6 +60,10 @@ token = "change-me"
 # Optional scoped camera credential for a local CLI/agent, never the owner token.
 # Generate with: openssl rand -hex 32. Requires a numeric loopback bind.
 camera_agent_token = ""
+
+# Owner-only and loopback-only. Keep these off until a trusted operator needs them.
+allow_world_commands = false
+allow_camera_player_commands = false
 
 # Default spectator account driven by camera endpoints.
 camera_player = "CameraBot"
@@ -82,6 +93,8 @@ pub fn parse_config(text: &str) -> LivecamConfig {
             "bind" if !value.is_empty() => config.bind = value,
             "token" => config.token = value,
             "camera_agent_token" => config.camera_agent_token = value,
+            "allow_world_commands" => config.allow_world_commands = value == "true",
+            "allow_camera_player_commands" => config.allow_camera_player_commands = value == "true",
             "camera_player" if valid_player_name(&value) => config.camera_player = value,
             "cors_origin" => {
                 config.cors_origin = (!value.is_empty()).then_some(value);

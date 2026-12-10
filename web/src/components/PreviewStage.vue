@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from "../i18n";
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import StudioIcon from "./ui/StudioIcon.vue";
 import IconButton from "./IconButton.vue";
@@ -13,6 +13,18 @@ const { viewerUrlInput, viewerUrl, viewerVisible, viewerStatus, viewerError, vie
 const settingsOpen = ref(false);
 const viewport = ref<HTMLElement | null>(null);
 const showFrame = computed(() => Boolean(viewerVisible.value && viewerUrl.value));
+const fullscreen = ref(false);
+const fullscreenSupported = typeof document !== "undefined" && document.fullscreenEnabled;
+function syncFullscreen(): void { fullscreen.value = document.fullscreenElement === viewport.value && viewport.value !== null; }
+async function toggleFullscreen(): Promise<void> {
+  if (!viewport.value) return;
+  try {
+    if (document.fullscreenElement === viewport.value) await document.exitFullscreen();
+    else await viewport.value.requestFullscreen();
+  } catch { /* the browser may deny this in an embedded window */ }
+}
+onMounted(() => document.addEventListener("fullscreenchange", syncFullscreen));
+onUnmounted(() => document.removeEventListener("fullscreenchange", syncFullscreen));
 const camera = computed(() => player.value.trim() || statusData.value?.camera_player || t('preview.serverCamera'));
 watch(() => [viewerUrl.value, viewerVisible.value], () => { viewerFrameLoaded.value = false; });
 
@@ -42,11 +54,17 @@ function connectViewer(): void {
         <IconButton id="preview-verify" icon="refresh" size="sm" variant="ghost" :aria-label="t('preview.refresh')" :title="t('preview.refresh')" @click="verify" />
         <IconButton id="viewer-open" icon="external" size="sm" variant="ghost" :aria-label="t('preview.open')" :title="t('preview.open')" :disabled="!viewerUrl" @click="cockpit.openViewer" />
         <IconButton id="viewer-toggle" :icon="viewerVisible ? 'eyeOff' : 'eye'" size="sm" variant="ghost" :aria-label="t(viewerVisible ? 'preview.hide' : 'preview.show')" :disabled="!viewerUrl" @click="cockpit.toggleViewer" />
+        <IconButton id="viewer-fullscreen" icon="fullscreen" size="sm" variant="ghost"
+          :aria-label="t('preview.fullscreen')" :title="t('preview.fullscreen')"
+          :disabled="!showFrame || !fullscreenSupported" @click="toggleFullscreen" />
         <IconButton id="viewer-settings" icon="edit" size="sm" variant="ghost" :aria-label="t('preview.settings')" :title="t('preview.settings')" @click="settingsOpen = true" />
       </div>
     </div>
 
     <div ref="viewport" class="studio-preview-viewport">
+      <button v-if="fullscreen" type="button" class="workspace-button fullscreen-exit" @click="toggleFullscreen">
+        {{ t("preview.exitFullscreen") }}
+      </button>
       <iframe v-if="showFrame" :key="viewerFrameKey" id="viewer-frame" :src="viewerUrl"
         :title="t('preview.frame')" allow="cross-origin-isolated" referrerpolicy="no-referrer"
         allowfullscreen @load="viewerFrameLoaded = true" />
