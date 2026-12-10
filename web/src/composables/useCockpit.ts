@@ -7,11 +7,18 @@
  * (a plain ref) and in Authorization headers.
  */
 import { computed, onUnmounted, reactive, ref, watch, type InjectionKey, inject } from "vue";
+import { t, type MessageKey, type Values } from "../i18n";
+import { labelKeyframe, pathMetrics } from "../lib/pathTimeline";
 import { LivecamApi, type ApiResult, type PlayerJson, type StatusJson } from "../lib/api";
 import * as L from "../lib/panelLogic";
 import type { Bookmark, Keyframe, ValidatedPose } from "../lib/panelLogic";
 import * as EL from "../lib/editorLayout";
 import type { EditorLayout, PaneId } from "../lib/editorLayout";
+
+const PROJECT_FILE_NAME = "livecam-scouting.json";
+const PATH_POLL_INITIAL_MS = 150;
+const PATH_POLL_INTERVAL_MS = 450;
+const PATH_POLL_MISS_LIMIT = 3;
 
 export interface PoseForm {
   x: string;
@@ -45,7 +52,9 @@ export function useCockpit() {
   const viewerVisible = ref(Boolean(viewerUrl.value));
   const selectedKeyframeIndex = ref(-1);
   // Short one-liners only: detail lives in chip/button tooltips.
-  const viewerStatus = ref("No viewer URL saved.");
+  const viewerMessage = ref<MessageKey>("preview.empty");
+  const viewerError = ref("");
+  const viewerStatus = computed(() => viewerError.value ? t("common.error", { detail: viewerError.value }) : t(viewerMessage.value));
 
   // Help Center drawer (hidden until requested from the header Help
   // button). Its state lives here so the header and the drawer share it.
@@ -121,15 +130,27 @@ export function useCockpit() {
   const autoRefresh = ref(false);
   const autoInterval = ref("2");
 
-  const outText = ref("Ready.");
+  type Feedback = { key: MessageKey; values?: Values; raw?: string };
+  const feedback = ref<Feedback>({ key: "common.ready" });
+  const outText = computed(() => feedback.value.raw ?? t(feedback.value.key, feedback.value.values));
   const exportText = ref("");
   const importText = ref("");
 
   const api = new LivecamApi(() => token.value);
   let autoTimer: ReturnType<typeof setInterval> | null = null;
 
-  const stickySummary = computed(() => L.feedbackSummary(outText.value));
-  const statusSummary = computed(() => L.formatStatusSummary(statusData.value));
+  const stickySummary = computed(() => t(feedback.value.key, feedback.value.values));
+  const metrics = computed(() => pathMetrics(pathDuration.value, statusData.value));
+  const pathStatus = {
+    duration: computed(() => metrics.value.duration),
+    progress: computed(() => metrics.value.progress),
+    progressOnDraft: computed(() => metrics.value.progressOnDraft),
+    displayDuration: computed(() => metrics.value.displayDuration),
+    wallTime: computed(() => metrics.value.wallTime),
+  };
+  const statusSummary = computed(() => statusData.value
+    ? t("library.status", { tick: statusData.value.tick ?? "—", camera: statusData.value.camera_player ?? t("preview.serverCamera") })
+    : t("library.statusPending"));
   const canPlayPath = computed(() => L.canPlayPath(keyframes.value));
   const effectiveSelectedKeyframeIndex = computed(() =>
     selectedKeyframeIndex.value < 0 ? -1 : L.clampKeyframeSelection(keyframes.value.length, selectedKeyframeIndex.value),
@@ -144,11 +165,18 @@ export function useCockpit() {
     })),
   );
 
-  function setOut(text: string): void {
-    outText.value = text;
+  function notify(key: MessageKey, values?: Values): void {
+    feedback.value = { key, ...(values ? { values } : {}) };
   }
   function reportError(e: unknown): void {
-    setOut("error: " + (e instanceof Error ? e.message : String(e)));
+    feedback.value = { key: "feedback.failed", raw: e instanceof Error ? e.message : String(e) };
+  }
+  function reportResult(result: ApiResult): void {
+    feedback.value = {
+      key: isOkResult(result) ? "feedback.requestOk" : "feedback.requestFailed",
+      values: { status: result.status || "—" },
+      raw: result.status + " " + result.text,
+    };
   }
   function playerValue(): string {
     return player.value.trim();
@@ -185,7 +213,7 @@ export function useCockpit() {
       reportError(e);
       return null;
     }
-    if (showOut) setOut(result.status + " " + result.text);
+    if (showOut) reportResult(result);
     return result;
   }
 
@@ -210,7 +238,7 @@ export function useCockpit() {
   }
 
   function savePlayerBookmark(playerInfo: PlayerJson, playerPose: ValidatedPose & { yaw: number; pitch: number }): void {
-    const name = bookmarkName.value.trim() || String(playerInfo.name ?? "") + " pose";
+    const name = bookmarkName.value.trim() || t("library.playerPose", { name: playerInfo.name ?? t("library.player") });
     try {
       bookmarks.value = L.upsertBookmark(bookmarks.value, {
         name,
@@ -225,7 +253,7 @@ export function useCockpit() {
       return;
     }
     persistBookmarks();
-    setOut(`Saved bookmark "${name}" (bookmarks are stored locally in this browser only; no token is stored).`);
+    notify("library.saved", { name });
   }
 
   function addKeyframe(keyframe: unknown): boolean {
@@ -237,7 +265,7 @@ export function useCockpit() {
       return false;
     }
     if (keyframes.value.length >= L.MAX_PATH_POINTS) {
-      setOut("error: path exceeds maximum of " + L.MAX_PATH_POINTS + " points");
+      notify("timeline.max", { count: L.MAX_PATH_POINTS });
       return false;
     }
     keyframes.value = [...keyframes.value, validated];
@@ -250,7 +278,7 @@ export function useCockpit() {
     const request = ++statusRequestId;
     const result = await call(() => api.getStatus(), false);
     if (request !== statusRequestId) return null;
-    if (showOut && result) setOut(result.status + " " + result.text);
+    if (showOut && result) reportResult(result);
     const data = isOkResult(result) ? result?.json ?? null : null;
     statusConnection.value = data ? "online" : "error";
     statusData.value = data;
@@ -279,11 +307,11 @@ export function useCockpit() {
       if (status?.active_path) { sawProgress = true; misses = 0; }
       else if (statusRequestId === previousRequest + 1) {
         if (sawProgress && status) return;
-        if (++misses >= 3) return;
+        if (++misses >= PATH_POLL_MISS_LIMIT) return;
       }
-      pathWatch = setTimeout(() => void tick(), 450);
+      pathWatch = setTimeout(() => void tick(), PATH_POLL_INTERVAL_MS);
     };
-    pathWatch = setTimeout(() => void tick(), 150);
+    pathWatch = setTimeout(() => void tick(), PATH_POLL_INITIAL_MS);
   }
 
   function isOkResult(result: ApiResult | null): boolean {
@@ -346,10 +374,7 @@ export function useCockpit() {
     selectedKeyframeIndex.value = -1;
     keyframeName.value = typeof playerInfo.name === "string" ? playerInfo.name : "";
     setPoseInputs(playerPoseValue);
-    setOut(
-      "Loaded pose for " + (playerInfo.name || "player") +
-        ". Edit the pose fields, or teleport/bookmark/add it as a keyframe.",
-    );
+    notify("library.loaded", { name: playerInfo.name || t("library.player") });
   }
 
   function addPlayerToPath(playerInfo: PlayerJson, playerPoseValue: ValidatedPose & { yaw: number; pitch: number }): void {
@@ -363,7 +388,7 @@ export function useCockpit() {
         pitch: playerPoseValue.pitch,
       })
     ) {
-      setOut("Added " + (playerInfo.name || "player") + " pose as a path keyframe.");
+      notify("library.added", { name: playerInfo.name || t("library.player") });
     }
   }
 
@@ -450,7 +475,7 @@ export function useCockpit() {
   function saveCurrentPoseAsBookmark(): void {
     const name = bookmarkName.value.trim();
     if (!name) {
-      setOut("error: enter a bookmark name first");
+      notify("library.nameRequired");
       return;
     }
     try {
@@ -468,14 +493,14 @@ export function useCockpit() {
       return;
     }
     persistBookmarks();
-    setOut(`Saved bookmark "${name}" (stored locally in this browser only; no token is stored).`);
+    notify("library.saved", { name });
   }
 
   function useBookmark(bookmark: Bookmark): void {
     selectedKeyframeIndex.value = -1;
     keyframeName.value = bookmark.name;
     setPoseInputs(bookmark);
-    setOut(`Loaded bookmark "${bookmark.name}" into the pose fields.`);
+    notify("library.loaded", { name: bookmark.name });
   }
 
   function editBookmark(bookmark: Bookmark): void {
@@ -483,9 +508,7 @@ export function useCockpit() {
     keyframeName.value = bookmark.name;
     setPoseInputs(bookmark);
     bookmarkName.value = bookmark.name;
-    setOut(
-      `Editing "${bookmark.name}": adjust the pose fields, then “Save current pose” overwrites this bookmark (same name).`,
-    );
+    notify("library.editing", { name: bookmark.name });
   }
 
   function addBookmarkToPath(bookmark: Bookmark): void {
@@ -499,14 +522,14 @@ export function useCockpit() {
         pitch: bookmark.pitch,
       })
     ) {
-      setOut(`Added bookmark "${bookmark.name}" as a path keyframe.`);
+      notify("library.added", { name: bookmark.name });
     }
   }
 
   function deleteBookmarkByName(bookmark: Bookmark): void {
     bookmarks.value = L.deleteBookmark(bookmarks.value, bookmark.name);
     persistBookmarks();
-    setOut(`Deleted bookmark "${bookmark.name}".`);
+    notify("library.deleted", { name: bookmark.name });
   }
 
   /* ----- path builder ----- */
@@ -523,7 +546,21 @@ export function useCockpit() {
   function selectKeyframe(index: number): void {
     const keyframe = loadKeyframeAt(index);
     const selected = selectedKeyframeIndex.value;
-    if (keyframe) setOut(`Selected key ${selected + 1}: ${L.keyframeLabel(keyframe, selected)}.`);
+    if (keyframe) notify("timeline.selected", { number: selected + 1, name: labelKeyframe(keyframe, selected, t) });
+  }
+
+  function duplicateSelectedKeyframe(): void {
+    const index = effectiveSelectedKeyframeIndex.value;
+    const keyframe = keyframes.value[index];
+    if (!keyframe || keyframes.value.length >= L.MAX_PATH_POINTS) return;
+    keyframes.value = [
+      ...keyframes.value.slice(0, index + 1),
+      { ...keyframe },
+      ...keyframes.value.slice(index + 1),
+    ];
+    loadKeyframeAt(index + 1);
+    persistKeyframes();
+    notify("timeline.added", { number: index + 2 });
   }
 
   function moveKeyframe(index: number, delta: number): void {
@@ -559,7 +596,7 @@ export function useCockpit() {
           pitch: point[4],
         })
       ) {
-        setOut("Added current pose as keyframe #" + keyframes.value.length + ".");
+        notify("timeline.added", { number: keyframes.value.length });
       }
     } catch (e) {
       reportError(e);
@@ -577,7 +614,7 @@ export function useCockpit() {
       });
       keyframes.value = keyframes.value.map((frame, i) => i === index ? next : frame);
       persistKeyframes();
-      setOut(`Updated keyframe #${index + 1}.`);
+      notify("timeline.updated", { number: index + 1 });
     } catch (e) { reportError(e); }
   }
 
@@ -597,7 +634,7 @@ export function useCockpit() {
     keyframes.value = [];
     loadKeyframeAt(-1);
     persistKeyframes();
-    setOut("Cleared all path keyframes (this does not stop a running camera path; use Stop camera for that).");
+    notify("timeline.cleared");
   }
 
   /* ----- scout export / import ----- */
@@ -617,7 +654,7 @@ export function useCockpit() {
   function generateExportFromUi(): void {
     try {
       generateExport();
-      setOut("Generated scout export below (bookmarks + keyframes/path points; no token included).");
+      notify("project.generated");
     } catch (e) {
       reportError(e);
     }
@@ -628,9 +665,9 @@ export function useCockpit() {
       if (!exportText.value) generateExport();
       if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(exportText.value);
-        setOut("Copied scout export to the clipboard.");
+        notify("project.copied");
       } else {
-        setOut("Clipboard API unavailable here — the export is shown above; press Ctrl/Cmd+C to copy.");
+        notify("project.clipboard");
       }
     } catch (e) {
       reportError(e);
@@ -644,12 +681,12 @@ export function useCockpit() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "livecam-scouting.json";
+      a.download = PROJECT_FILE_NAME;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setOut("Downloaded livecam-scouting.json.");
+      notify("project.downloaded", { file: PROJECT_FILE_NAME });
     } catch (e) {
       reportError(e);
     }
@@ -670,9 +707,7 @@ export function useCockpit() {
       loadKeyframeAt(0);
       persistBookmarks();
       persistKeyframes();
-      setOut(
-        `Imported scout JSON (${bookmarks.value.length} bookmarks, ${keyframes.value.length} keyframes; no token is imported).`,
-      );
+      notify("project.imported", { keys: keyframes.value.length, bookmarks: bookmarks.value.length });
     } catch (e) {
       reportError(e);
     }
@@ -686,63 +721,48 @@ export function useCockpit() {
     return viewerUrl.value;
   }
 
-  function saveViewer(): void {
-    try {
-      persistViewerUrl();
-      if (viewerUrl.value) viewerVisible.value = true;
-      viewerStatus.value = viewerUrl.value ? "Viewer saved (external rendering)." : "Viewer URL cleared.";
-    } catch (e) {
-      viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
+  function updateViewer(run: () => void): void {
+    viewerError.value = "";
+    try { run(); } catch (e) {
+      viewerError.value = e instanceof Error ? e.message : String(e);
+      reportError(e);
     }
+  }
+
+  function saveViewer(): void {
+    updateViewer(() => {
+      viewerVisible.value = Boolean(persistViewerUrl());
+      viewerMessage.value = viewerVisible.value ? "preview.saved" : "preview.cleared";
+      notify(viewerMessage.value);
+    });
   }
 
   function persistViewerUrlFromInput(): void {
-    try {
-      persistViewerUrl();
-      if (viewerUrl.value) viewerVisible.value = true;
-    } catch (e) {
-      viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
-    }
+    updateViewer(() => { if (persistViewerUrl()) viewerVisible.value = true; });
   }
 
   function openViewer(): void {
-    try {
+    updateViewer(() => {
       const url = persistViewerUrl();
-      if (!url) {
-        viewerStatus.value = "Enter a viewer URL first.";
-        return;
-      }
-      viewerStatus.value = L.openViewerInNewTab(url).message;
-    } catch (e) {
-      viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
-    }
+      if (!url) { notify("preview.missing"); return; }
+      const result = L.openViewerInNewTab(url);
+      if (result.status === "error") throw new Error(result.message);
+      notify("preview.opened");
+    });
   }
 
   function toggleViewer(): void {
-    try {
-      if (viewerVisible.value) {
-        viewerVisible.value = false;
-        viewerStatus.value = "Viewer iframe hidden.";
-        return;
-      }
-      const url = persistViewerUrl();
-      if (!url) {
-        viewerStatus.value = "Enter a viewer URL first.";
-        return;
-      }
-      viewerVisible.value = true;
-      viewerStatus.value = "Showing viewer (external rendering).";
-    } catch (e) {
-      viewerStatus.value = "error: " + (e instanceof Error ? e.message : String(e));
-    }
+    updateViewer(() => {
+      if (!viewerUrl.value) { notify("preview.missing"); return; }
+      viewerVisible.value = !viewerVisible.value;
+      notify(viewerVisible.value ? "preview.shown" : "preview.hidden");
+    });
   }
 
   if (keyframes.value.length) loadKeyframeAt(0);
-
-  // Restore viewer field from storage (same as the vanilla panel init).
   if (viewerUrl.value) {
     viewerUrlInput.value = viewerUrl.value;
-    viewerStatus.value = "Viewer URL restored.";
+    viewerMessage.value = "preview.restored";
   }
 
   return {
@@ -760,6 +780,7 @@ export function useCockpit() {
     viewerUrl,
     viewerVisible,
     viewerStatus,
+    viewerError,
     connectionOpen,
     exportOpen,
     helpOpen,
@@ -778,6 +799,7 @@ export function useCockpit() {
     stickySummary,
     statusSummary,
     canPlayPath,
+    pathStatus,
     selectedKeyframeIndex,
     effectiveSelectedKeyframeIndex,
     selectedKeyframe,
@@ -788,7 +810,6 @@ export function useCockpit() {
     setPaneSize,
     setRailCollapsed,
     setSectionCollapsed,
-    setOut,
     refreshLive: () => void refreshLive(true),
     refreshPlayers,
     teleport,
@@ -810,6 +831,7 @@ export function useCockpit() {
     deleteBookmark: deleteBookmarkByName,
     selectKeyframe,
     moveKeyframe,
+    duplicateSelectedKeyframe,
     deleteKeyframe,
     addCurrentPoseAsKeyframe,
     sendPath,

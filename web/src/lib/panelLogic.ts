@@ -13,13 +13,17 @@
 export const BOOKMARKS_KEY = "livecam.bookmarks.v1";
 export const KEYFRAMES_KEY = "livecam.keyframes.v1";
 export const VIEWER_URL_KEY = "livecam.viewerUrl.v1";
+export const MIN_PATH_POINTS = 2;
 export const MAX_PATH_POINTS = 1024;
 export const MAX_DURATION_MS = 86400000;
+export const MAX_CHUNK_RADIUS = 32;
+export const MIN_TICK_RATE = 1;
+export const MIN_REFRESH_INTERVAL = 1;
+export const MAX_REFRESH_INTERVAL = 60;
 export const MAX_TICK_RATE = 10000;
 export const MAX_COORD_XZ = 100000000;
 export const MAX_COORD_Y = 100000;
 export const VIEWER_OPEN_FEATURES = "noopener,noreferrer";
-export const FEEDBACK_SUMMARY_MAX_LENGTH = 160;
 
 export interface PoseInput {
   x?: unknown;
@@ -149,16 +153,16 @@ export function parseDurationMs(raw: unknown): number {
 }
 
 export function parseTickRate(raw: unknown): number {
-  return parseIntegerInRange(raw, "tick rate", 1, MAX_TICK_RATE);
+  return parseIntegerInRange(raw, "tick rate", MIN_TICK_RATE, MAX_TICK_RATE);
 }
 
 export function parseChunkRadius(raw: unknown): number {
-  return parseIntegerInRange(raw, "radius", 0, 32);
+  return parseIntegerInRange(raw, "radius", 0, MAX_CHUNK_RADIUS);
 }
 
 export function parseRefreshIntervalSeconds(raw: unknown): number {
   if (isBlank(raw)) return 2;
-  return parseIntegerInRange(raw, "auto-refresh interval (seconds)", 1, 60);
+  return parseIntegerInRange(raw, "auto-refresh interval (seconds)", MIN_REFRESH_INTERVAL, MAX_REFRESH_INTERVAL);
 }
 
 /* Validate a pose from raw input values (strings from form fields or
@@ -248,7 +252,7 @@ export function buildPathBody(
   player?: unknown,
 ): PathBody {
   if (!Array.isArray(keyframes)) fail("keyframes must be an array");
-  if (keyframes.length < 2) fail("path needs at least 2 keyframes");
+  if (keyframes.length < MIN_PATH_POINTS) fail(`path needs at least ${MIN_PATH_POINTS} keyframes`);
   if (keyframes.length > MAX_PATH_POINTS) fail("path exceeds maximum of " + MAX_PATH_POINTS + " points");
   const body: PathBody = withPlayer({} as PathBody, player) as PathBody;
   body.duration_ms = parseDurationMs(durationMs);
@@ -356,41 +360,6 @@ export function formatPose(pose: {
   );
 }
 
-export function playerModeLabel(player: PlayerSnapshot): string {
-  const mode = typeof player.game_mode === "string" ? player.game_mode : "";
-  if (player.spectator) return mode ? mode + " (spectator)" : "spectator";
-  return mode || "-";
-}
-
-/** One-line summary of a `/v1/status` payload (mirrors the former panel). */
-export function formatStatusSummary(data: unknown): string {
-  if (!data || typeof data !== "object") return "No status received yet.";
-  const status = data as Record<string, unknown>;
-  let pathText = "none";
-  const activePath = status.active_path as Record<string, unknown> | null | undefined;
-  if (activePath && typeof activePath === "object") {
-    const pct =
-      typeof activePath.progress === "number" ? Math.round(activePath.progress * 100) + "%" : "?";
-    pathText =
-      (typeof activePath.player === "string" ? activePath.player : "?") + " " + pct +
-      " (" + (activePath.elapsed_ticks ?? 0) + "/" + (activePath.duration_ticks ?? 0) + " ticks)";
-  }
-  const listenerRaw = status.listener as Record<string, unknown> | null | undefined;
-  const listener =
-    listenerRaw && typeof listenerRaw === "object"
-      ? String(listenerRaw.bind ?? "?") + " enabled=" + !!listenerRaw.enabled
-      : "?";
-  return (
-    "tick=" + (status.tick !== undefined ? status.tick : "?") +
-    " | server_active=" + !!status.server_active +
-    " | tick_rate=" + (status.current_tick_rate !== undefined ? status.current_tick_rate : "?") +
-    " | camera_player=" + (status.camera_player || "-") +
-    " | active_path=" + pathText +
-    " | listener=" + listener +
-    " | last_error=" + (status.last_error || "none")
-  );
-}
-
 /**
  * Tick-rate input value (string form) from a `/v1/status` payload, or
  * null when `current_tick_rate` is missing/invalid/out of range. Used
@@ -422,14 +391,6 @@ export function formatCompactPose(pose: {
   );
 }
 
-/** Display title for a timeline keyframe card: its name, else "Key N". */
-export function keyframeLabel(keyframe: Keyframe | null | undefined, index: number): string {
-  const name = typeof keyframe?.name === "string" ? keyframe.name.trim() : "";
-  if (name) return name;
-  const n = Number.isFinite(index) ? Math.floor(index) + 1 : 1;
-  return "Key " + n;
-}
-
 /**
  * Clamp a selected-keyframe index to the current list. An empty list
  * has no selection (-1); any stale/out-of-range index falls back to
@@ -445,7 +406,7 @@ export function clampKeyframeSelection(length: unknown, selected: unknown): numb
 
 /** A camera path can be sent once it has at least two keyframes. */
 export function canPlayPath(keyframes: unknown): boolean {
-  return Array.isArray(keyframes) && keyframes.length >= 2 && keyframes.length <= MAX_PATH_POINTS;
+  return Array.isArray(keyframes) && keyframes.length >= MIN_PATH_POINTS && keyframes.length <= MAX_PATH_POINTS;
 }
 
 function keyCountOf(input: unknown): number {
@@ -463,69 +424,7 @@ function keyCountOf(input: unknown): number {
  */
 export function keysNeededToPlay(input: unknown): number {
   const count = keyCountOf(input);
-  return count >= 2 ? 0 : 2 - count;
-}
-
-/**
- * Pluralized visible key count: "0 keys", "1 key", "2 keys". Accepts a
- * key count or the keyframe list itself (like `keysNeededToPlay`). This
- * is the single source for every visible key-count chip/label so the
- * UI never renders "1 keys".
- */
-export function keyCountLabel(input: unknown): string {
-  const count = keyCountOf(input);
-  return count === 1 ? "1 key" : `${count} keys`;
-}
-
-/**
- * Why a path cannot play yet, as a short accurately pluralized clause,
- * or null when it can play (2..MAX_PATH_POINTS keys):
- * - under the minimum: "add 1 more key" / "add 2 more keys"
- * - over the maximum: "remove 1 excess key (max 1024)" /
- *   "remove 2 excess keys (max 1024)"
- *
- * Play-button tooltips must use this instead of deriving text from
- * `keysNeededToPlay` alone: that helper returns 0 both for a playable
- * count and for an over-max count, which previously produced the
- * nonsensical "add 0 more keys" tooltip above MAX_PATH_POINTS.
- */
-export function pathPlayBlockerLabel(input: unknown): string | null {
-  const count = keyCountOf(input);
-  if (count > MAX_PATH_POINTS) {
-    const excess = count - MAX_PATH_POINTS;
-    return excess === 1
-      ? `remove 1 excess key (max ${MAX_PATH_POINTS})`
-      : `remove ${excess} excess keys (max ${MAX_PATH_POINTS})`;
-  }
-  const needed = keysNeededToPlay(count);
-  if (needed === 0) return null;
-  return needed === 1 ? "add 1 more key" : `add ${needed} more keys`;
-}
-
-/**
- * Short status label for the transport bar: "ready to play" once the
- * 2-key minimum is met, otherwise the accurately pluralized number
- * of keys still needed ("add 1 more key to play" /
- * "add 2 more keys to play"), or "too many keys to play" over the max.
- */
-export function pathPlayStatusLabel(input: unknown): string {
-  const count = keyCountOf(input);
-  if (count > MAX_PATH_POINTS) return "too many keys to play";
-  const blocker = pathPlayBlockerLabel(count);
-  if (blocker === null) return "ready to play";
-  return `${blocker} to play`;
-}
-
-/** Human duration for the timeline rail: "800ms", "8s", "1.5m". */
-export function formatDurationLabel(raw: unknown): string {
-  try {
-    const ms = parseDurationMs(raw);
-    if (ms < 1000) return ms + "ms";
-    if (ms < 60000) return formatNumber(ms / 1000) + "s";
-    return formatNumber(ms / 60000) + "m";
-  } catch {
-    return isBlank(raw) ? "-" : String(raw).trim();
-  }
+  return Math.max(0, MIN_PATH_POINTS - count);
 }
 
 /* ---------------- storage (non-secret data only) ---------------- */
@@ -692,22 +591,6 @@ export function openViewerInNewTab(url: string, opener?: WindowOpenFn): ViewerOp
     };
   }
   return viewerOpenOutcome(opened, VIEWER_OPEN_FEATURES);
-}
-
-/* One-line, length-bounded text for the sticky feedback bar. The full
- * message still goes to the output <pre> at the bottom; the sticky
- * bar only mirrors a summary so long API responses cannot push the
- * controls around. Auto-refresh never calls it (it passes showOut
- * false), so it causes neither scroll-jumping nor live-region chatter. */
-export function feedbackSummary(text: unknown, maxLength?: number): string {
-  let limit = FEEDBACK_SUMMARY_MAX_LENGTH;
-  if (typeof maxLength === "number" && Number.isFinite(maxLength) && maxLength >= 2) {
-    limit = Math.floor(maxLength);
-  }
-  const raw = text === null || text === undefined ? "" : String(text);
-  const firstLine = raw.split(/\r?\n/)[0]?.trim() ?? "";
-  if (firstLine.length <= limit) return firstLine;
-  return firstLine.slice(0, limit - 1) + "…";
 }
 
 /* ---------------- scout export / import ---------------- */

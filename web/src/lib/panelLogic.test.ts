@@ -95,23 +95,6 @@ describe("players, bookmarks, and keyframes", () => {
     expect(L.playerPose(null)).toBeNull();
   });
 
-  test("formatStatusSummary renders tick/path/listener fields and tolerates null", () => {
-    expect(L.formatStatusSummary(null)).toBe("No status received yet.");
-    expect(
-      L.formatStatusSummary({
-        tick: 42,
-        server_active: true,
-        current_tick_rate: 80,
-        camera_player: "CameraBot",
-        active_path: { player: "CameraBot", progress: 0.25, elapsed_ticks: 5, duration_ticks: 20 },
-        listener: { bind: "127.0.0.1:8765", enabled: true },
-        last_error: null,
-      }),
-    ).toBe(
-      "tick=42 | server_active=true | tick_rate=80 | camera_player=CameraBot | " +
-        "active_path=CameraBot 25% (5/20 ticks) | listener=127.0.0.1:8765 enabled=true | last_error=none",
-    );
-  });
 
   test("tickRateInputFromStatus extracts a valid server rate and rejects invalid payloads", () => {
     expect(L.tickRateInputFromStatus({ current_tick_rate: 20 })).toBe("20");
@@ -246,29 +229,6 @@ describe("viewer open (noopener) handling", () => {
   });
 });
 
-describe("sticky feedback summary", () => {
-  test("short single-line feedback is shown unchanged in the sticky bar", () => {
-    expect(L.feedbackSummary('Saved bookmark "hill".')).toBe('Saved bookmark "hill".');
-    expect(L.feedbackSummary("error: pitch must be within -90..=90")).toBe(
-      "error: pitch must be within -90..=90",
-    );
-  });
-
-  test("only the trimmed first line is mirrored; full text stays in #out", () => {
-    expect(L.feedbackSummary("  error: bad pose  \nsecond line detail\nthird")).toBe("error: bad pose");
-    expect(L.feedbackSummary(null)).toBe("");
-    expect(L.feedbackSummary(undefined)).toBe("");
-  });
-
-  test("long single-line API responses are truncated to a bounded one-liner", () => {
-    const long = `200 {"ok":true,"pad":"${"x".repeat(500)}"}`;
-    const summary = L.feedbackSummary(long);
-    expect(summary.length).toBeLessThanOrEqual(L.FEEDBACK_SUMMARY_MAX_LENGTH);
-    expect(summary.endsWith("…")).toBe(true);
-    expect(summary.startsWith('200 {"ok":true')).toBe(true);
-    expect(summary).not.toContain("x".repeat(200));
-  });
-});
 
 describe("scout export", () => {
   test("builds labelled scouting JSON with bookmarks, keyframes, and path points", () => {

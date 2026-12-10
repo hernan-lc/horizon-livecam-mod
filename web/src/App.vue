@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from "./i18n";
 import { computed, provide, type StyleValue } from "vue";
 import { CockpitKey, useCockpit } from "./composables/useCockpit";
 import EditorTimeline from "./components/EditorTimeline.vue";
@@ -47,7 +48,7 @@ const layoutStyle = computed<StyleValue>(() => ({
 
     <div class="editor-shell-grid">
       <!-- Preview first, always: stage + transport (center) -->
-      <section class="preview-panel" aria-label="Preview and transport">
+      <section class="preview-panel" :aria-label="t('workspace.previewTransport')">
         <PreviewStage />
         <TransportBar />
       </section>
@@ -59,26 +60,24 @@ const layoutStyle = computed<StyleValue>(() => ({
         id="inspector-rail"
         class="inspector-panel workspace-rail"
         :class="layout.rightCollapsed ? 'rail-is-collapsed' : undefined"
-        aria-label="Camera inspector"
+        :aria-label="t('workspace.cameraInspector')"
       >
         <div class="rail-collapsed-strip flex-col items-center px-1 py-2">
           <IconButton
             icon="chevronLeft"
             variant="ghost"
-            aria-label="Expand camera inspector"
-            title="Expand the camera inspector rail"
+            :aria-label="t('common.expand', { title: t('workspace.cameraInspector') })"
             @click="cockpit.setRailCollapsed('right', false)"
           />
         </div>
         <div class="rail-body">
           <div class="rail-collapse-control workspace-panel-bar">
-            <h2>Inspector</h2>
+            <h2>{{ t('workspace.inspector') }}</h2>
             <IconButton
               icon="chevronRight"
               size="sm"
               variant="ghost"
-              aria-label="Collapse camera inspector"
-              title="Collapse the camera inspector rail"
+              :aria-label="t('common.collapse', { title: t('workspace.cameraInspector') })"
               @click="cockpit.setRailCollapsed('right', true)"
             />
           </div>
@@ -91,26 +90,24 @@ const layoutStyle = computed<StyleValue>(() => ({
         id="library-rail"
         class="library-panel workspace-rail"
         :class="layout.leftCollapsed ? 'rail-is-collapsed' : undefined"
-        aria-label="Scene library"
+        :aria-label="t('workspace.scene')"
       >
         <div class="rail-collapsed-strip flex-col items-center px-1 py-2">
           <IconButton
             icon="chevronRight"
             variant="ghost"
-            aria-label="Expand scene library"
-            title="Expand the scene library rail"
+            :aria-label="t('common.expand', { title: t('workspace.scene') })"
             @click="cockpit.setRailCollapsed('left', false)"
           />
         </div>
         <div class="rail-body">
           <div class="rail-collapse-control workspace-panel-bar">
-            <h2>Scene library</h2>
+            <h2>{{ t('workspace.scene') }}</h2>
             <IconButton
               icon="chevronLeft"
               size="sm"
               variant="ghost"
-              aria-label="Collapse scene library"
-              title="Collapse the scene library rail"
+              :aria-label="t('common.collapse', { title: t('workspace.scene') })"
               @click="cockpit.setRailCollapsed('left', true)"
             />
           </div>
@@ -122,7 +119,7 @@ const layoutStyle = computed<StyleValue>(() => ({
         v-if="viewportMode === 'wide' && !layout.leftCollapsed"
         id="resize-left-rail"
         orientation="vertical"
-        label="Resize scene library"
+        :label="t('workspace.resizeScene')"
         class="resize-handle-left flex"
         :value="layout.leftWidth"
         :min="LEFT_RAIL_MIN"
@@ -134,7 +131,7 @@ const layoutStyle = computed<StyleValue>(() => ({
         v-if="viewportMode === 'wide' && !layout.rightCollapsed"
         id="resize-right-rail"
         orientation="vertical"
-        label="Resize camera inspector"
+        :label="t('workspace.resizeInspector')"
         invert
         class="resize-handle-right flex"
         :value="layout.rightWidth"
@@ -148,7 +145,7 @@ const layoutStyle = computed<StyleValue>(() => ({
         v-if="viewportMode === 'wide'"
         id="resize-timeline"
         orientation="horizontal"
-        label="Resize timeline"
+        :label="t('workspace.resizeTimeline')"
         invert
         class="resize-handle-timeline flex h-2 w-full"
         :value="layout.timelineHeight"

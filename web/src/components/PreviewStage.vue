@@ -1,15 +1,16 @@
 <script setup lang="ts">
+import { t } from "../i18n";
 import { computed, ref, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
-import { ICON_PATHS } from "../lib/icons";
+import StudioIcon from "./ui/StudioIcon.vue";
 import IconButton from "./IconButton.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 
 const cockpit = useCockpitContext();
-const { viewerUrlInput, viewerUrl, viewerVisible, viewerStatus, viewerFrameLoaded, viewerFrameKey, statusData, player } = cockpit;
+const { viewerUrlInput, viewerUrl, viewerVisible, viewerStatus, viewerError, viewerFrameLoaded, viewerFrameKey, statusData, player } = cockpit;
 const settingsOpen = ref(false);
 const showFrame = computed(() => Boolean(viewerVisible.value && viewerUrl.value));
-const camera = computed(() => player.value.trim() || statusData.value?.camera_player || "Server camera");
+const camera = computed(() => player.value.trim() || statusData.value?.camera_player || t('preview.serverCamera'));
 watch(() => [viewerUrl.value, viewerVisible.value], () => { viewerFrameLoaded.value = false; });
 
 function verify(): void {
@@ -20,53 +21,51 @@ function verify(): void {
 
 function connectViewer(): void {
   cockpit.saveViewer();
-  if (!viewerStatus.value.startsWith("error:") && viewerUrl.value) settingsOpen.value = false;
+  if (!viewerError.value && viewerUrl.value) settingsOpen.value = false;
 }
 </script>
 
 <template>
-  <section id="preview-stage" aria-label="Preview" class="studio-preview">
+  <section id="preview-stage" :aria-label="t('preview.heading')" class="studio-preview">
     <div class="workspace-panel-bar">
       <div class="workspace-panel-label">
-        <h2>Preview</h2>
+        <h2>{{ t('preview.heading') }}</h2>
         <span class="text-zinc-500">/</span>
         <span class="truncate text-xs text-zinc-400">{{ camera }}</span>
       </div>
       <div class="flex shrink-0 items-center gap-1">
-        <IconButton id="preview-verify" icon="refresh" size="sm" variant="ghost" aria-label="Refresh preview and server status" title="Refresh preview and server status" @click="verify" />
-        <IconButton id="viewer-open" icon="external" size="sm" variant="ghost" aria-label="Open viewer in new tab" title="Open viewer in new tab" :disabled="!viewerUrl" @click="cockpit.openViewer" />
-        <IconButton id="viewer-toggle" :icon="viewerVisible ? 'eyeOff' : 'eye'" size="sm" variant="ghost" :aria-label="viewerVisible ? 'Hide preview' : 'Show preview'" :disabled="!viewerUrl" @click="cockpit.toggleViewer" />
-        <IconButton id="viewer-settings" icon="edit" size="sm" variant="ghost" aria-label="Viewer settings" title="Viewer settings" @click="settingsOpen = true" />
+        <IconButton id="preview-verify" icon="refresh" size="sm" variant="ghost" :aria-label="t('preview.refresh')" :title="t('preview.refresh')" @click="verify" />
+        <IconButton id="viewer-open" icon="external" size="sm" variant="ghost" :aria-label="t('preview.open')" :title="t('preview.open')" :disabled="!viewerUrl" @click="cockpit.openViewer" />
+        <IconButton id="viewer-toggle" :icon="viewerVisible ? 'eyeOff' : 'eye'" size="sm" variant="ghost" :aria-label="t(viewerVisible ? 'preview.hide' : 'preview.show')" :disabled="!viewerUrl" @click="cockpit.toggleViewer" />
+        <IconButton id="viewer-settings" icon="edit" size="sm" variant="ghost" :aria-label="t('preview.settings')" :title="t('preview.settings')" @click="settingsOpen = true" />
       </div>
     </div>
 
     <div class="studio-preview-viewport">
       <iframe v-if="showFrame" :key="viewerFrameKey" id="viewer-frame" :src="viewerUrl"
-        title="External Horizon viewer" allow="cross-origin-isolated" referrerpolicy="no-referrer"
+        :title="t('preview.frame')" allow="cross-origin-isolated" referrerpolicy="no-referrer"
         allowfullscreen @load="viewerFrameLoaded = true" />
       <div v-else class="preview-placeholder">
         <div class="placeholder-corners" aria-hidden="true"><i/><i/><i/><i/></div>
         <span class="preview-placeholder-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path v-for="d in ICON_PATHS.film" :key="d" :d="d" />
-          </svg>
+          <StudioIcon name="film" />
         </span>
-        <h3>{{ viewerUrl ? "Preview hidden" : "No viewer connected" }}</h3>
-        <p v-if="!viewerUrl">Connect a Horizon viewer to frame your shots.</p>
+        <h3>{{ viewerUrl ? t('preview.hidden') : t('preview.empty') }}</h3>
+        <p v-if="!viewerUrl">{{ t('preview.emptyNote') }}</p>
         <button type="button" class="workspace-button workspace-button-primary" @click="viewerUrl ? cockpit.toggleViewer() : (settingsOpen = true)">
-          {{ viewerUrl ? "Show preview" : "Connect viewer" }}
+          {{ viewerUrl ? t('preview.show') : t('preview.connect') }}
         </button>
       </div>
     </div>
 
-    <WorkspaceDialog v-model="settingsOpen" title="Preview viewer" title-id="viewer-settings-title">
+    <WorkspaceDialog v-model="settingsOpen" :title="t('preview.dialog')" title-id="viewer-settings-title">
       <form class="space-y-3" @submit.prevent="connectViewer">
-        <label class="workspace-field" for="viewer-url">Viewer URL
+        <label class="workspace-field" for="viewer-url">{{ t('preview.url') }}
           <input id="viewer-url" v-model="viewerUrlInput" type="url" spellcheck="false" placeholder="https://…" />
         </label>
-        <p class="text-xs text-zinc-400">Saved locally. Use a non-secret URL. This panel does not render video itself.</p>
-        <p v-if="viewerStatus.startsWith('error:')" class="text-sm text-red-300" role="alert">{{ viewerStatus }}</p>
-        <button id="viewer-save" type="submit" class="workspace-button workspace-button-primary">Save viewer</button>
+        <p class="text-xs text-zinc-400">{{ t('preview.note') }}</p>
+        <p v-if="viewerError" class="text-sm text-red-300" role="alert">{{ viewerStatus }}</p>
+        <button id="viewer-save" type="submit" class="workspace-button workspace-button-primary">{{ t('preview.save') }}</button>
       </form>
     </WorkspaceDialog>
   </section>

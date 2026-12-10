@@ -195,3 +195,34 @@ button:focus-visible, input:focus-visible { outline: 2px solid #a9baff; outline-
 .driver-popover-close-btn {
   color: var(--color-zinc-400);
 }
+
+.workspace-locale {
+  color: #e3e9f3;
+  background: #242832;
+  border: 1px solid #4a5361;
+  border-radius: 5px;
+  font-size: 12px;
+  min-height: 32px;
+  padding-inline: 6px;
+}
+.workspace-locale:focus-visible { outline: 2px solid #a9baff; outline-offset: 2px; }
+@media (max-width: 639px) {
+  .workspace-locale { min-height: 40px; }
+}
+
+.workspace-input {
+  background: #17191d;
+  border: 1px solid #444b57;
+  border-radius: 5px;
+  color: #f5f7ff;
+  min-height: 34px;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.timeline-track { min-width: var(--lane-width); }
+.timeline-track.is-zoomed { min-width: max(160%, var(--lane-width)); }
+.workspace-button-danger { color: #fcd4d6; border-color: #9a4d54; background: #45292e; }
+.workspace-button-danger:hover { background: #66363d; }
+.timeline-empty { max-width: calc(100% + 58px); white-space: normal; width: max-content; text-align: center; }
