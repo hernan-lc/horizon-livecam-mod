@@ -3,7 +3,9 @@
 ## Source map
 
 - `web/src/`: Vue/TypeScript Studio; components, API client, and tested
-  editor helpers. Open `/` on the mod to use the embedded build.
+  editor helpers. Locale catalogs live in `web/src/i18n/`; new locales
+  must match the English keys and interpolation parameters. Open `/` on
+  the mod to use the embedded build.
 - `src/http.rs`: loopback HTTP, authorization, asset routes, and bounded
   command queue. Mutations run on the game thread at tick end in
   `src/host_ops.rs`; HTTP handlers never touch `ServerHost`.
@@ -41,6 +43,11 @@ fixtures. It checks the editor workflow, including the path request and
 project JSON, and tests narrow and wide viewports. It does not launch a
 game server, real viewer, or recorded take. Set `LIVECAM_SCREENSHOTS`
 to a directory to save screenshots.
+
+Set `LIVECAM_CAPTURE_SMOKE=1` to also exercise desktop Chromium's real
+preview capture and video download. Use a disposable graphical session
+(for example, `xvfb-run -a bun run tools/check_editor_workspace.ts` on
+Linux) and do not point the test at a personal browsing session.
 
 ## Browser recording validation
 

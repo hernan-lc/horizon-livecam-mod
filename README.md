@@ -34,6 +34,7 @@ https://github.com/user-attachments/assets/a24893d9-df88-4d97-b722-6e0c6b96ce25
 | I want to… | Use |
 |---|---|
 | Compose and repeat a camera move | Studio's scene library, inspector, and timeline |
+| Record a take from Studio | **Record preview** in a supported desktop browser; download the silent clip |
 | Watch or stream the shot | Horizon Web or the native client; capture the rendered view in OBS |
 | Save a replay for later | Horizon's client-side `studio record` to save an `.mcpr` packet replay |
 | Produce an MP4 from multiple shots | The [native production harness](docs/cinematic-harness.md#running-the-harness) and FFmpeg |

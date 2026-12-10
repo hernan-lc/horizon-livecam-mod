@@ -1,3 +1,4 @@
+import { downloadBlob } from "../lib/downloadBlob";
 /**
  * Central cockpit state + actions (composition API). One instance is
  * created in App.vue and provided to panels via inject, so pose,
@@ -662,7 +663,7 @@ export function useCockpit() {
 
   async function copyExport(): Promise<void> {
     try {
-      if (!exportText.value) generateExport();
+      generateExport();
       if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(exportText.value);
         notify("project.copied");
@@ -676,16 +677,8 @@ export function useCockpit() {
 
   function downloadExport(): void {
     try {
-      if (!exportText.value) generateExport();
-      const blob = new Blob([exportText.value], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = PROJECT_FILE_NAME;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      generateExport();
+      downloadBlob(new Blob([exportText.value], { type: "application/json" }), PROJECT_FILE_NAME);
       notify("project.downloaded", { file: PROJECT_FILE_NAME });
     } catch (e) {
       reportError(e);

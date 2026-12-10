@@ -15,6 +15,7 @@ export const KEYFRAMES_KEY = "livecam.keyframes.v1";
 export const VIEWER_URL_KEY = "livecam.viewerUrl.v1";
 export const MIN_PATH_POINTS = 2;
 export const MAX_PATH_POINTS = 1024;
+export const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
 export const MAX_DURATION_MS = 86400000;
 export const MAX_CHUNK_RADIUS = 32;
 export const MIN_TICK_RATE = 1;

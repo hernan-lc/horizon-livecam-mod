@@ -25,7 +25,7 @@ defineExpose({ focus: () => buttonRef.value?.focus() });
 const tooltipVisible = ref(false);
 const tooltipStyle = ref<Record<string, string>>({});
 const tooltipText = computed(() => props.title ?? props.ariaLabel ?? props.label ?? "");
-const accessibleName = computed(() => props.ariaLabel ?? props.title ?? props.ariaLabel ?? props.label ?? "");
+const accessibleName = computed(() => props.ariaLabel ?? props.title ?? props.label ?? "");
 
 function showTooltip(): void {
   if (!tooltipText.value || !buttonRef.value || typeof window === "undefined") return;

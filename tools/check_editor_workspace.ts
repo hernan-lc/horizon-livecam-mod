@@ -14,6 +14,7 @@ const root = new URL("..", import.meta.url).pathname;
 const dist = path.join(root, "web/dist");
 const outDir = process.env.LIVECAM_SCREENSHOTS;
 const image = process.env.LIVECAM_DEMO_STILL;
+const captureTest = process.env.LIVECAM_CAPTURE_SMOKE === "1";
 const csp = (await readFile(path.join(root, "src/http.rs"), "utf8"))
   .match(/PANEL_CONTENT_SECURITY_POLICY: &str = "([^"]+)"/)?.[1]?.replace(/\\\s+/g, " ");
 assert(csp, "the Rust panel CSP could not be read");
@@ -82,7 +83,11 @@ async function capture(page: Page, name: string, fullPage = false) {
 }
 
 const errors: string[] = [];
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({
+  headless: !captureTest,
+  // Test policy is limited to this disposable browser process. The app always opens the browser picker.
+  args: captureTest ? ["--auto-select-tab-capture-source-by-title=LiveCam Studio", "--auto-accept-this-tab-capture"] : [],
+});
 try {
   if (outDir) await mkdir(outDir, { recursive: true });
   const page = await browser.newPage({ viewport: { width: 1512, height: 900 }, acceptDownloads: true, locale: "en-US" });
@@ -94,6 +99,9 @@ try {
   assert(await page.locator("#path-send").isDisabled());
   assert(!await page.locator("#token").isVisible());
   assert(!await page.locator("#viewer-url").isVisible());
+  await page.locator("#take-record").click();
+  assert(await page.locator("#take-begin").isDisabled(), "recording needs a connected preview");
+  await page.keyboard.press("Escape");
   await noPageOverflow(page);
   await capture(page, "livecam-studio-empty.png");
 
@@ -106,6 +114,21 @@ try {
   await page.locator("#viewer-save").click();
   await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
   assert(viewerRequests > 0);
+
+  if (captureTest) {
+    await page.getByRole("button", { name: "Record preview", exact: true }).click();
+    await page.locator("#take-begin").click();
+    await page.getByText("Recording", { exact: true }).waitFor();
+    await page.waitForTimeout(850); // give the real desktop capture time to produce frames
+    await page.getByRole("button", { name: "Stop recording", exact: true }).click();
+    const event = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download video", exact: true }).click();
+    const video = await event;
+    assert.match(video.suggestedFilename(), /^livecam-take-.*\.(webm|mp4)$/);
+    assert.equal(await video.failure(), null);
+    assert((await Bun.file((await video.path())!).size) > 1_000, "capture download has encoded bytes");
+    if (outDir) await video.saveAs(path.join(outDir, video.suggestedFilename()));
+  }
   await page.getByRole("button", { name: "Hide preview", exact: true }).click();
   await page.getByRole("heading", { name: "Preview hidden" }).waitFor();
   await page.getByRole("button", { name: "Show preview", exact: true }).last().click();
@@ -179,6 +202,30 @@ try {
   await page.getByRole("button", { name: "Fit timeline", exact: true }).click();
   await page.locator("[data-keyframe-index='1']").click();
 
+  const projectPaths = ["01-lookout.json", "02-village-reveal.json"].map(filename =>
+    path.join(root, "docs/examples/lookout", filename));
+  await page.locator("#workspace-export").click();
+  await page.locator("#project-file").setInputFiles({ name: "too-big.json", mimeType: "application/json", buffer: Buffer.alloc(3 * 1024 * 1024) });
+  await page.getByRole("dialog").getByRole("alert").getByText("Project files must be 2 MB or smaller.").waitFor();
+  await page.keyboard.press("Escape");
+  for (const file of projectPaths) {
+    const project = JSON.parse(await readFile(file, "utf8"));
+    await page.locator("#workspace-export").click();
+    await page.locator("#project-file").setInputFiles(file);
+    await page.locator("#import-apply").click();
+    await page.getByRole("button", { name: "Replace project data", exact: true }).click();
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#keyframes-list button").count(), 25);
+    await page.locator("#path-send").click();
+    await page.getByText("Live · 45%", { exact: true }).waitFor();
+    assert.deepEqual(commands.at(-1), {
+      route: "/v1/camera/path", authorization: "Bearer fixture-token",
+      body: { duration_ms: project.duration_ms, points: project.points },
+    });
+    await page.getByRole("button", { name: "Stop camera path", exact: true }).click();
+    await page.getByText("Live · 45%", { exact: true }).waitFor({ state: "hidden" });
+  }
+
   const before = await page.locator("#library-rail").boundingBox();
   await page.getByRole("button", { name: "Collapse Scene library" }).click();
   assert((await page.locator("#library-rail").boundingBox())!.width < before!.width);
@@ -238,7 +285,8 @@ try {
   await page.getByText("Check connection", { exact: true }).waitFor({ state: "attached" });
   assert.equal(await page.locator("#players-body").getByText("No players yet").count(), 1);
   assert.deepEqual(errors, []);
-  console.log("Editor smoke passed: strict CSP, viewer, editing, play/stop, JSON, focus, guides and 4 viewport sizes.");
+  console.log("Editor smoke passed: strict CSP, viewer, editing, play/stop, JSON file import, focus, guides and 4 viewport sizes.");
+  if (captureTest) console.log("Real Chromium preview capture and video download passed.");
 } finally {
   await browser.close();
   server.stop(true);

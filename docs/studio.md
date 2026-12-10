@@ -37,12 +37,16 @@ spectator mode. A normal teleport doesn't change game mode.
    nominal at 20 ticks per second, and the server gives every
    pair of adjacent keys the same amount of time.
 5. Open **Project JSON** to generate, copy, or download the current
-   path. To import one of the [demo paths](demo-lookout.md), copy the
-   contents of the JSON file into the import field and apply it. Export
-   your existing project first: importing replaces its keys and bookmarks.
+   path. To import a [demo path](demo-lookout.md), choose its JSON file
+   or paste the contents, then select **Import scout JSON**. Save a copy
+   before confirming the replacement of existing keys and bookmarks.
 
 Project JSON contains camera data, duration, and optional non-secret viewer
 settings, but no video or token. Keep credentials out of viewer URLs.
+
+Studio follows the browser language when supported; use the header picker
+to switch between English and Spanish. Select a key and use the arrow keys
+(or Home/End) to change selection. Zoom changes only the timeline display.
 
 On desktop, drag or use the keyboard on the dividers to resize the rails
 and timeline. The narrow layout keeps the preview and timeline ahead of
@@ -51,8 +55,20 @@ can point out the controls in place.
 
 ## Record and reset
 
-For a first take, capture the external viewer in OBS. For a reusable
-packet replay, record in the Horizon client with `studio record`.
+1. With Minecraft visible in the embedded viewer, choose **Record preview**.
+2. Choose **Choose Studio tab** and share this Studio tab in the browser picker.
+   Studio records only the preview area and does not ask for audio or a microphone.
+3. Click **Play camera path**. When the move ends, click **Stop recording** in the
+   preview toolbar, then **Download video**.
+
+Use desktop Chrome on localhost (or HTTPS) with support for
+[Element Capture](https://developer.chrome.com/docs/web-platform/element-capture).
+The video is captured at the current preview size, kept locally until it
+is downloaded, and limited to 90 seconds per take. Download it before closing
+Studio or recording another take. The browser will normally save a WebM.
+Other browsers and separate-tab/native viewers can still be captured with OBS.
+
+For a reusable packet replay, record in the Horizon client with `studio record`.
 See the [production guide](cinematic-production.md#6-record-studio-record--mcpr-obs-or-mediarecorder)
 for replay, native MP4 export, and optional audio.
 

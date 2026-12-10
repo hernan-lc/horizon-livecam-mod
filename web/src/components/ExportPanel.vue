@@ -4,12 +4,16 @@ import { t } from "../i18n";
 import { useCockpitContext } from "../composables/useCockpit";
 import IconButton from "./IconButton.vue";
 import ActionGroup from "./ui/ActionGroup.vue";
+import { MAX_PROJECT_BYTES } from "../lib/panelLogic";
 import FormField from "./ui/FormField.vue";
 
 const cockpit = useCockpitContext();
 const { exportOpen, exportText, importText, keyframes, bookmarks } = cockpit;
 const replace = ref(false);
-watch(exportOpen, (open) => { if (!open) replace.value = false; });
+const choosingFile = ref(false);
+const fileError = ref<"project.fileSize" | "project.fileRead">();
+
+watch(exportOpen, (open) => { if (!open) { replace.value = false; fileError.value = undefined; } });
 const cancelImport = ref<HTMLButtonElement | null>(null);
 const applyButton = ref<InstanceType<typeof IconButton> | null>(null);
 
@@ -18,6 +22,24 @@ async function requestImport(): Promise<void> {
   replace.value = true;
   await nextTick();
   cancelImport.value?.focus();
+}
+
+async function chooseFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  fileError.value = undefined;
+  replace.value = false;
+  if (file.size > MAX_PROJECT_BYTES) { fileError.value = "project.fileSize"; return; }
+  choosingFile.value = true;
+  try {
+    importText.value = await file.text();
+  } catch {
+    fileError.value = "project.fileRead";
+  } finally {
+    choosingFile.value = false;
+  }
 }
 
 async function closeConfirmation(): Promise<void> {
@@ -37,6 +59,14 @@ async function closeConfirmation(): Promise<void> {
     </ActionGroup>
     <textarea id="export-out" v-model="exportText" rows="5" readonly class="workspace-input mt-1.5 w-full font-mono"
       :placeholder="t('project.outputPlaceholder')" :aria-label="t('project.output')"></textarea>
+    <div class="mt-3">
+      <FormField :label="t('project.chooseFile')" for-id="project-file">
+        <input id="project-file" type="file" accept=".json,application/json"
+          class="block w-full text-xs file:mr-2 file:rounded file:border file:border-zinc-700 file:bg-zinc-800 file:px-2 file:py-1 file:text-zinc-100"
+          :disabled="choosingFile" @change="chooseFile" />
+      </FormField>
+      <p v-if="fileError" class="mt-1 text-xs text-red-300" role="alert">{{ t(fileError) }}</p>
+    </div>
     <FormField :label="t('project.import')" for-id="import-in" class="mt-2">
       <textarea id="import-in" v-model="importText" rows="4" class="workspace-input w-full font-mono"
         :placeholder="t('project.importPlaceholder')" @input="replace = false"></textarea>
@@ -50,6 +80,6 @@ async function closeConfirmation(): Promise<void> {
       </div>
     </div>
     <IconButton v-else ref="applyButton" id="import-apply" icon="upload" size="sm" class="mt-1.5"
-      :label="t('project.import')" :disabled="!importText.trim()" @click="requestImport" />
+      :label="t('project.import')" :disabled="!importText.trim() || choosingFile" @click="requestImport" />
   </div>
 </template>

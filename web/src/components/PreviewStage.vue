@@ -4,11 +4,13 @@ import { computed, ref, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import StudioIcon from "./ui/StudioIcon.vue";
 import IconButton from "./IconButton.vue";
+import TakeRecorder from "./TakeRecorder.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 
 const cockpit = useCockpitContext();
 const { viewerUrlInput, viewerUrl, viewerVisible, viewerStatus, viewerError, viewerFrameLoaded, viewerFrameKey, statusData, player } = cockpit;
 const settingsOpen = ref(false);
+const viewport = ref<HTMLElement | null>(null);
 const showFrame = computed(() => Boolean(viewerVisible.value && viewerUrl.value));
 const camera = computed(() => player.value.trim() || statusData.value?.camera_player || t('preview.serverCamera'));
 watch(() => [viewerUrl.value, viewerVisible.value], () => { viewerFrameLoaded.value = false; });
@@ -34,6 +36,7 @@ function connectViewer(): void {
         <span class="truncate text-xs text-zinc-400">{{ camera }}</span>
       </div>
       <div class="flex shrink-0 items-center gap-1">
+        <TakeRecorder :viewport="viewport" :preview-ready="showFrame && viewerFrameLoaded" />
         <IconButton id="preview-verify" icon="refresh" size="sm" variant="ghost" :aria-label="t('preview.refresh')" :title="t('preview.refresh')" @click="verify" />
         <IconButton id="viewer-open" icon="external" size="sm" variant="ghost" :aria-label="t('preview.open')" :title="t('preview.open')" :disabled="!viewerUrl" @click="cockpit.openViewer" />
         <IconButton id="viewer-toggle" :icon="viewerVisible ? 'eyeOff' : 'eye'" size="sm" variant="ghost" :aria-label="t(viewerVisible ? 'preview.hide' : 'preview.show')" :disabled="!viewerUrl" @click="cockpit.toggleViewer" />
@@ -41,7 +44,7 @@ function connectViewer(): void {
       </div>
     </div>
 
-    <div class="studio-preview-viewport">
+    <div ref="viewport" class="studio-preview-viewport">
       <iframe v-if="showFrame" :key="viewerFrameKey" id="viewer-frame" :src="viewerUrl"
         :title="t('preview.frame')" allow="cross-origin-isolated" referrerpolicy="no-referrer"
         allowfullscreen @load="viewerFrameLoaded = true" />
