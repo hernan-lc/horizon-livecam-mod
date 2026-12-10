@@ -26,6 +26,11 @@ let sequenceFixture = false;
 let sequenceEndpoint: [number, number, number] | undefined;
 let cutTimer: ReturnType<typeof setTimeout> | undefined;
 let requestedTick = 0;
+let pilotPose = {x: 100, y: 82, z: -152, yaw: 0, pitch: 0};
+let pilotWrites: Array<typeof pilotPose> = [];
+let pilotActiveWrites = 0;
+let maxPilotWrites = 0;
+let pilotBlocked = false;
 const CUT_FIXTURE_MS = 420;
 const actors = [
   { name: "Camera", spectator: true, position: [100, 82, -152], rotation: [34, 9] },
@@ -57,6 +62,27 @@ const server = Bun.serve({
       "Content-Security-Policy": csp, "X-Frame-Options": "DENY", "Content-Type": "text/html; charset=utf-8",
     } });
     if (route === "/assets/app.css" || route === "/assets/app.js") return new Response(Bun.file(path.join(dist, route.slice(1))));
+    if (route === "/v1/agent/camera/pose") {
+      if (req.headers.get("Authorization") !== "Bearer fixture-token") return Response.json({error:"unauthorized"}, {status:401});
+      if (req.method === "POST") {
+        if (pilotBlocked) return Response.json({code:"camera_busy",error:"camera busy"},{status:409});
+        const body = await req.json();
+        assert.equal(body.player, undefined);
+        if (body.op === "aim") {
+          assert.deepEqual(body.target, [305, 128, 610]);
+          pilotPose = {...pilotPose, yaw: 80, pitch: 23};
+        } else {
+          assert.equal(body.op, "set");
+          const {x,y,z,yaw,pitch}=body;
+          pilotPose = {x,y,z,yaw,pitch};
+        }
+        pilotWrites.push(pilotPose);
+        maxPilotWrites = Math.max(maxPilotWrites, ++pilotActiveWrites);
+        await Bun.sleep(55);
+        pilotActiveWrites--;
+      }
+      return Response.json({ok:true,player:"Camera",pose:pilotPose,blocked:pilotBlocked?"path":null});
+    }
     if (req.method === "GET" && route === "/v1/status") {
       return denyConnection || req.headers.get("Authorization") !== "Bearer fixture-token"
         ? Response.json({ error: "unauthorized" }, { status: 401 })
@@ -129,6 +155,47 @@ try {
   await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
   assert(viewerRequests > 0);
 
+  pilotBlocked = true;
+  await page.locator("#pilot-toggle").click();
+  await page.getByText("Stop the camera path or timelapse first.", {exact:true}).waitFor();
+  assert.equal(pilotWrites.length, 0);
+  pilotBlocked = false;
+  await page.locator("#pilot-toggle").click();
+  await page.locator("#pilot-surface").waitFor();
+  const priorZ = pilotPose.z;
+  await page.keyboard.down("w");
+  await page.waitForTimeout(350);
+  await page.keyboard.up("w");
+  await page.waitForTimeout(150);
+  assert(pilotPose.z > priorZ);
+  assert(maxPilotWrites <= 1);
+  const idleWrites = pilotWrites.length;
+  await page.waitForTimeout(170);
+  assert.equal(pilotWrites.length, idleWrites);
+  const surface = (await page.locator("#pilot-surface").boundingBox())!;
+  await page.mouse.move(surface.x+surface.width*.65,surface.y+surface.height*.4);
+  await page.mouse.down();
+  await page.mouse.move(surface.x+surface.width*.65+40,surface.y+surface.height*.4+20,{steps:4});
+  await page.mouse.up();
+  await page.waitForTimeout(220);
+  assert(pilotPose.yaw > 0 && pilotPose.pitch > 0);
+  await page.getByRole("button", { name: "Aim at coordinates" }).click();
+  await page.locator("#pilot-target-x").fill("305");
+  await page.locator("#pilot-target-y").fill("128");
+  await page.locator("#pilot-target-z").fill("610");
+  await page.locator("#pilot-aim-apply").click();
+  await page.locator("#pilot-telemetry").getByText(/80.0° \/ 23.0°/).waitFor();
+  await capture(page, "livecam-pilot.png");
+  await page.locator("#pilot-add-key").click();
+  assert.equal(await page.locator("#keyframes-list button").count(), 1);
+  await page.locator("#pilot-surface").focus();
+  await page.keyboard.press("Escape");
+  await page.locator("#pilot-surface").waitFor({state:"hidden"});
+  await page.locator("#path-clear").click();
+  await page.getByRole("button", {name:"Clear keys", exact:true}).click();
+  await page.locator("#keyframes-list button").first().waitFor({state:"hidden"});
+
+
   if (captureTest) {
     await page.getByRole("button", { name: "Record preview", exact: true }).click();
     await page.locator("#take-begin").click();
@@ -148,6 +215,7 @@ try {
   await page.getByRole("button", { name: "Show preview", exact: true }).last().click();
   await page.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
 
+  for (const [field, value] of [["y", "80"], ["z", "0"], ["yaw", "0"], ["pitch", "0"]]) await page.locator(`#${field}`).fill(value!);
   for (const [name, x] of [["Ridge wide", "100"], ["Village pass", "118"], ["Final reveal", "142"]]) {
     await page.locator("#key-name").fill(name!);
     await page.locator("#x").fill(x!);
@@ -293,6 +361,25 @@ try {
   }
 
   await page.locator("#studio-language").selectOption("es");
+  await page.getByRole("button", {name:"Pilotar cámara", exact:true}).click();
+  await page.locator("#pilot-surface").waitFor();
+  await noPageOverflow(page);
+  await page.locator("#pilot-up").scrollIntoViewIfNeeded();
+  const up = (await page.locator("#pilot-up").boundingBox())!;
+  const beforeY = pilotPose.y;
+  await page.mouse.move(up.x+up.width/2,up.y+up.height/2);
+  await page.mouse.down();
+  await page.waitForTimeout(300);
+  await page.mouse.up();
+  await page.waitForTimeout(175);
+  assert(pilotPose.y > beforeY, `held ascend at ${JSON.stringify(up)} should move ${beforeY} -> ${pilotPose.y}`);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('[data-viewport-mode="compact"]').waitFor();
+  await capture(page, "livecam-pilot-es-mobile.png", true);
+  await page.locator("#pilot-surface").focus();
+  await page.keyboard.press("Escape");
+  await page.locator("#pilot-surface").waitFor({state:"hidden"});
+
   await page.getByRole("heading", { name: "Línea de tiempo", exact: true }).waitFor();
   await page.getByRole("button", { name: "Tomas", exact: true }).waitFor();
   assert.equal(await page.locator("html").getAttribute("lang"), "es");

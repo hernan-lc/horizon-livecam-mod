@@ -126,3 +126,22 @@ does not, the [native window preview tool](native-window-preview.md) can use
 that client's game window as the preview. It is a local capture source only:
 the game must already be running, and Studio still needs its own control
 server. Most users should start with the usual Horizon Web viewer.
+
+## Fly the camera
+
+Select **Fly camera** above a connected preview. The mode always uses the
+server's configured spectator camera, not another player selected in the
+inspector.
+
+- With the preview focused, use **WASD** or the arrows to move, **Space**
+  to rise, and **Q** to descend. Drag the preview to change yaw and pitch.
+- On touch screens, hold the direction buttons and drag the preview to
+  look around. Pick a fine, normal, or fast speed.
+- **Aim at coordinates** turns the camera toward an exact point without
+  moving it. **Add key** saves the last confirmed position and view into the
+  current timeline. Press **Esc** or close the flight controls to exit.
+
+Flight is for framing, not for animating an active path. Stop a path or
+timelapse before flying. Movement releases when the tab loses focus or the
+pointer is cancelled. Control rate is limited by network latency and the
+game tick rate. If an agent is also moving the same camera, take turns.

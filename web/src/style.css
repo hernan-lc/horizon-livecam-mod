@@ -42,6 +42,31 @@ button:focus-visible, input:focus-visible { outline: 2px solid #a9baff; outline-
 .workspace-library-row .text-zinc-500 { color: #a0aabb; }
 
 .studio-preview { min-height: 0; display: flex; flex: 1; flex-direction: column; background: #101217; }
+.studio-preview-with-pilot { position: relative; --preview-toolbar-height: 43px; }
+.studio-preview-with-pilot > .workspace-panel-bar { min-height: var(--preview-toolbar-height); }
+#pilot-overlay-outlet { position: absolute; inset: var(--preview-toolbar-height) 0 0; pointer-events: none; z-index: 3; }
+.pilot-overlay { position: absolute; inset: 0; pointer-events: none; }
+#pilot-surface { position: absolute; inset: 0; pointer-events: auto; touch-action: none; cursor: grab; outline: none; }
+#pilot-surface:active { cursor: grabbing; }
+#pilot-surface:focus-visible { outline: 1px solid #88a2ff; outline-offset: -1px; }
+.pilot-reticle { display: grid; width: 26px; height: 26px; place-items: center; color: white; background: #161a24; border: 1px solid #6a758a; border-radius: 3px; position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); }
+.pilot-panel { pointer-events: auto; position: absolute; left: 8px; bottom: 8px; max-width: calc(100% - 16px); padding: 6px 8px; border: 1px solid #42495a; border-radius: 5px; background: #181b21; font-size: 12px; }
+.pilot-panel-header,.pilot-buttons,.pilot-actions,.pilot-speed { display: flex; align-items: center; gap: 5px; }
+.pilot-panel-header { justify-content: space-between; }
+.pilot-buttons { flex-wrap: wrap; }
+.pilot-tip { margin: 0 0 5px; color: #c4ccd8; }
+.pilot-actions { margin-block: 5px; flex-wrap: wrap; }
+.pilot-readout { color: #aebbe7; font: 10px var(--font-mono); }
+.pilot-target { display: flex; align-items: end; flex-wrap: wrap; gap: 4px; margin-block: 4px; }
+.pilot-target label { display: grid; color: #c4ccd8; }
+.pilot-target input { width: 56px; min-width: 0; padding-inline: 4px; }
+.pilot-buttons button { touch-action: none; }
+@media (max-width: 420px) {
+  .studio-preview-with-pilot > .workspace-panel-bar { gap: 4px; padding-inline: 6px; }
+  .preview-toolbar-actions { gap: 1px; }
+  .studio-preview-with-pilot .workspace-panel-label > span { display: none; }
+  .pilot-panel { max-width: calc(100% - 16px); }
+}
 .studio-preview-viewport { flex: 1; min-height: 0; display: grid; position: relative; isolation: isolate; background: #101217; }
 .studio-preview-viewport iframe { width: 100%; height: 100%; min-height: 0; border: 0; background: #101217; }
 .preview-placeholder { min-height: 100%; display: flex; position: relative; flex-direction: column; align-items: center; justify-content: center; text-align: center; gap: 9px; padding: 20px; }

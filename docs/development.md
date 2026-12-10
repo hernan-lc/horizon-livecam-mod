@@ -71,3 +71,13 @@ bun run tools/validate_browser_recording.ts \
 Use Playwright's Chromium or pass `--chrome-path` to use a local browser.
 For real scene coverage and the required artifacts, see the
 [validation matrix](validation-matrix.md).
+
+
+## Record a user-facing demo
+
+Follow the [UI-first demo rule](../AGENTS.md#ui-first-demos). Use the
+published editor controls for movement, keyframes, playback, and capture.
+An automated browser test may drive these same controls. If one part
+requires a local camera command, include it in the demo notes and say why
+the UI couldn't do it. Keep CLI and authorization tests separate from
+the video evidence.

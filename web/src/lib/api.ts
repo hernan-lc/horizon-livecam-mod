@@ -3,6 +3,7 @@
  * from the in-memory getter on every request and sent only as the
  * `Authorization: Bearer …` header — it is never persisted here.
  */
+import type { CameraPose, CameraPoseState } from "./cameraPilot";
 import type { PathBody, TeleportBody } from "./panelLogic";
 
 export interface ApiResult<T = unknown> {
@@ -83,6 +84,18 @@ export class LivecamApi {
 
   getStatus(): Promise<ApiResult<StatusJson>> {
     return this.request<StatusJson>("/v1/status");
+  }
+
+  getPilotPose(): Promise<ApiResult<CameraPoseState>> {
+    return this.request<CameraPoseState>("/v1/agent/camera/pose");
+  }
+
+  movePilotPose(pose: CameraPose): Promise<ApiResult<CameraPoseState>> {
+    return this.request<CameraPoseState>("/v1/agent/camera/pose", { op: "set", ...pose });
+  }
+
+  aimPilotAt(target: [number, number, number]): Promise<ApiResult<CameraPoseState>> {
+    return this.request<CameraPoseState>("/v1/agent/camera/pose", { op: "aim", target });
   }
 
   getPlayers(): Promise<ApiResult<PlayersJson>> {

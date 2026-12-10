@@ -8,6 +8,8 @@
 
 export const ICON_NAMES = [
   "play",
+  "pilot",
+  "minus",
   "stop",
   "record",
   "refresh",
@@ -52,6 +54,8 @@ const CIRCLE_7 = "M12 12m-7 0a7 7 0 1 0 14 0a7 7 0 1 0-14 0";
 const CIRCLE_3 = "M12 12m-3 0a3 3 0 1 0 6 0a3 3 0 1 0-6 0";
 
 export const ICON_PATHS: Record<IconName, readonly string[]> = {
+  pilot: ["M12 3l8 18-8-4-8 4z", "M12 3v14"],
+  minus: ["M5 12h14"],
   play: ["M7 4.5v15l13-7.5z"],
   record: [CIRCLE_7, CIRCLE_3],
   stop: ["M6 6h12v12H6z"],

@@ -4,6 +4,7 @@ import { computed, ref, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import StudioIcon from "./ui/StudioIcon.vue";
 import IconButton from "./IconButton.vue";
+import CameraPilotPanel from "./CameraPilotPanel.vue";
 import TakeRecorder from "./TakeRecorder.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 
@@ -28,14 +29,15 @@ function connectViewer(): void {
 </script>
 
 <template>
-  <section id="preview-stage" :aria-label="t('preview.heading')" class="studio-preview">
+  <section id="preview-stage" :aria-label="t('preview.heading')" class="studio-preview studio-preview-with-pilot">
     <div class="workspace-panel-bar">
       <div class="workspace-panel-label">
         <h2>{{ t('preview.heading') }}</h2>
         <span class="text-zinc-500">/</span>
         <span class="truncate text-xs text-zinc-400">{{ camera }}</span>
       </div>
-      <div class="flex shrink-0 items-center gap-1">
+      <div class="preview-toolbar-actions flex shrink-0 items-center gap-1">
+        <CameraPilotPanel :ready="showFrame && viewerFrameLoaded" />
         <TakeRecorder :viewport="viewport" :preview-ready="showFrame && viewerFrameLoaded" />
         <IconButton id="preview-verify" icon="refresh" size="sm" variant="ghost" :aria-label="t('preview.refresh')" :title="t('preview.refresh')" @click="verify" />
         <IconButton id="viewer-open" icon="external" size="sm" variant="ghost" :aria-label="t('preview.open')" :title="t('preview.open')" :disabled="!viewerUrl" @click="cockpit.openViewer" />
@@ -60,6 +62,8 @@ function connectViewer(): void {
         </button>
       </div>
     </div>
+
+    <div id="pilot-overlay-outlet"></div>
 
     <WorkspaceDialog v-model="settingsOpen" :title="t('preview.dialog')" title-id="viewer-settings-title">
       <form class="space-y-3" @submit.prevent="connectViewer">

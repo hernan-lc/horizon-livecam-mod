@@ -8,6 +8,8 @@ import { downloadBlob } from "../lib/downloadBlob";
  * (a plain ref) and in Authorization headers.
  */
 import { computed, onUnmounted, reactive, ref, watch, type InjectionKey, inject } from "vue";
+import { type CameraPoseState, parseCameraPose } from "../lib/cameraPilot";
+import { PilotError } from "./useCameraPilot";
 import { useShotSequence } from "./useShotSequence";
 import { t, type MessageKey, type Values } from "../i18n";
 import { displayedProgress, labelKeyframe, pathMetrics, PROGRESS_POLL_WINDOW_MS, NOMINAL_TPS } from "../lib/pathTimeline";
@@ -694,6 +696,32 @@ export function useCockpit() {
     },
   });
 
+  async function pilotResult(request: () => Promise<ApiResult<CameraPoseState>>): Promise<CameraPoseState> {
+    const response = await request();
+    if (!isOkResult(response)) {
+      const error = response.json as { error?: string; code?: string } | null;
+      if (error?.code === "camera_rate_limited" || response.status === 429) throw new PilotError("rate");
+      if (error?.code === "camera_not_spectator" || error?.code === "camera_offline") throw new PilotError("camera");
+      if (error?.code === "camera_busy") throw new PilotError("busy");
+      if (error?.code === "camera_input_expired") throw new PilotError("offline");
+      if (response.status === 404 && !error?.error?.match(/camera|player/i)) throw new PilotError("unsupported");
+      if (response.status === 404 || response.status === 422) throw new PilotError("camera");
+      if (response.status === 0 || response.status >= 500) throw new PilotError("offline");
+      throw new PilotError("failed");
+    }
+    const playerName = response.json?.player;
+    const pose = parseCameraPose(response.json?.pose);
+    if (!playerName || !pose) throw new PilotError("camera");
+    return { player: playerName, pose, blocked: response.json?.blocked };
+  }
+
+  const cameraPilot = {
+    read: () => pilotResult(() => api.getPilotPose()),
+    move: (pose: CameraPoseState["pose"]) => pilotResult(() => api.movePilotPose(pose)),
+    aim: (target: [number, number, number]) => pilotResult(() => api.aimPilotAt(target)),
+    addKey: (state: CameraPoseState) => addKeyframe(state.pose),
+  };
+
   function clearKeyframes(): void {
     keyframes.value = [];
     loadKeyframeAt(-1);
@@ -893,6 +921,7 @@ export function useCockpit() {
     sendPath,
     playingRequest,
     sequence,
+    cameraPilot,
     updateSelectedKeyframe,
     clearKeyframes,
     generateExport: generateExportFromUi,
