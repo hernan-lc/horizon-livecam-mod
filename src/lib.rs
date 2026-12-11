@@ -2,6 +2,8 @@ mod config;
 mod control_panel_inlined;
 mod host_ops;
 mod http;
+mod operator;
+mod pilot;
 mod state;
 
 use mod_api::{
@@ -35,6 +37,10 @@ impl Hooks for Mod {
     fn server_started(&self, _host: &mut dyn ServerHost, _event: &mut ServerStartedEvent) {
         state::SHARED.server_active.store(true, Ordering::SeqCst);
         state::SHARED.current_tick_rate.store(20, Ordering::SeqCst);
+        *state::SHARED
+            .last_pilot_tick
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
         http::reconcile_listener();
     }
 
@@ -68,8 +74,10 @@ impl Hooks for Mod {
 
 fn apply_config(file: &ConfigFile) {
     if file.mod_id == "livecam" {
-        let parsed = config::parse_config(&file.text);
-        *state::lock_config() = parsed;
+        let mut parsed = config::parse_config(&file.text);
+        let mut current = state::lock_config();
+        parsed.pilot_revision = current.pilot_revision.wrapping_add(1);
+        *current = parsed;
     }
 }
 

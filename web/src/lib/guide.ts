@@ -43,6 +43,8 @@ export function startGuide(tourId: GuideTourId = "general"): boolean {
   driver({
     animate: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
     showProgress: true,
+    // Driver.js replaces double-braced tokens with the active step and total.
+    progressText: t("guide.progress", { current: "{{current}}", total: "{{total}}" }),
     allowClose: true,
     skipMissingElement: true,
     nextBtnText: t("guide.next"),

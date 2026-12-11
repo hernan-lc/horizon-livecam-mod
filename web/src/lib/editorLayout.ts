@@ -21,9 +21,9 @@ export const LEFT_RAIL_DEFAULT = 226;
 export const RIGHT_RAIL_MIN = 240;
 export const RIGHT_RAIL_MAX = 560;
 export const RIGHT_RAIL_DEFAULT = 282;
-export const TIMELINE_MIN = 156;
+export const TIMELINE_MIN = 198;
 export const TIMELINE_MAX = 420;
-export const TIMELINE_DEFAULT = 214;
+export const TIMELINE_DEFAULT = 240;
 /** Collapsed rails shrink to an icon strip instead of disappearing. */
 export const RAIL_COLLAPSED_WIDTH = 44;
 /** Keyboard resize step for the splitter handles (Shift = x3). */

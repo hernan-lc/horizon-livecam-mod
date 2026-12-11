@@ -12,6 +12,19 @@
 - `src/state.rs`: live snapshots and camera-path interpolation.
 - `tools/`: Bun CLI, native cinematic runner, and validation harnesses.
 
+## Add a Studio language
+
+1. Add a locale catalog under `web/src/i18n/` typed against the English
+   keys, like the Spanish catalog. Keep interpolation names unchanged;
+   the wording and the order of those names can change.
+2. Register the catalog and the language's own display name in
+   `web/src/i18n/index.ts`. Studio matches regional browser preferences
+   (for example, `es-PE` uses Spanish), and the header picker takes priority.
+3. Run `bun test web/src/i18n/index.test.ts` and the browser smoke test.
+   Format display numbers and dates with the selected locale; keep API
+   numbers, protocol values, user names, and file formats unchanged.
+   For JS-off accessibility, add a labeled fallback to `web/index.html`.
+
 ## Build and check the editor
 
 ```bash
@@ -49,6 +62,11 @@ preview capture and video download. Use a disposable graphical session
 (for example, `xvfb-run -a bun run tools/check_editor_workspace.ts` on
 Linux) and do not point the test at a personal browsing session.
 
+Set `LIVECAM_CAPTURE_AUDIO_SMOKE=1` to add an audible embedded test viewer.
+This mode requires FFmpeg and ffprobe. It verifies a silent recording with
+audio switched off and a two-shot recording with non-silent tab audio and
+no warm-up gap in either track. The tone is a test fixture, not game audio.
+
 ## Browser recording validation
 
 This separate harness needs the running dedicated server with LiveCam,
@@ -71,3 +89,13 @@ bun run tools/validate_browser_recording.ts \
 Use Playwright's Chromium or pass `--chrome-path` to use a local browser.
 For real scene coverage and the required artifacts, see the
 [validation matrix](validation-matrix.md).
+
+
+## Record a user-facing demo
+
+Follow the [UI-first demo rule](../AGENTS.md#ui-first-demos). Use the
+published editor controls for movement, keyframes, playback, and capture.
+An automated browser test may drive these same controls. If one part
+requires a local camera command, include it in the demo notes and say why
+the UI couldn't do it. Keep CLI and authorization tests separate from
+the video evidence.

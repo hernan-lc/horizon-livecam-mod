@@ -86,6 +86,13 @@ inspected pose. Applying the pose explicitly uses
 `POST /v1/camera/teleport`. Viewer setup and project import/export are
 described in the [Studio guide](studio.md).
 
+## Scoped local camera control
+
+[`GET/POST /v1/agent/camera/pose`](camera-agent.md#http-contract) reads, moves
+or aims only the configured spectator. Studio uses the existing owner
+credential; a local agent may instead use the [optional scoped token and JSON CLI](camera-agent.md).
+It does not expose the regular API to that token.
+
 ## GET /v1/status
 
 Snapshot refreshed at every server-tick end:
@@ -104,12 +111,14 @@ Snapshot refreshed at every server-tick end:
   "last_error": null,
   "listener": { "bind": "127.0.0.1:8765", "enabled": true },
   "camera_player": "CameraBot",
+  "timelapse_player": null,
   "current_tick_rate": 20
 }
 ```
 
-`active_path` is `null` when no path is running. `last_error` is the most
-recent execution/bind error, or `null`.
+`active_path` is `null` when no path is running. `timelapse_player` is
+the active timelapse owner, or `null`. `last_error` is the most recent
+execution/bind error, or `null`.
 
 ## GET /v1/players
 
@@ -152,6 +161,10 @@ mod's areas for the player.
 - The body teleports to the first point immediately, then every
   `path_teleport_interval_ticks`, and finally to the exact last point.
 - One active path at a time; starting a new path replaces the old one.
+- Path start returns `started_tick`, also present in the active-path
+  snapshot. Clients can detect replacement paths before advancing a
+  sequence. A refused path teleport clears the path and sets
+  `last_error`; a cleared path alone does not prove it reached its endpoint.
 
 ## POST /v1/camera/stop
 

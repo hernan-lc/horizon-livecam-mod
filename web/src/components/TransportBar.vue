@@ -4,13 +4,15 @@ import { computed } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import { keysNeededToPlay, MAX_PATH_POINTS } from "../lib/panelLogic";
 import { keyFraction, timecode } from "../lib/pathTimeline";
+import ShotSequencePanel from "./ShotSequencePanel.vue";
 import IconButton from "./IconButton.vue";
 
 const cockpit = useCockpitContext();
 const { effectiveSelectedKeyframeIndex: selected, keyframes, canPlayPath, pathStatus, playingRequest } = cockpit;
-const { duration, progress: live, displayDuration: serverDuration } = pathStatus;
-const position = computed(() => live.value ?? keyFraction(selected.value, keyframes.value.length));
-const canPlay = computed(() => canPlayPath.value && duration.value !== null && !playingRequest.value);
+const { running } = cockpit.sequence;
+const { duration, progress: live, paintedProgress, displayDuration: serverDuration } = pathStatus;
+const position = computed(() => paintedProgress.value ?? keyFraction(selected.value, keyframes.value.length));
+const canPlay = computed(() => canPlayPath.value && duration.value !== null && !playingRequest.value && !running.value);
 const playHint = computed(() => {
   if (keyframes.value.length > MAX_PATH_POINTS) return t("timeline.max", { count: MAX_PATH_POINTS });
   const missing = keysNeededToPlay(keyframes.value);
@@ -31,6 +33,6 @@ const playHint = computed(() => {
       <IconButton id="camerastop" icon="stop" size="sm" variant="ghost" :aria-label="t('transport.stop')" :title="t('transport.stop')" @click="cockpit.stopCamera" />
       <IconButton icon="chevronRight" size="sm" variant="ghost" :aria-label="t('transport.next')" :disabled="selected >= keyframes.length - 1" @click="cockpit.selectKeyframe(selected + 1)" />
     </div>
-    <span class="transport-mode" :class="{ 'transport-live': live !== null }">{{ t(live === null ? 'transport.path' : 'transport.live') }}</span>
+    <ShotSequencePanel />
   </div>
 </template>

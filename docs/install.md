@@ -47,7 +47,9 @@ bind = "127.0.0.1:8765"
 token = "change-me"
 camera_player = "CameraBot"
 cors_origin = ""
-path_teleport_interval_ticks = 2
+path_teleport_interval_ticks = 1
+allow_world_commands = false
+allow_camera_player_commands = false
 ```
 
 Replace `change-me` with a random secret of at least 16 characters

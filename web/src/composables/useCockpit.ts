@@ -8,8 +8,14 @@ import { downloadBlob } from "../lib/downloadBlob";
  * (a plain ref) and in Authorization headers.
  */
 import { computed, onUnmounted, reactive, ref, watch, type InjectionKey, inject } from "vue";
-import { t, type MessageKey, type Values } from "../i18n";
-import { labelKeyframe, pathMetrics } from "../lib/pathTimeline";
+import type { MinecraftAction } from "../lib/minecraftPresets";
+import { type CameraPoseState, parseCameraPose } from "../lib/cameraPilot";
+import { PilotError } from "./useCameraPilot";
+import { useShotSequence } from "./useShotSequence";
+import { t, type MessageKey } from "../i18n";
+import { renderLocalized, StudioInputError, type LocalizedMessage, type MessageParams } from "../i18n/error";
+import { selectionAfterMove } from "../lib/timelineEditing";
+import { displayedProgress, pathMetrics, PROGRESS_POLL_WINDOW_MS, NOMINAL_TPS } from "../lib/pathTimeline";
 import { LivecamApi, type ApiResult, type PlayerJson, type StatusJson } from "../lib/api";
 import * as L from "../lib/panelLogic";
 import type { Bookmark, Keyframe, ValidatedPose } from "../lib/panelLogic";
@@ -18,8 +24,12 @@ import type { EditorLayout, PaneId } from "../lib/editorLayout";
 
 const PROJECT_FILE_NAME = "livecam-scouting.json";
 const PATH_POLL_INITIAL_MS = 150;
-const PATH_POLL_INTERVAL_MS = 450;
+const PATH_POLL_INTERVAL_MS = PROGRESS_POLL_WINDOW_MS;
 const PATH_POLL_MISS_LIMIT = 3;
+// Give read polls a short timeout; mutating routes can wait up to ten
+// seconds for a server tick. A timeout is unconfirmed, never "cancelled".
+const SEQUENCE_STATUS_TIMEOUT_MS = 2500;
+const SEQUENCE_MUTATION_TIMEOUT_MS = 10_500;
 
 export interface PoseForm {
   x: string;
@@ -38,11 +48,9 @@ export function useCockpit() {
 
   const pose = reactive<PoseForm>({ x: "0", y: "80", z: "0", yaw: "0", pitch: "0" });
   const chunkRadius = ref("4");
-  const pathDuration = ref("8000");
   const tickRate = ref("20");
 
   const bookmarks = ref<Bookmark[]>(L.loadBookmarks(storage));
-  const keyframes = ref<Keyframe[]>(L.loadKeyframes(storage));
   const bookmarkName = ref("");
   const keyframeName = ref("");
 
@@ -54,8 +62,8 @@ export function useCockpit() {
   const selectedKeyframeIndex = ref(-1);
   // Short one-liners only: detail lives in chip/button tooltips.
   const viewerMessage = ref<MessageKey>("preview.empty");
-  const viewerError = ref("");
-  const viewerStatus = computed(() => viewerError.value ? t("common.error", { detail: viewerError.value }) : t(viewerMessage.value));
+  const viewerError = ref<LocalizedMessage>();
+  const viewerStatus = computed(() => viewerError.value ? renderLocalized(t, viewerError.value) : t(viewerMessage.value));
 
   // Help Center drawer (hidden until requested from the header Help
   // button). Its state lives here so the header and the drawer share it.
@@ -131,21 +139,92 @@ export function useCockpit() {
   const autoRefresh = ref(false);
   const autoInterval = ref("2");
 
-  type Feedback = { key: MessageKey; values?: Values; raw?: string };
-  const feedback = ref<Feedback>({ key: "common.ready" });
-  const outText = computed(() => feedback.value.raw ?? t(feedback.value.key, feedback.value.values));
+  const feedback = ref<LocalizedMessage & { raw?: string }>({ key: "common.ready" });
+  const outText = computed(() => {
+    const translated = renderLocalized(t, feedback.value);
+    return feedback.value.raw ? `${translated}\n\n${feedback.value.raw}` : translated;
+  });
   const exportText = ref("");
   const importText = ref("");
 
   const api = new LivecamApi(() => token.value);
+  const playingRequest = ref(false);
+  const sequence = useShotSequence({
+    storage, notify,
+    isPersistent: L.isPersistentStorage(storage),
+    mutatingPath: () => playingRequest.value,
+    player: playerValue,
+    onSelection: () => loadKeyframeAt(0),
+    transport: {
+      status: async () => {
+        const result = await api.getStatus(AbortSignal.timeout(SEQUENCE_STATUS_TIMEOUT_MS));
+        return isOkResult(result) ? result.json : null;
+      },
+      stage: async ([x, y, z, yaw, pitch], name) => {
+        const body = L.buildTeleportBody({ x, y, z, yaw, pitch }, name);
+        const result = await api.teleport(body, AbortSignal.timeout(SEQUENCE_MUTATION_TIMEOUT_MS));
+        return isOkResult(result);
+      },
+      send: async (body) => {
+        cancelPathWatch();
+        const result = await call(() => api.sendPath(body, AbortSignal.timeout(SEQUENCE_MUTATION_TIMEOUT_MS)));
+        return { accepted: isOkResult(result), startedTick: result?.json?.started_tick };
+      },
+      cancel: async (name) => {
+        const result = await call(() => api.stopCamera({ player: name }, AbortSignal.timeout(SEQUENCE_MUTATION_TIMEOUT_MS)));
+        if (!isOkResult(result)) throw new Error("Camera did not confirm stop");
+        const status = await api.getStatus(AbortSignal.timeout(SEQUENCE_STATUS_TIMEOUT_MS));
+        if (isOkResult(status) && status.json) {
+          statusRequestId++;
+          statusData.value = status.json;
+        }
+      },
+      onStatus(status) {
+        statusRequestId++;
+        statusData.value = status;
+      },
+    },
+  });
+  const { keyframes, duration: pathDuration } = sequence;
+  const editingDuration = ref<string>();
+  const effectiveDuration = computed(() => editingDuration.value ?? pathDuration.value);
+  function setEditingDuration(duration: string | undefined): void { editingDuration.value = duration; }
+  function setPathDuration(duration: string): void {
+    sequence.edit({ keyframes: keyframes.value, duration });
+  }
   let autoTimer: ReturnType<typeof setInterval> | null = null;
 
-  const stickySummary = computed(() => t(feedback.value.key, feedback.value.values));
-  const metrics = computed(() => pathMetrics(pathDuration.value, statusData.value));
+  const stickySummary = computed(() => renderLocalized(t, feedback.value));
+  const metrics = computed(() => pathMetrics(effectiveDuration.value, statusData.value));
+  const paintedProgress = ref<number | null>(null);
+  let paintFrame: number | undefined;
+  const stopPainting = () => {
+    if (paintFrame !== undefined) cancelAnimationFrame(paintFrame);
+    paintFrame = undefined;
+  };
+  watch(statusData, status => {
+    stopPainting();
+    const current = metrics.value.progress;
+    paintedProgress.value = current;
+    const ticks = status?.active_path?.duration_ticks;
+    if (current === null || !ticks || typeof requestAnimationFrame === "undefined" ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const receivedAt = performance.now();
+    const rate = status?.current_tick_rate ?? NOMINAL_TPS;
+    const draw = (now: number) => {
+      paintedProgress.value = displayedProgress(current, now - receivedAt, ticks, rate);
+      if (now - receivedAt < PROGRESS_POLL_WINDOW_MS) paintFrame = requestAnimationFrame(draw);
+      else paintFrame = undefined;
+    };
+    paintFrame = requestAnimationFrame(draw);
+  }, { flush: "sync" });
+  onUnmounted(stopPainting);
   const pathStatus = {
     duration: computed(() => metrics.value.duration),
     progress: computed(() => metrics.value.progress),
     progressOnDraft: computed(() => metrics.value.progressOnDraft),
+    paintedProgress,
+    paintedOnDraft: computed(() => metrics.value.progressOnDraft !== null ? paintedProgress.value : null),
     displayDuration: computed(() => metrics.value.displayDuration),
     wallTime: computed(() => metrics.value.wallTime),
   };
@@ -166,17 +245,18 @@ export function useCockpit() {
     })),
   );
 
-  function notify(key: MessageKey, values?: Values): void {
+  function notify(key: MessageKey, values?: MessageParams): void {
     feedback.value = { key, ...(values ? { values } : {}) };
   }
   function reportError(e: unknown): void {
-    feedback.value = { key: "feedback.failed", raw: e instanceof Error ? e.message : String(e) };
+    feedback.value = e instanceof StudioInputError ? e.detail : { key: "feedback.failed", raw: e instanceof Error ? e.message : String(e) };
   }
   function reportResult(result: ApiResult): void {
     feedback.value = {
       key: isOkResult(result) ? "feedback.requestOk" : "feedback.requestFailed",
       values: { status: result.status || "—" },
-      raw: result.status + " " + result.text,
+      // Raw server diagnostics are deliberately not rewritten or translated.
+      raw: result.text,
     };
   }
   function playerValue(): string {
@@ -234,9 +314,6 @@ export function useCockpit() {
   function persistBookmarks(): void {
     L.saveBookmarks(storage, L.BOOKMARKS_KEY, bookmarks.value);
   }
-  function persistKeyframes(): void {
-    L.saveKeyframes(storage, L.KEYFRAMES_KEY, keyframes.value);
-  }
 
   function savePlayerBookmark(playerInfo: PlayerJson, playerPose: ValidatedPose & { yaw: number; pitch: number }): void {
     const name = bookmarkName.value.trim() || t("library.playerPose", { name: playerInfo.name ?? t("library.player") });
@@ -269,9 +346,8 @@ export function useCockpit() {
       notify("timeline.max", { count: L.MAX_PATH_POINTS });
       return false;
     }
-    keyframes.value = [...keyframes.value, validated];
+    if (!sequence.edit({ keyframes: [...keyframes.value, validated], duration: pathDuration.value })) return false;
     loadKeyframeAt(keyframes.value.length - 1);
-    persistKeyframes();
     return true;
   }
 
@@ -375,7 +451,7 @@ export function useCockpit() {
     selectedKeyframeIndex.value = -1;
     keyframeName.value = typeof playerInfo.name === "string" ? playerInfo.name : "";
     setPoseInputs(playerPoseValue);
-    notify("library.loaded", { name: playerInfo.name || t("library.player") });
+    notify("library.loaded", translate => ({ name: playerInfo.name || translate("library.player") }));
   }
 
   function addPlayerToPath(playerInfo: PlayerJson, playerPoseValue: ValidatedPose & { yaw: number; pitch: number }): void {
@@ -389,13 +465,14 @@ export function useCockpit() {
         pitch: playerPoseValue.pitch,
       })
     ) {
-      notify("library.added", { name: playerInfo.name || t("library.player") });
+      notify("library.added", translate => ({ name: playerInfo.name || translate("library.player") }));
     }
   }
 
   /* ----- direct camera controls ----- */
 
   function teleport(): void {
+    if (sequence.running.value) return;
     send(
       () => L.buildTeleportBody(poseFromInputs(), playerValue()),
       (body) => api.teleport(body),
@@ -417,6 +494,7 @@ export function useCockpit() {
   }
 
   async function stopCamera(): Promise<void> {
+    if (sequence.running.value) { sequence.stop(); return; }
     const result = await call(() => api.stopCamera(playerField()));
     if (isOkResult(result)) {
       cancelPathWatch();
@@ -445,6 +523,7 @@ export function useCockpit() {
   }
 
   async function setTickRate(): Promise<void> {
+    if (sequence.running.value) return;
     let rate: number;
     try {
       rate = L.parseTickRate(tickRate.value);
@@ -457,6 +536,7 @@ export function useCockpit() {
   }
 
   function timelapseStart(): void {
+    if (sequence.running.value) return;
     send(
       () => L.buildTimelapseStartBody(poseFromInputs(), tickRate.value, playerValue()),
       (body) => api.timelapseStart(body),
@@ -547,39 +627,67 @@ export function useCockpit() {
   function selectKeyframe(index: number): void {
     const keyframe = loadKeyframeAt(index);
     const selected = selectedKeyframeIndex.value;
-    if (keyframe) notify("timeline.selected", { number: selected + 1, name: labelKeyframe(keyframe, selected, t) });
+    if (keyframe) notify("timeline.selected", translate => ({
+      number: selected + 1,
+      name: keyframe.name?.trim() || translate("timeline.key", { number: selected + 1 }),
+    }));
+  }
+
+  const copiedKey = ref<Keyframe>();
+  const canPasteKey = computed(() => Boolean(copiedKey.value) && !sequence.editingLocked.value &&
+    keyframes.value.length < L.MAX_PATH_POINTS);
+
+  function copyKeyframe(index: number): boolean {
+    const keyframe = keyframes.value[index];
+    if (!keyframe || sequence.editingLocked.value) return false;
+    copiedKey.value = { ...keyframe };
+    notify("timeline.copied");
+    return true;
+  }
+
+  function pasteKeyframe(afterIndex?: number): number | null {
+    if (!canPasteKey.value || !copiedKey.value) return null;
+    const insertion = afterIndex !== undefined && afterIndex >= 0 && afterIndex < keyframes.value.length
+      ? afterIndex + 1 : keyframes.value.length;
+    const next = [...keyframes.value];
+    next.splice(insertion, 0, { ...copiedKey.value });
+    if (!sequence.edit({ keyframes: next, duration: pathDuration.value })) return null;
+    loadKeyframeAt(insertion);
+    notify("timeline.pasted", { position: insertion + 1 });
+    return insertion;
   }
 
   function duplicateSelectedKeyframe(): void {
     const index = effectiveSelectedKeyframeIndex.value;
     const keyframe = keyframes.value[index];
     if (!keyframe || keyframes.value.length >= L.MAX_PATH_POINTS) return;
-    keyframes.value = [
+    const next = [
       ...keyframes.value.slice(0, index + 1),
       { ...keyframe },
       ...keyframes.value.slice(index + 1),
     ];
+    if (!sequence.edit({ keyframes: next, duration: pathDuration.value })) return;
     loadKeyframeAt(index + 1);
-    persistKeyframes();
     notify("timeline.added", { number: index + 2 });
   }
 
-  function moveKeyframe(index: number, delta: number): void {
+  function moveKeyframe(index: number, delta: number): boolean {
     const target = index + delta;
-    keyframes.value = L.moveItem<Keyframe>(keyframes.value, index, delta);
-    if (target >= 0 && target < keyframes.value.length) {
-      if (selectedKeyframeIndex.value === index) selectedKeyframeIndex.value = target;
-      else if (selectedKeyframeIndex.value === target) selectedKeyframeIndex.value = index;
-    }
-    persistKeyframes();
+    if (!Number.isInteger(target) || !Number.isInteger(index) || target === index || index < 0 ||
+      index >= keyframes.value.length || target < 0 || target >= keyframes.value.length) return false;
+    const next = L.moveItem<Keyframe>(keyframes.value, index, delta);
+    if (!sequence.edit({ keyframes: next, duration: pathDuration.value })) return false;
+    selectedKeyframeIndex.value = selectionAfterMove(selectedKeyframeIndex.value, index, target);
+    notify("timeline.moved", { position: target + 1 });
+    return true;
   }
 
   function deleteKeyframe(index: number): void {
     const selected = selectedKeyframeIndex.value;
-    keyframes.value = L.removeItemAt<Keyframe>(keyframes.value, index);
+    const next = L.removeItemAt<Keyframe>(keyframes.value, index);
+    if (!sequence.edit({ keyframes: next, duration: pathDuration.value })) return;
     if (selected === index) loadKeyframeAt(index);
     else if (selected > index) selectedKeyframeIndex.value = selected - 1;
-    persistKeyframes();
   }
 
   function addCurrentPoseAsKeyframe(): void {
@@ -613,28 +721,51 @@ export function useCockpit() {
         name: keyframeName.value.trim() || undefined,
         x: point[0], y: point[1], z: point[2], yaw: point[3], pitch: point[4],
       });
-      keyframes.value = keyframes.value.map((frame, i) => i === index ? next : frame);
-      persistKeyframes();
-      notify("timeline.updated", { number: index + 1 });
+      const edited = keyframes.value.map((frame, i) => i === index ? next : frame);
+      if (sequence.edit({ keyframes: edited, duration: pathDuration.value })) notify("timeline.updated", { number: index + 1 });
     } catch (e) { reportError(e); }
   }
 
-  const playingRequest = ref(false);
   async function sendPath(): Promise<void> {
-    if (playingRequest.value) return;
+    if (playingRequest.value || sequence.running.value) return;
     playingRequest.value = true;
     try {
-      const body = L.buildPathBody(keyframes.value, pathDuration.value, playerValue());
+      const body = L.buildPathBody(keyframes.value, effectiveDuration.value, playerValue());
       const result = await call(() => api.sendPath(body));
       if (isOkResult(result)) watchRunningPath();
     } catch (e) { reportError(e); }
     finally { playingRequest.value = false; }
   }
 
+  async function pilotResult(request: () => Promise<ApiResult<CameraPoseState>>): Promise<CameraPoseState> {
+    const response = await request();
+    if (!isOkResult(response)) {
+      const error = response.json as { error?: string; code?: string } | null;
+      if (error?.code === "camera_rate_limited" || response.status === 429) throw new PilotError("rate");
+      if (error?.code === "camera_not_spectator" || error?.code === "camera_offline") throw new PilotError("camera");
+      if (error?.code === "camera_busy") throw new PilotError("busy");
+      if (error?.code === "camera_input_expired") throw new PilotError("offline");
+      if (response.status === 404 && !error?.error?.match(/camera|player/i)) throw new PilotError("unsupported");
+      if (response.status === 404 || response.status === 422) throw new PilotError("camera");
+      if (response.status === 0 || response.status >= 500) throw new PilotError("offline");
+      throw new PilotError("failed");
+    }
+    const playerName = response.json?.player;
+    const pose = parseCameraPose(response.json?.pose);
+    if (!playerName || !pose) throw new PilotError("camera");
+    return { player: playerName, pose, blocked: response.json?.blocked };
+  }
+
+  const cameraPilot = {
+    read: () => pilotResult(() => api.getPilotPose()),
+    move: (pose: CameraPoseState["pose"]) => pilotResult(() => api.movePilotPose(pose)),
+    aim: (target: [number, number, number]) => pilotResult(() => api.aimPilotAt(target)),
+    addKey: (state: CameraPoseState) => addKeyframe(state.pose),
+  };
+
   function clearKeyframes(): void {
-    keyframes.value = [];
+    if (!sequence.edit({ keyframes: [], duration: pathDuration.value })) return;
     loadKeyframeAt(-1);
-    persistKeyframes();
     notify("timeline.cleared");
   }
 
@@ -686,11 +817,15 @@ export function useCockpit() {
   }
 
   function importExport(): void {
+    if (sequence.editingLocked.value) return;
     try {
       const parsed = L.parseScoutExportImport(importText.value);
+      if (parsed.keyframes.length > L.MAX_PATH_POINTS) {
+        notify("timeline.max", { count: L.MAX_PATH_POINTS });
+        return;
+      }
+      sequence.edit({ keyframes: parsed.keyframes, duration: parsed.durationMs ?? pathDuration.value });
       bookmarks.value = parsed.bookmarks;
-      keyframes.value = parsed.keyframes;
-      if (parsed.durationMs !== undefined) pathDuration.value = parsed.durationMs;
       if (parsed.player !== undefined) player.value = parsed.player;
       if (parsed.viewerUrl !== undefined) {
         viewerUrl.value = L.saveViewerUrl(storage, L.VIEWER_URL_KEY, parsed.viewerUrl);
@@ -699,7 +834,6 @@ export function useCockpit() {
       }
       loadKeyframeAt(0);
       persistBookmarks();
-      persistKeyframes();
       notify("project.imported", { keys: keyframes.value.length, bookmarks: bookmarks.value.length });
     } catch (e) {
       reportError(e);
@@ -715,9 +849,9 @@ export function useCockpit() {
   }
 
   function updateViewer(run: () => void): void {
-    viewerError.value = "";
+    viewerError.value = undefined;
     try { run(); } catch (e) {
-      viewerError.value = e instanceof Error ? e.message : String(e);
+      viewerError.value = e instanceof StudioInputError ? e.detail : { key: "preview.unavailable" };
       reportError(e);
     }
   }
@@ -739,7 +873,7 @@ export function useCockpit() {
       const url = persistViewerUrl();
       if (!url) { notify("preview.missing"); return; }
       const result = L.openViewerInNewTab(url);
-      if (result.status === "error") throw new Error(result.message);
+      if (result.status === "error") throw new StudioInputError(result.message, { key: "preview.unavailable" });
       notify("preview.opened");
     });
   }
@@ -764,6 +898,8 @@ export function useCockpit() {
     pose,
     chunkRadius,
     pathDuration,
+    setPathDuration,
+    setEditingDuration,
     tickRate,
     bookmarks,
     keyframes,
@@ -825,10 +961,19 @@ export function useCockpit() {
     selectKeyframe,
     moveKeyframe,
     duplicateSelectedKeyframe,
+    copyKeyframe,
+    pasteKeyframe,
+    canPasteKey,
     deleteKeyframe,
     addCurrentPoseAsKeyframe,
     sendPath,
     playingRequest,
+    sequence,
+    cameraPilot,
+    minecraftOperator: {
+      grants: () => api.getMinecraftGrants(),
+      run: (preset: MinecraftAction) => api.runMinecraftPreset(preset),
+    },
     updateSelectedKeyframe,
     clearKeyframes,
     generateExport: generateExportFromUi,

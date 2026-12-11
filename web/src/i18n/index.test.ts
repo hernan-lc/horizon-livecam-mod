@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { createLocalePreference, LOCALE_STORAGE_KEY, messages, resolveLocale, translator, type MessageKey } from "./index";
-import { type StorageLike } from "../lib/panelLogic";
+import { normalizeViewerUrl, validatePose, type StorageLike } from "../lib/panelLogic";
+import { buildAutoplayViewerUrl } from "../lib/helpCenter";
+import { renderLocalized, StudioInputError } from "./error";
 
 const variables = (message: string) => [...message.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
 
@@ -35,6 +37,25 @@ describe("editor localization", () => {
     expect(settings.t("timeline.heading")).toBe("Timeline");
     expect(createLocalePreference(storage, ["es-PE"]).locale.value).toBe("en");
     expect([...data]).toEqual([[LOCALE_STORAGE_KEY, "en"]]);
+  });
+
+  test("existing validation feedback re-renders in the selected language and keeps values", () => {
+    function validation(run: () => unknown): StudioInputError {
+      try { run(); } catch (error) {
+        if (error instanceof StudioInputError) return error;
+        throw error;
+      }
+      throw new Error("Expected a UI validation error");
+    }
+    const en = translator("en");
+    const es = translator("es");
+    const pose = validation(() => validatePose({ x: 0, y: 80, z: 0, pitch: 91 }));
+    expect(renderLocalized(en, pose.detail)).toBe("Pitch: enter a number from -90 to 90.");
+    expect(renderLocalized(es, pose.detail)).toBe("Inclinación: introduce un número entre -90 y 90.");
+    const apiOnly = validation(() => normalizeViewerUrl("ftp://example.invalid/"));
+    expect(renderLocalized(es, apiOnly.detail)).toMatch(/URL HTTP o HTTPS válida/);
+    const relay = validation(() => buildAutoplayViewerUrl({ relayUrl: "https://example.invalid/" }));
+    expect(renderLocalized(es, relay.detail)).toMatch(/empiece por ws:\/\/ o wss:\/\//);
   });
 
   test("language switching works even when browser storage is disabled", () => {

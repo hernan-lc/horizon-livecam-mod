@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { t, type MessageKey } from "../i18n";
+import { locale, t, type MessageKey } from "../i18n";
+import { computed } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import type { PlayerJson } from "../lib/api";
 import { formatCompactPose, type Bookmark, type ValidatedPose } from "../lib/panelLogic";
@@ -20,9 +21,10 @@ const modes: Record<string, MessageKey> = {
   adventure: "library.modeAdventure",
   spectator: "library.modeSpectator",
 };
+const coordinates = computed(() => new Intl.NumberFormat(locale.value, { maximumFractionDigits: 2, useGrouping: false }).format);
 const playerName = (player: PlayerJson) => player.name || t("library.player");
 function modeLabel(player: PlayerJson): string {
-  const mode = player.spectator ? "spectator" : player.game_mode?.toLowerCase() ?? "";
+  const mode = player.spectator ? "spectator" : typeof player.game_mode === "string" ? player.game_mode.toLowerCase() : "";
   return t(Object.hasOwn(modes, mode) ? modes[mode]! : "library.modeUnknown");
 }
 function playerActions(player: PlayerJson, pose: (ValidatedPose & { yaw: number; pitch: number }) | null): SceneAction[] {
@@ -64,7 +66,7 @@ function bookmarkActions(bookmark: Bookmark): SceneAction[] {
       </li>
       <SceneItem v-for="(row, index) in playerRows" :key="row.player.uuid || row.player.name || index"
         :name="playerName(row.player)" :badge="modeLabel(row.player)"
-        :coordinates="row.pose ? formatCompactPose(row.pose) : t('library.noPose')" :actions="playerActions(row.player, row.pose)" />
+        :coordinates="row.pose ? formatCompactPose(row.pose, coordinates) : t('library.noPose')" :actions="playerActions(row.player, row.pose)" />
     </ul>
   </PanelSection>
   <PanelSection :title="t('library.bookmarks')" icon="bookmark" section-id="bookmarks">
@@ -77,7 +79,7 @@ function bookmarkActions(bookmark: Bookmark): SceneAction[] {
         <EmptyState compact icon="bookmark" :title="t('library.noBookmarks')" :description="t('library.noBookmarksHint')" />
       </li>
       <SceneItem v-for="bookmark in bookmarks" :key="bookmark.name" :name="bookmark.name"
-        :coordinates="formatCompactPose(bookmark)" :actions="bookmarkActions(bookmark)" />
+        :coordinates="formatCompactPose(bookmark, coordinates)" :actions="bookmarkActions(bookmark)" />
     </ul>
   </PanelSection>
 </template>

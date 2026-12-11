@@ -197,7 +197,7 @@ stop with the player omitted and let it target the active owner.
   start with `points`) moves the body piecewise-linearly through
   `[x, y, z, yaw, pitch]` points: equal time per segment, shortest-angle
   yaw, body teleported to the first point immediately, then every
-  `path_teleport_interval_ticks` (default 2, clamped 1..20 in config) and
+  `path_teleport_interval_ticks` (default 1, clamped 1..20 in config) and
   exactly onto the last point. Smaller interval tracks entities more
   accurately at more teleport/network cost. One path at a time; a new path
   replaces the old.

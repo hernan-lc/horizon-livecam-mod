@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { t } from "../i18n";
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import StudioIcon from "./ui/StudioIcon.vue";
 import IconButton from "./IconButton.vue";
+import CameraPilotPanel from "./CameraPilotPanel.vue";
 import TakeRecorder from "./TakeRecorder.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 
@@ -12,6 +13,18 @@ const { viewerUrlInput, viewerUrl, viewerVisible, viewerStatus, viewerError, vie
 const settingsOpen = ref(false);
 const viewport = ref<HTMLElement | null>(null);
 const showFrame = computed(() => Boolean(viewerVisible.value && viewerUrl.value));
+const fullscreen = ref(false);
+const fullscreenSupported = typeof document !== "undefined" && document.fullscreenEnabled;
+function syncFullscreen(): void { fullscreen.value = document.fullscreenElement === viewport.value && viewport.value !== null; }
+async function toggleFullscreen(): Promise<void> {
+  if (!viewport.value) return;
+  try {
+    if (document.fullscreenElement === viewport.value) await document.exitFullscreen();
+    else await viewport.value.requestFullscreen();
+  } catch { /* the browser may deny this in an embedded window */ }
+}
+onMounted(() => document.addEventListener("fullscreenchange", syncFullscreen));
+onUnmounted(() => document.removeEventListener("fullscreenchange", syncFullscreen));
 const camera = computed(() => player.value.trim() || statusData.value?.camera_player || t('preview.serverCamera'));
 watch(() => [viewerUrl.value, viewerVisible.value], () => { viewerFrameLoaded.value = false; });
 
@@ -28,23 +41,30 @@ function connectViewer(): void {
 </script>
 
 <template>
-  <section id="preview-stage" :aria-label="t('preview.heading')" class="studio-preview">
+  <section id="preview-stage" :aria-label="t('preview.heading')" class="studio-preview studio-preview-with-pilot">
     <div class="workspace-panel-bar">
       <div class="workspace-panel-label">
         <h2>{{ t('preview.heading') }}</h2>
         <span class="text-zinc-500">/</span>
         <span class="truncate text-xs text-zinc-400">{{ camera }}</span>
       </div>
-      <div class="flex shrink-0 items-center gap-1">
+      <div class="preview-toolbar-actions flex shrink-0 items-center gap-1">
+        <CameraPilotPanel :ready="showFrame && viewerFrameLoaded" />
         <TakeRecorder :viewport="viewport" :preview-ready="showFrame && viewerFrameLoaded" />
         <IconButton id="preview-verify" icon="refresh" size="sm" variant="ghost" :aria-label="t('preview.refresh')" :title="t('preview.refresh')" @click="verify" />
         <IconButton id="viewer-open" icon="external" size="sm" variant="ghost" :aria-label="t('preview.open')" :title="t('preview.open')" :disabled="!viewerUrl" @click="cockpit.openViewer" />
         <IconButton id="viewer-toggle" :icon="viewerVisible ? 'eyeOff' : 'eye'" size="sm" variant="ghost" :aria-label="t(viewerVisible ? 'preview.hide' : 'preview.show')" :disabled="!viewerUrl" @click="cockpit.toggleViewer" />
+        <IconButton id="viewer-fullscreen" icon="fullscreen" size="sm" variant="ghost"
+          :aria-label="t('preview.fullscreen')" :title="t('preview.fullscreen')"
+          :disabled="!showFrame || !fullscreenSupported" @click="toggleFullscreen" />
         <IconButton id="viewer-settings" icon="edit" size="sm" variant="ghost" :aria-label="t('preview.settings')" :title="t('preview.settings')" @click="settingsOpen = true" />
       </div>
     </div>
 
     <div ref="viewport" class="studio-preview-viewport">
+      <button v-if="fullscreen" type="button" class="workspace-button fullscreen-exit" @click="toggleFullscreen">
+        {{ t("preview.exitFullscreen") }}
+      </button>
       <iframe v-if="showFrame" :key="viewerFrameKey" id="viewer-frame" :src="viewerUrl"
         :title="t('preview.frame')" allow="cross-origin-isolated" referrerpolicy="no-referrer"
         allowfullscreen @load="viewerFrameLoaded = true" />
@@ -61,13 +81,16 @@ function connectViewer(): void {
       </div>
     </div>
 
+    <div id="pilot-overlay-outlet"></div>
+
     <WorkspaceDialog v-model="settingsOpen" :title="t('preview.dialog')" title-id="viewer-settings-title">
       <form class="space-y-3" @submit.prevent="connectViewer">
         <label class="workspace-field" for="viewer-url">{{ t('preview.url') }}
-          <input id="viewer-url" v-model="viewerUrlInput" type="url" spellcheck="false" placeholder="https://…" />
+          <input id="viewer-url" v-model="viewerUrlInput" type="url" spellcheck="false" placeholder="https://…" :aria-invalid="Boolean(viewerError)"
+            :aria-describedby="viewerError ? 'viewer-url-error' : undefined" />
         </label>
         <p class="text-xs text-zinc-400">{{ t('preview.note') }}</p>
-        <p v-if="viewerError" class="text-sm text-red-300" role="alert">{{ viewerStatus }}</p>
+        <p v-if="viewerError" id="viewer-url-error" class="text-sm text-red-300" role="alert">{{ viewerStatus }}</p>
         <button id="viewer-save" type="submit" class="workspace-button workspace-button-primary">{{ t('preview.save') }}</button>
       </form>
     </WorkspaceDialog>
