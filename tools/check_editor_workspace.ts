@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { chromium, type Page } from "playwright";
+import { chromium, type Locator, type Page } from "playwright";
 
 const root = new URL("..", import.meta.url).pathname;
 const dist = path.join(root, "web/dist");
@@ -426,6 +426,8 @@ try {
   assert.equal(commands[1]?.route, "/v1/camera/stop");
 
   await page.locator("#workspace-export").click();
+  assert(!await page.locator("#export-out").count(), "raw JSON stays out of the normal backup dialog");
+  await page.locator("#backup-advanced-toggle").click();
   await page.locator("#export-generate").click();
   const json = JSON.parse(await page.locator("#export-out").inputValue());
   assert.equal(json.keyframes[1].x, 122);
@@ -442,6 +444,8 @@ try {
   assert.equal(await page.locator("#keyframes-list button").count(), 2);
   assert.equal(await page.locator("#x").inputValue(), "142", "deletion loads the newly selected pose");
   await page.locator("#workspace-export").click();
+  assert(!await page.locator("#export-out").count(), "raw JSON stays out of the normal backup dialog");
+  await page.locator("#backup-advanced-toggle").click();
   await page.locator("#import-in").fill(JSON.stringify(json));
   await page.locator("#import-apply").click();
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -468,12 +472,15 @@ try {
   const projectPaths = ["01-lookout.json", "02-village-reveal.json"].map(filename =>
     path.join(root, "docs/examples/lookout", filename));
   await page.locator("#workspace-export").click();
+  assert(!await page.locator("#export-out").count(), "raw JSON stays out of the normal backup dialog");
+  await page.locator("#backup-advanced-toggle").click();
   await page.locator("#project-file").setInputFiles({ name: "too-big.json", mimeType: "application/json", buffer: Buffer.alloc(3 * 1024 * 1024) });
   await page.getByRole("dialog").getByRole("alert").getByText("Project files must be 2 MB or smaller.").waitFor();
   await page.keyboard.press("Escape");
   for (const file of projectPaths) {
     const project = JSON.parse(await readFile(file, "utf8"));
     await page.locator("#workspace-export").click();
+    await page.locator("#backup-advanced-toggle").click();
     await page.locator("#project-file").setInputFiles(file);
     await page.locator("#import-apply").click();
     await page.getByRole("button", { name: "Replace project data", exact: true }).click();
@@ -491,16 +498,25 @@ try {
 
   sequenceFixture = true;
   await page.getByRole("button", {name: "Shots", exact: true}).click();
+  await page.locator("#sequence-backups").click();
+  await page.getByRole("dialog", { name: "Backups", exact: true }).waitFor();
   await page.locator("#sequence-files").setInputFiles(projectPaths);
+  await page.locator("#backup-save").focus();
+  await page.locator("#timeline-shot-strip button").nth(2).waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#sequence-open").click();
   await page.locator("#sequence-list li").nth(2).waitFor();
   // Keep the original editor draft through import; remove it explicitly when
   // checking the old two-shot backup scenario.
   await page.getByRole("button", {name: "Remove shot", exact: true}).first().click();
   await page.getByRole("button", {name: "Move shot down", exact: true}).first().click();
   assert.match(await page.locator("#sequence-list li").first().innerText(), /02-village-reveal/);
+  await page.locator("#sequence-backups").click();
   const shotListDownload = page.waitForEvent("download");
-  await page.getByRole("button", {name: "Save shot list", exact: true}).click();
+  await page.locator("#backup-save").click();
   assert.equal((await shotListDownload).suggestedFilename(), "livecam-sequence.json");
+  await page.keyboard.press("Escape");
+  await page.locator("#sequence-open").click();
   const beforeSequence = commands.length;
   await page.locator("#sequence-play").click();
   await page.locator(".timeline-shot-label").filter({hasText:"02-village-reveal"}).waitFor();
@@ -584,6 +600,134 @@ try {
   await authoring.locator("#timeline-undo").click();
   await keyButtons.last().click();
   assert.equal(await authoring.locator("#x").inputValue(), "102");
+
+  // Actions use only the visible timeline, not the host or OS clipboard.
+  const sequenceText = () => shotButtons.allTextContents();
+  const beforeOrder = await sequenceText();
+  const ridgeId = await shotButtons.first().getAttribute("data-shot-id");
+  const valleyId = await shotButtons.last().getAttribute("data-shot-id");
+  const middle = async (locator: Locator) => {
+    const rect = await locator.boundingBox();
+    assert(rect);
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+  };
+  async function startTimelineDrag(selector: string) {
+    const row = authoring.locator(selector);
+    const start = await middle(row.first());
+    const end = await middle(row.last());
+    await authoring.mouse.move(start.x, start.y);
+    await authoring.mouse.down();
+    await authoring.mouse.move(end.x, end.y, { steps: 12 });
+    await authoring.locator("[data-drop-target=after]").waitFor();
+  }
+  await startTimelineDrag("#timeline-shot-strip button");
+  assert.deepEqual(await sequenceText(), beforeOrder, "dragging only shows a destination, not a mutation");
+  await capture(authoring, "livecam-shot-drop-cue.png");
+  await authoring.mouse.up();
+  assert.equal(await shotButtons.first().getAttribute("data-shot-id"), valleyId);
+  assert.equal(await shotButtons.last().getAttribute("data-shot-id"), ridgeId);
+  await authoring.locator("#timeline-undo").click();
+  assert.deepEqual(await sequenceText(), beforeOrder);
+
+  await shotButtons.first().click();
+  await keyButtons.first().press("Control+c");
+  await shotButtons.last().click();
+  await authoring.locator("#timeline-paste-key").click();
+  assert.equal(await keyButtons.count(), 3);
+  assert.equal(await authoring.locator("#x").inputValue(), "100", "paste retains copied coordinates from the other shot");
+  await authoring.locator("#timeline-undo").click();
+  assert.equal(await keyButtons.count(), 2);
+  await startTimelineDrag("#keyframes-list button");
+  await capture(authoring, "livecam-keyframe-drop-cue.png");
+  await authoring.mouse.up();
+  assert.match(await keyButtons.first().getAttribute("aria-label") ?? "", /End/);
+  await authoring.locator("#timeline-undo").click();
+  assert.match(await keyButtons.first().getAttribute("aria-label") ?? "", /Start/);
+
+  await shotButtons.last().press("Meta+c");
+  await shotButtons.first().press("Control+v");
+  assert.equal(await shotButtons.count(), 3);
+  assert.equal(await authoring.locator("#timeline-shot-name").inputValue(), "Valley");
+  assert.notEqual(await shotButtons.nth(1).getAttribute("data-shot-id"), valleyId);
+  await authoring.locator("#timeline-undo").click();
+  await shotButtons.nth(2).waitFor({state: "detached"});
+  assert.equal(await shotButtons.count(), 2);
+  await shotButtons.first().click();
+  await authoring.locator("#timeline-shot-name").press("Control+v");
+  assert.equal(await shotButtons.count(), 2, "text-field shortcuts never paste into the timeline");
+
+  await startTimelineDrag("#timeline-shot-strip button");
+  await authoring.keyboard.press("Escape");
+  await authoring.mouse.up();
+  assert.deepEqual(await sequenceText(), beforeOrder, "Escape cancels an active drag");
+
+  // Make the shot strip actually overflow; holding near its edge scrolls
+  // into the offscreen slots, still without mutating until drop.
+  await authoring.setViewportSize({ width: 700, height: 810 });
+  await shotButtons.first().click();
+  await authoring.locator("#timeline-copy-shot").click();
+  for (let i = 0; i < 11; i++) await authoring.locator("#timeline-paste-shot").click();
+  await shotButtons.first().click();
+  const lane = authoring.locator(".timeline-shot-strip");
+  await lane.evaluate(el => { el.scrollLeft = 0; });
+  const laneBox = await lane.boundingBox();
+  assert(laneBox);
+  const mouseStart = await middle(shotButtons.first());
+  await authoring.mouse.move(mouseStart.x, mouseStart.y);
+  await authoring.mouse.down();
+  await authoring.mouse.move(laneBox.x + laneBox.width - 12, mouseStart.y, { steps: 12 });
+  await authoring.waitForFunction(() => (document.querySelector(".timeline-shot-strip")?.scrollLeft ?? 0) > 16);
+  await authoring.keyboard.press("Escape");
+  await authoring.mouse.up();
+  for (let i = 0; i < 11; i++) await authoring.locator("#timeline-undo").click();
+  await shotButtons.nth(2).waitFor({state: "detached"});
+  await authoring.setViewportSize({ width: 1512, height: 900 });
+  assert.deepEqual(await sequenceText(), beforeOrder);
+
+  const mobile = await browser.newPage({ viewport: { width: 360, height: 800 }, hasTouch: true, isMobile: true,
+    reducedMotion: "reduce", locale: "en-US" });
+  try {
+    const mobileKeys = mobile.locator("#keyframes-list button");
+    await mobile.goto(baseUrl);
+    await mobile.locator("#timeline-new-shot").tap();
+    for (const [x, name] of [["1","One"],["2","Two"],["3","Three"]]) {
+      await mobile.locator("#x").fill(x!);
+      await mobile.locator("#key-name").fill(name!);
+      await mobile.locator("#path-add-current").tap();
+    }
+    await mobileKeys.first().tap();
+    await mobile.locator("#timeline-copy-key").tap();
+    await mobile.locator("#timeline-paste-key").tap();
+    assert.equal(await mobileKeys.count(), 4);
+    await mobile.locator("#timeline-undo").tap();
+    await mobileKeys.first().tap();
+    await mobile.getByRole("button", {name: "Move selected key later", exact: true}).tap();
+    assert.match(await mobileKeys.first().getAttribute("aria-label") ?? "", /Two/);
+    const motion = await mobile.locator(".timeline-edit-cue").evaluate(el => getComputedStyle(el).animationName);
+    assert.equal(motion, "none", "mobile reduced motion removes cue animation");
+    await noPageOverflow(mobile);
+    await capture(mobile, "livecam-editing-mobile.png", true);
+
+    // Send genuine touch input through Chromium rather than synthetic DOM
+    // events. Confirm the horizontal gesture reorders and leaves scroll APIs
+    // free for vertical page gestures and edge-autoscrolling.
+    await mobileKeys.last().scrollIntoViewIfNeeded();
+    const keyLane = mobile.locator(".timeline-scroll");
+    await keyLane.evaluate(el => { el.scrollLeft = 0; });
+    const touch = await mobile.context().newCDPSession(mobile);
+    const start = await middle(mobileKeys.first());
+    const edge = await keyLane.boundingBox();
+    assert(edge);
+    const finish = { x: edge.x + edge.width - 8, y: start.y };
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [start] });
+    for (let i = 1; i <= 6; i++) {
+      await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ y: start.y, x: start.x + (finish.x - start.x) * i / 6 }] });
+    }
+    await mobile.locator("#keyframes-list li:last-child[data-drop-target=after]").waitFor({timeout: 4000});
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    assert.match(await mobileKeys.last().getAttribute("aria-label") ?? "", /Two/);
+    await touch.detach();
+  } finally { await mobile.close(); }
 
   // Recovery is separate from same-session demo: refresh proves autosave.
   await authoring.reload();
