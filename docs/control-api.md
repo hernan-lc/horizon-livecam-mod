@@ -5,8 +5,8 @@ Base URL (default): `http://127.0.0.1:8765`
 - Every `/v1/*` request needs `Authorization: Bearer <token>` where the
   token is `token` from `livecam-server.toml` (>= 16 chars; the listener
   does not start otherwise).
-- `GET /` serves the same-origin HTML scouting cockpit without auth and never
-  embeds or stores the token (see [GET / — scouting cockpit panel](#get--scouting-cockpit-panel)).
+- `GET /` serves the same-origin LiveCam Studio page without auth and never
+  embeds or stores the token (see [Studio response](#studio-assets)).
 - `OPTIONS` is answered for preflight. `Access-Control-Allow-Origin` is
   sent only when the request `Origin` exactly equals the configured
   `cors_origin`; otherwise no CORS headers are sent (same-origin use).
@@ -36,8 +36,9 @@ Base URL (default): `http://127.0.0.1:8765`
 
 ## Related documentation
 
-- [`../README.md`](../README.md) — what the mod is/is not, architecture,
-  install, streaming vs. recording paths, security boundary, limitations.
+- [`../README.md`](../README.md) — project overview and demo.
+- [Installation](install.md) — server setup and the local trust boundary.
+- [Studio guide](studio.md) — the operator-facing editor workflow.
 - [`cinematic-production.md`](cinematic-production.md) — operator workflow
   for shooting multi-biome cinematics (scouting, camera-body placement,
   paths/tick rates, recording choices, safe reset, troubleshooting).
@@ -45,8 +46,7 @@ Base URL (default): `http://127.0.0.1:8765`
   scenes (biomes, mobs, light/weather, moves, shaders, streaming vs.
   timelapse); a plan until executed.
 
-This file is the endpoint contract; the other two assume it rather than
-repeat it.
+This page documents the HTTP contract, not the layout of the editor.
 
 ## Configuration file location
 
@@ -57,143 +57,41 @@ placed at `SERVER/world/serverconfig/livecam-server.toml` and wins when
 present. When neither exists, the game writes the registered default into
 `config/` (i.e. `SERVER/config/livecam-server.toml`) on first start.
 
-## GET / — scouting cockpit panel
+## Studio assets
 
-Serves the same-origin Vue cockpit shell without auth, plus its built
-assets at the stable routes `GET /assets/app.js` and
-`GET /assets/app.css` (the editable source is the Vite + Vue 3 +
-TypeScript + Tailwind app in `web/`). The compiled assets are embedded
-in the generated `src/control_panel_inlined.rs` (regenerate with
-`bun run build:web && bun run tools/generate_control_panel_inlined.ts`
-after changing `web/`) because native-build staging copies only `.rs`
-sources, not adjacent build outputs. The page
-never contains the configured token: paste it into the token field per
-session, where it lives only in page memory/input (sent as the
-`Authorization` header) — it is **never** written to `localStorage`, cookies,
-or any export. The panel is a control/scouting cockpit only: **the mod
-server does not render video**; rendering is done by the external Horizon
-Web/native viewer (below).
+Serves LiveCam Studio and two stable same-origin assets without auth:
 
-The HTML response carries panel-only clickjacking/security headers —
-`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and a
-Content-Security-Policy (`frame-ancestors 'none'`; `default-src 'none'`
-on its own — `'none'` beside another source is invalid and ignored;
-`script-src 'self'` and `style-src 'self'` for the external
-`/assets/app.js|css` with no `'unsafe-inline'`; `connect-src 'self'`
-for `/v1/*`; `frame-src http: https:` so the panel can still frame the
-operator-entered external viewer) — while `/v1/*` API/auth responses
-do not carry them and keep exact bearer auth and exact-origin CORS
-unchanged. The scout-export download needs no `blob:` allowance: it
-clicks a top-level `<a download>` at a `blob:` object URL, which is not
-a CSP-gated fetch/navigation (and the panel cannot be framed, so
-Firefox's in-frame `frame-src` blob-download quirk does not apply);
-`blob:` remains only in `img-src`. The JS/CSS asset
-responses carry `nosniff` and `Cache-Control: no-cache` (unhashed
-names must revalidate after an upgrade) with `text/javascript` /
-`text/css` content types.
+| Route | Content type |
+|---|---|
+| `/` | `text/html` |
+| `/assets/app.js` | `text/javascript` |
+| `/assets/app.css` | `text/css` |
 
-Results and errors appear both in the full output `<pre id="out">` in the
-collapsible output at the bottom of the page and as a one-line summary in
-the sticky “Last result” bar at the top (with a link to the full output),
-so feedback is visible from any control without scrolling to the end.
-Auto-refresh silently updates live status without replacing that feedback
-or jumping scroll. Actions are inline SVG icon buttons (no external
-assets) with hover/focus tooltips.
+The HTML never contains a configured token. Studio holds the operator's
+token in page memory and sends it as a bearer header. It is not kept in
+storage, cookies, or project exports. The optional viewer URL must use
+HTTP(S) and may be saved in browser storage; do not put credentials in it.
 
-The panel is a preview-first editor workspace; its surfaces call:
+The HTML sends `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+and a CSP with `default-src 'none'`, `frame-ancestors 'none'`, same-origin
+`script-src`/`style-src`/`connect-src`, and `frame-src http: https:` for
+the external viewer. There is no `unsafe-inline` or COOP/COEP header on
+the Studio page. The JS/CSS responses send `nosniff` and
+`Cache-Control: no-cache`. These panel headers do not change the
+bearer authentication or exact-origin CORS rules for `/v1/*`.
 
-- **Preview stage (center) & transport bar:** token + optional `player`
-  fields in the header (blank player = the configured `camera_player`).
-  An optional, non-secret viewer URL (http/https only; blank allowed) is
-  kept in `localStorage` (`livecam.viewerUrl.v1`) under the preview and
-  can be saved, opened in a new tab, or shown/hidden as an iframe.
-  New-tab opens use `noopener,noreferrer` (the opened page gets no
-  `window.opener` handle — no reverse tabnabbing); because that severs
-  the handle, `window.open` may return null even on success, so the panel
-  reports “requested” rather than falsely claiming the browser blocked
-  the tab (if no tab appears, allow popups and retry, or use the iframe).
-  That viewer is the external Horizon Web/native renderer — if
-  framing/mixed-content rules block the iframe, use the new-tab button.
-  The iframe carries `allow="cross-origin-isolated"` (harmless for
-  non-isolated viewers) and keeps `referrerpolicy="no-referrer"`; the
-  panel adds no COOP/COEP headers. The transport bar under the preview
-  repeats Teleport, Play path, Stop, Add key, Timelapse start/stop, and
-  Refresh (`GET /v1/status` / `/v1/players`), with a key/duration/
-  readiness summary.
-- **Help Center (header Help button; hidden until requested):** a
-  slide-over drawer mirroring live cockpit state. Its **Minecraft
-  render checklist** verifies only what this page can know — server
-  known/on (`/v1/status`), camera body online (player list), and
-  viewer URL saved/embedded plus the iframe `load` event. Resources
-  loaded, viewer joined (the server player list cannot distinguish
-  this viewer from a native client), and Minecraft pixels visible
-  are **manual/external checks** in the viewer itself: the cockpit
-  cannot inspect cross-origin DOM or pixels, and *Viewer ready*
-  means only that `load` fired. Minecraft appears in the preview
-  only once the server is on, a viewer has joined as the camera
-  player, resources have loaded, and terrain has streamed in —
-  all inside the external viewer. The **Preview setup** builder
-  takes non-secret inputs (viewer base, default the saved viewer
-  URL or `http://127.0.0.1:8080/`, explicit paths such as
-  `/horizon.html` preserved; server address, default
-  `127.0.0.1:25565`; relay URL, default `ws://127.0.0.1:8081/`;
-  camera name, defaulting to the `/v1/status` `camera_player` then
-  the header player field) and generates exactly
-  `<viewer-base>?autoplay=1&camera=1&resources=local-resources.zip&env=HORIZON_COSMETICS%3D0&relay=<encodeURIComponent(relay)>&args=<encodeURIComponent("--control --server <addr> --name <camera> --render-distance 2")>`,
-  with Apply to preview (saves the viewer URL and shows it), Copy
-  URL, and Open in new tab (`noopener,noreferrer`); builder inputs
-  persist under `livecam.autoplay.v1` as non-secret `localStorage`
-  only — the token is never persisted. The builder automatically
-  sends `env=HORIZON_COSMETICS=0` (the one-thread WASM cosmetics-fetch
-  crash workaround; harmless for a camera preview) and a low
-  `--render-distance 2` for embeds, raiseable manually once the
-  preview works. **Viewer compatibility:**
-  for embedded one-thread previews use a no-threads build needing no
-  cross-origin isolation (`web/build.sh --no-threads …`) or a
-  compatible single-file/JSPI page; the threaded build needs
-  isolation from both the viewer host and the embedding context,
-  which this panel cannot grant to an external viewer. Hardware GPU
-  WebGPU is strongly recommended — software SwiftShader may join but
-  often loses the WebGPU device; on this VM Chrome needed
-  `--enable-unsafe-webgpu --enable-features=Vulkan,UseSkiaRenderer --ignore-gpu-blocklist`
-  for NVIDIA Turing. The drawer
-  also launches the bundled driver.js tours (Render setup, Camera
-  path, Timelapse, Editor layout; the header Guide button still
-  runs the general tour; missing targets skip safely, CSP
-  unchanged) and a troubleshooting accordion (blank/black viewer,
-  stuck resources, joins without chunks/mobs, active server without
-  a camera body, black timelapse video, GPU/SwiftShader performance).
-- **Keyframe timeline (bottom):** keyframe cards from the current
-  pose/bookmarks/player poses, in playback order — click to load into
-  the inspector, reorder, delete, clear — plus `duration_ms`, then
-  `POST /v1/camera/path` (at least 2 keyframes) or camera stop.
-  Keyframes persist under `livecam.keyframes.v1`.
-- **Scene library (left rail):** live players (manual refresh of
-  `GET /v1/status` / `GET /v1/players`, or auto-refresh every 1–60 s;
-  name/position/rotation/mode per player; load pose, bookmark, or add
-  to the timeline from a row) and bookmarks (name + save the current
-  pose or a player pose, load, edit-by-overwrite, add to timeline, or
-  delete; stored only in `localStorage` as `livecam.bookmarks.v1` —
-  non-secret poses, never the token). **Share · Export/import** sits at
-  the bottom of this rail: it generates/copies/downloads JSON labelled
-  `kind: "livecam-scouting-data"` with `bookmarks`, `keyframes`, `points`
-  (`[x,y,z,yaw,pitch]`), `duration_ms`, optional `player`/`viewer_url`,
-  and an explanatory `note`, and imports such a payload back (replacing
-  the current bookmarks/keyframes). It is planning/scouting data, not a
-  full shot-config schema, and contains/imports no token.
-- **Inspector (right rail):** manual and automatic controls together,
-  core actions first. *Manual camera* drives
-  `POST /v1/camera/teleport` (blank yaw/pitch omitted) and
-  `/v1/camera/stop`, with `x/y/z/yaw/pitch` inputs validated in the page
-  before sending (finite; pitch −90..90; the server's coordinate
-  limits). *Automatic · Path & timelapse* adds the current pose as a
-  key, plays the timeline path, and starts/stops a timelapse
-  (`POST /v1/timelapse/start` / `/v1/timelapse/stop` as below; recording
-  still happens in the external viewer/browser). Lower in the rail,
-  *Advanced · Server controls* holds the remaining direct controls:
-  `/v1/camera/view-center` (set/clear), `/v1/camera/chunk-area`
-  (set/clear, radius 0–32 from its field), and `POST /v1/tick-rate`
-  (the tick rate timelapse start uses).
+Studio starts paths via `POST /v1/camera/path` and polls
+`GET /v1/status` for progress. Selecting a key only changes the
+inspected pose. Applying the pose explicitly uses
+`POST /v1/camera/teleport`. Viewer setup and project import/export are
+described in the [Studio guide](studio.md).
+
+## Scoped local camera control
+
+[`GET/POST /v1/agent/camera/pose`](camera-agent.md#http-contract) reads, moves
+or aims only the configured spectator. Studio uses the existing owner
+credential; a local agent may instead use the [optional scoped token and JSON CLI](camera-agent.md).
+It does not expose the regular API to that token.
 
 ## GET /v1/status
 
@@ -213,12 +111,14 @@ Snapshot refreshed at every server-tick end:
   "last_error": null,
   "listener": { "bind": "127.0.0.1:8765", "enabled": true },
   "camera_player": "CameraBot",
+  "timelapse_player": null,
   "current_tick_rate": 20
 }
 ```
 
-`active_path` is `null` when no path is running. `last_error` is the most
-recent execution/bind error, or `null`.
+`active_path` is `null` when no path is running. `timelapse_player` is
+the active timelapse owner, or `null`. `last_error` is the most recent
+execution/bind error, or `null`.
 
 ## GET /v1/players
 
@@ -261,6 +161,10 @@ mod's areas for the player.
 - The body teleports to the first point immediately, then every
   `path_teleport_interval_ticks`, and finally to the exact last point.
 - One active path at a time; starting a new path replaces the old one.
+- Path start returns `started_tick`, also present in the active-path
+  snapshot. Clients can detect replacement paths before advancing a
+  sequence. A refused path teleport clears the path and sets
+  `last_error`; a cleared path alone does not prove it reached its endpoint.
 
 ## POST /v1/camera/stop
 
@@ -335,7 +239,7 @@ Typical sequence: `POST /v1/timelapse/start` (mod) → `studio record start
 The `recording_note` in timelapse responses states this split explicitly
 because the server mod does not render video and cannot record by itself.
 `tools/validate_browser_recording.ts` exercises exactly this sequence
-end-to-end (see the README's validation section).
+end-to-end (see [browser recording validation](development.md#browser-recording-validation)).
 
 ## Native client control audio capture (not HTTP endpoints)
 

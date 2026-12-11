@@ -15,6 +15,8 @@
  * never claims the iframe `load` event proves Minecraft rendered.
  */
 
+import { translator, type MessageKey, type Translate } from "../i18n";
+import { StudioInputError } from "../i18n/error";
 import { isBlank, type StorageLike } from "./panelLogic.ts";
 import type { ViewerEmbedState } from "./editorLayout.ts";
 
@@ -81,10 +83,10 @@ function viewerBaseForBuild(raw: unknown): string {
   try {
     url = new URL(text);
   } catch {
-    throw new Error("viewer base URL must be a valid http(s) URL");
+    throw new StudioInputError("viewer base URL must be a valid http(s) URL", { key: "help.viewerInvalid" });
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error("viewer base URL must be a valid http(s) URL");
+    throw new StudioInputError("viewer base URL must be a valid http(s) URL", { key: "help.viewerInvalid" });
   }
   // Preserve an explicit path such as /horizon.html; drop any old query.
   return `${url.origin}${url.pathname}`;
@@ -98,18 +100,18 @@ function relayForBuild(raw: unknown): string {
   try {
     url = new URL(text);
   } catch {
-    throw new Error("relay URL must be a valid ws(s) URL");
+    throw new StudioInputError("relay URL must be a valid ws(s) URL", { key: "help.relayInvalid" });
   }
   if (url.protocol !== "ws:" && url.protocol !== "wss:") {
-    throw new Error("relay URL must be a valid ws(s) URL");
+    throw new StudioInputError("relay URL must be a valid ws(s) URL", { key: "help.relayInvalid" });
   }
   return url.href;
 }
 
-function tokenForBuild(raw: unknown, fallback: string, label: string): string {
+function tokenForBuild(raw: unknown, fallback: string, label: string, field: MessageKey): string {
   const text = trimStr(raw);
   if (!text) return fallback;
-  if (/\s/.test(text)) throw new Error(`${label} must not contain spaces`);
+  if (/\s/.test(text)) throw new StudioInputError(`${label} must not contain spaces`, { key: "validation.noSpaces", values: t => ({ field: t(field) }) });
   return text;
 }
 
@@ -127,9 +129,9 @@ function tokenForBuild(raw: unknown, fallback: string, label: string): string {
  */
 export function buildAutoplayViewerUrl(input: Partial<AutoplaySettings> = {}): string {
   const base = viewerBaseForBuild(input.viewerBase);
-  const server = tokenForBuild(input.serverAddress, DEFAULT_SERVER_ADDRESS, "server address");
+  const server = tokenForBuild(input.serverAddress, DEFAULT_SERVER_ADDRESS, "server address", "help.serverAddress");
   const relay = relayForBuild(input.relayUrl);
-  const camera = tokenForBuild(input.cameraName, DEFAULT_CAMERA_NAME, "camera name");
+  const camera = tokenForBuild(input.cameraName, DEFAULT_CAMERA_NAME, "camera name", "help.camera");
   const args = `--control --server ${server} --name ${camera} --render-distance ${AUTOPLAY_RENDER_DISTANCE}`;
   return (
     `${base}?autoplay=1&camera=1&resources=${AUTOPLAY_RESOURCES}` +
@@ -271,119 +273,29 @@ export interface RenderChecklistItem {
  * are always manual checks; join is knowable only as "the server
  * player list shows the camera player" (any client looks the same).
  */
-export function renderChecklist(input: RenderChecklistInput): RenderChecklistItem[] {
-  const cameraName = input.cameraPlayer.trim();
-  const cameraLabel = cameraName || "camera player";
-
-  const server: RenderChecklistItem = !input.serverKnown
-    ? {
-        id: "server",
-        label: "Server known / on",
-        detail: "Status not read yet — choose Verify or Refresh to read /v1/status.",
-        status: "unknown",
-      }
-    : input.serverActive
-      ? {
-          id: "server",
-          label: "Server known / on",
-          detail: "Last /v1/status reported the server active.",
-          status: "pass",
-        }
-      : {
-          id: "server",
-          label: "Server known / on",
-          detail: "Last status reported the server inactive or unreachable.",
-          status: "fail",
-        };
-
-  const camera: RenderChecklistItem = !input.serverKnown
-    ? {
-        id: "camera",
-        label: "Camera body online",
-        detail: "Unknown until status and players are refreshed.",
-        status: "unknown",
-      }
-    : input.cameraOnline
-      ? {
-          id: "camera",
-          label: "Camera body online",
-          detail: `${cameraLabel} is in the last player list.`,
-          status: "pass",
-        }
-      : {
-          id: "camera",
-          label: "Camera body online",
-          detail: `${cameraLabel} is not online — it must join the server to be driven.`,
-          status: "fail",
-        };
-
-  const viewer: RenderChecklistItem =
+const CHECKLIST_LABELS: Record<RenderChecklistId, MessageKey> = {
+  server: "check.server", camera: "check.camera", viewer: "check.viewer",
+  resources: "check.resources", joined: "check.joined", pixels: "check.pixels",
+};
+const english = translator("en");
+export function renderChecklist(input: RenderChecklistInput, t: Translate = english): RenderChecklistItem[] {
+  const name = input.cameraPlayer.trim() || t("workspace.cameraPlayer");
+  const item = (id: RenderChecklistId, status: RenderChecklistStatus, detail: MessageKey): RenderChecklistItem => ({
+    id, status, label: t(CHECKLIST_LABELS[id]), detail: t(detail, { name }),
+  });
+  return [
+    !input.serverKnown ? item("server", "unknown", "check.serverUnknown")
+      : input.serverActive ? item("server", "pass", "check.serverActive") : item("server", "fail", "check.serverIdle"),
+    !input.serverKnown ? item("camera", "unknown", "check.cameraUnknown")
+      : input.cameraOnline ? item("camera", "pass", "check.cameraOnline") : item("camera", "fail", "check.cameraOffline"),
     input.viewer === "embedded"
-      ? input.frameLoaded
-        ? {
-            id: "viewer",
-            label: "Viewer URL saved / embedded",
-            detail: "Viewer URL saved, embedded, and its iframe load event fired. “Viewer ready” means load only — not rendered pixels.",
-            status: "pass",
-          }
-        : {
-            id: "viewer",
-            label: "Viewer URL saved / embedded",
-            detail: "Embedded, waiting for the iframe load event. Rendering stays in the external viewer.",
-            status: "unknown",
-          }
-      : input.viewer === "hidden"
-        ? {
-            id: "viewer",
-            label: "Viewer URL saved / embedded",
-            detail: "A viewer URL is saved but hidden — choose Show preview to embed it.",
-            status: "fail",
-          }
-        : {
-            id: "viewer",
-            label: "Viewer URL saved / embedded",
-            detail: "No viewer URL saved — build and apply one in Preview setup below.",
-            status: "fail",
-          };
-
-  const resources: RenderChecklistItem = {
-    id: "resources",
-    label: "Viewer resources loaded (external)",
-    detail:
-      "Manual check in the external viewer: wait until resources (local-resources.zip) finished loading. This page cannot inspect the cross-origin viewer.",
-    status: "manual",
-  };
-
-  const joined: RenderChecklistItem = !input.serverKnown
-    ? {
-        id: "joined",
-        label: "Viewer joined — server shows camera player",
-        detail: "Unknown until status is read; then confirm the camera player appears in the player list.",
-        status: "unknown",
-      }
-    : input.cameraOnline
-      ? {
-          id: "joined",
-          label: "Viewer joined — server shows camera player",
-          detail: `Server shows ${cameraLabel} online. Confirm that entry is this viewer — native/other clients look identical here.`,
-          status: "pass",
-        }
-      : {
-          id: "joined",
-          label: "Viewer joined — server shows camera player",
-          detail: "Camera player not online yet — the viewer has not joined as it, or it disconnected.",
-          status: "fail",
-        };
-
-  const pixels: RenderChecklistItem = {
-    id: "pixels",
-    label: "Minecraft pixels visible (external viewer)",
-    detail:
-      "Manual check: look at the external viewer itself. Minecraft appears there only after resources load and the player joins; this cockpit cannot see cross-origin pixels.",
-    status: "manual",
-  };
-
-  return [server, camera, viewer, resources, joined, pixels];
+      ? input.frameLoaded ? item("viewer", "pass", "check.frameLoaded") : item("viewer", "unknown", "check.frameLoading")
+      : input.viewer === "hidden" ? item("viewer", "fail", "check.frameHidden") : item("viewer", "fail", "check.frameMissing"),
+    item("resources", "manual", "check.resourcesDetail"),
+    !input.serverKnown ? item("joined", "unknown", "check.joinUnknown")
+      : input.cameraOnline ? item("joined", "pass", "check.joinOnline") : item("joined", "fail", "check.joinOffline"),
+    item("pixels", "manual", "check.pixelsDetail"),
+  ];
 }
 
 /* ---------------- troubleshooting (Help Center accordion data) ---------------- */
@@ -394,35 +306,37 @@ export interface TroubleshootingItem {
   body: string;
 }
 
-export const HELP_TROUBLESHOOTING: readonly TroubleshootingItem[] = [
+export function troubleshooting(t: Translate): readonly TroubleshootingItem[] {
+  return [
   {
     id: "blank-black",
-    title: "Viewer blank or black",
-    body: "Try “Open in new tab” to rule out framing. For embedded one-thread previews use a no-threads build; threaded builds need cross-origin isolation from both hosts. The builder sends env=HORIZON_COSMETICS=0 automatically (one-thread cosmetics crash fix). Hardware GPU WebGPU is strongly recommended.",
+    title: t("help.problem1Title"),
+    body: t("help.problem1Body"),
   },
   {
     id: "resources-stuck",
-    title: "Resources stuck loading",
-    body: "Confirm local-resources.zip is served by the viewer host and the relay is running, then reload with Verify. The builder URL requests resources=local-resources.zip; the cockpit cannot watch that download cross-origin.",
+    title: t("help.problem2Title"),
+    body: t("help.problem2Body"),
   },
   {
     id: "no-chunks",
-    title: "Viewer joins but no chunks or mobs",
-    body: "Wait for terrain to stream in, then teleport the camera body and set view-center/chunk-area around the subject. Check the pose is above ground and the viewer render distance covers the scene — the builder defaults to --render-distance 2 for embeds; raise it manually once the preview works.",
+    title: t("help.problem3Title"),
+    body: t("help.problem3Body"),
   },
   {
     id: "no-camera-body",
-    title: "Server active but no camera body",
-    body: "The viewer must join with the exact camera_player name. This page cannot start the server or join for you — fix the name in Preview setup, and keep pause-when-empty-seconds=0 so an empty server does not pause.",
+    title: t("help.problem4Title"),
+    body: t("help.problem4Body"),
   },
   {
     id: "timelapse-black",
-    title: "Timelapse running but video black",
-    body: "The mod moves the body and sets the tick rate only; it renders nothing. Start recording in the viewer/browser (studio record, OBS, or MediaRecorder) while the timelapse runs, and stop the timelapse last.",
+    title: t("help.problem5Title"),
+    body: t("help.problem5Body"),
   },
   {
     id: "performance",
-    title: "Performance / GPU & SwiftShader",
-    body: "Use hardware GPU WebGPU — software SwiftShader may join but often loses the WebGPU device and stalls meshing. On this VM, Chrome needed --enable-unsafe-webgpu --enable-features=Vulkan,UseSkiaRenderer --ignore-gpu-blocklist (NVIDIA Turing). Lower render distance/resolution for checks.",
+    title: t("help.problem6Title"),
+    body: t("help.problem6Body"),
   },
-];
+  ];
+}

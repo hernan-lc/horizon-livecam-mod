@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import StudioIcon from "./ui/StudioIcon.vue";
 import { computed, ref } from "vue";
-import { ICON_PATHS, type IconName } from "../lib/icons";
+import { type IconName } from "../lib/icons";
 import { tooltipStyleForAnchor } from "../lib/tooltipPosition";
 
 const props = withDefaults(
@@ -20,9 +21,10 @@ const props = withDefaults(
 );
 
 const buttonRef = ref<HTMLButtonElement | null>(null);
+defineExpose({ focus: () => buttonRef.value?.focus() });
 const tooltipVisible = ref(false);
 const tooltipStyle = ref<Record<string, string>>({});
-const tooltipText = computed(() => props.title ?? props.label ?? "");
+const tooltipText = computed(() => props.title ?? props.ariaLabel ?? props.label ?? "");
 const accessibleName = computed(() => props.ariaLabel ?? props.title ?? props.label ?? "");
 
 function showTooltip(): void {
@@ -67,7 +69,7 @@ const sizeClass = computed(() =>
     :aria-label="accessibleName || undefined"
     :disabled="disabled"
     :class="[
-      'group relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border font-medium shadow-sm transition-colors',
+      'group relative inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md border font-medium transition-colors',
       'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-zinc-950',
       'disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-zinc-800',
       variantClass,
@@ -78,24 +80,12 @@ const sizeClass = computed(() =>
     @focus="showTooltip"
     @blur="hideTooltip"
   >
-    <svg
-      class="h-4 w-4 shrink-0"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="2"
-      stroke-linecap="round"
-      stroke-linejoin="round"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path v-for="(d, i) in ICON_PATHS[icon]" :key="i" :d="d" />
-    </svg>
+    <StudioIcon :name="icon" class="h-4 w-4 shrink-0" />
     <span v-if="label" class="whitespace-nowrap max-sm:hidden">{{ label }}</span>
     <span
       v-if="tooltipVisible && tooltipText"
       aria-hidden="true"
-      class="pointer-events-none fixed z-50 rounded-md border border-zinc-600 bg-zinc-900 px-2 py-1 text-center text-xs font-normal whitespace-normal text-zinc-100 opacity-100 shadow-xl"
+      class="pointer-events-none fixed z-50 rounded-md border border-zinc-600 bg-zinc-900 px-2 py-1 text-center text-xs font-normal whitespace-normal text-zinc-100 opacity-100"
       :style="tooltipStyle"
       >{{ tooltipText }}</span
     >

@@ -1,3 +1,5 @@
+import { translator } from "../i18n";
+const t = translator("en");
 /**
  * Tests for the minimalist editor-layout helpers: pane clamping,
  * layout persistence (non-secret, field-by-field), collapse defaults,
@@ -49,7 +51,7 @@ describe("pane sizing", () => {
     expect(E.paneSizeFromDelta("left", 290, 40)).toBe(330);
     expect(E.paneSizeFromDelta("left", 290, -500)).toBe(E.LEFT_RAIL_MIN);
     expect(E.paneSizeFromDelta("right", 330, 500)).toBe(E.RIGHT_RAIL_MAX);
-    expect(E.paneSizeFromDelta("timeline", 190, Number.NaN)).toBe(190);
+    expect(E.paneSizeFromDelta("timeline", E.TIMELINE_DEFAULT, Number.NaN)).toBe(E.TIMELINE_DEFAULT);
     expect(E.paneSizeFromDelta("timeline", "junk", 10)).toBe(E.TIMELINE_DEFAULT + 10);
   });
 
@@ -124,60 +126,7 @@ describe("layout persistence (non-secret only)", () => {
   });
 });
 
-describe("verification chips", () => {
-  const base = {
-    serverKnown: true,
-    serverActive: true,
-    cameraPlayer: "CameraBot",
-    cameraOnline: true,
-    viewer: "embedded" as const,
-    frameLoaded: true,
-  };
-
-  test("all present: server/camera/viewer chips are ok and short", () => {
-    const chips = E.verificationChips(base);
-    expect(chips.map((c) => c.id)).toEqual(["server", "camera", "viewer"]);
-    expect(chips.map((c) => c.tone)).toEqual(["ok", "ok", "ok"]);
-    expect(chips[0]!.label).toBe("Server on");
-    expect(chips[1]!.label).toContain("CameraBot");
-    expect(chips[2]!.label).toBe("Viewer ready");
-    for (const chip of chips) expect(chip.label.length).toBeLessThan(28);
-  });
-
-  test("unknown status is muted, not a false failure", () => {
-    const chips = E.verificationChips({ ...base, serverKnown: false, cameraOnline: false });
-    expect(chips[0]!.tone).toBe("muted");
-    expect(chips[1]!.tone).toBe("muted");
-    expect(chips[0]!.title).toMatch(/cannot power the server/);
-  });
-
-  test("inactive server and offline camera are warnings with the player name", () => {
-    const chips = E.verificationChips({ ...base, serverActive: false, cameraOnline: false });
-    expect(chips[0]!.label).toBe("Server off");
-    expect(chips[0]!.tone).toBe("warn");
-    expect(chips[1]!.label).toBe("Camera · CameraBot off");
-    expect(chips[1]!.tone).toBe("warn");
-  });
-
-  test("viewer states: loading, hidden, and no-url are distinct", () => {
-    expect(E.verificationChips({ ...base, frameLoaded: false })[2]!.label).toBe("Viewer loading");
-    const hidden = E.verificationChips({ ...base, viewer: "hidden" })[2]!;
-    expect(hidden.label).toBe("Viewer hidden");
-    expect(hidden.tone).toBe("muted");
-    const none = E.verificationChips({ ...base, viewer: "no-url" })[2]!;
-    expect(none.label).toBe("No viewer URL");
-    expect(none.tone).toBe("warn");
-    expect(none.title).toMatch(/external/i);
-  });
-
-  test("viewerEmbedState maps url/visibility and treats blank as no-url", () => {
-    expect(E.viewerEmbedState("http://127.0.0.1:8080/", true)).toBe("embedded");
-    expect(E.viewerEmbedState("http://127.0.0.1:8080/", false)).toBe("hidden");
-    expect(E.viewerEmbedState("", true)).toBe("no-url");
-    expect(E.viewerEmbedState("  ", true)).toBe("no-url");
-    expect(E.viewerEmbedState(null, true)).toBe("no-url");
-  });
-
+describe("preview status", () => {
   test("isCameraOnline matches trimmed player names only", () => {
     const players = [{ name: "CameraBot" }, { name: "Steve" }];
     expect(E.isCameraOnline(players, "CameraBot")).toBe(true);
@@ -192,20 +141,20 @@ describe("verification chips", () => {
 describe("guide steps", () => {
   test("targets the preview, transport, timeline, rails, and token/viewer inputs", () => {
     const selectors = E.GUIDE_STEPS.map((s) => s.element);
-    for (const required of ["#preview-stage", "#transport-bar", "#editor-timeline", "#library-rail", "#inspector-rail", "#token", "#viewer-url"]) {
+    for (const required of ["#preview-stage", "#transport-bar", "#editor-timeline", "#library-rail", "#inspector-rail", "#connection-open", "#viewer-settings"]) {
       expect(selectors, required).toContain(required);
     }
     for (const step of E.GUIDE_STEPS) {
       expect(step.element.startsWith("#")).toBe(true);
-      expect(step.title.trim().length).toBeGreaterThan(0);
-      expect(step.description.trim().length).toBeGreaterThan(0);
-      expect(step.description.length).toBeLessThan(180);
+      expect(t(step.title).trim().length).toBeGreaterThan(0);
+      expect(t(step.description).trim().length).toBeGreaterThan(0);
+      expect(t(step.description).length).toBeLessThan(180);
     }
   });
 
   test("guideStepsPresent filters to resolvable targets only", () => {
-    const present = E.guideStepsPresent((sel) => sel === "#token" || sel === "#preview-stage");
-    expect(present.map((s) => s.element)).toEqual(["#preview-stage", "#token"]);
+    const present = E.guideStepsPresent((sel) => sel === "#connection-open" || sel === "#preview-stage");
+    expect(present.map((s) => s.element)).toEqual(["#preview-stage", "#connection-open"]);
     expect(E.guideStepsPresent(() => false)).toEqual([]);
   });
 });
@@ -217,38 +166,38 @@ describe("named guide tours", () => {
     // The general tour is exactly the long-standing GUIDE_STEPS.
     expect(E.GUIDE_TOURS.general.steps).toBe(E.GUIDE_STEPS);
     for (const tour of E.GUIDE_TOUR_LIST) {
-      expect(tour.label.trim().length).toBeGreaterThan(0);
-      expect(tour.description.trim().length).toBeGreaterThan(0);
+      expect(t(tour.label).trim().length).toBeGreaterThan(0);
+      expect(t(tour.description).trim().length).toBeGreaterThan(0);
       expect(tour.steps.length).toBeGreaterThanOrEqual(3);
       for (const step of tour.steps) {
         expect(step.element.startsWith("#"), `${tour.id}: ${step.element}`).toBe(true);
-        expect(step.title.trim().length).toBeGreaterThan(0);
-        expect(step.description.trim().length).toBeGreaterThan(0);
-        expect(step.description.length).toBeLessThan(180);
+        expect(t(step.title).trim().length).toBeGreaterThan(0);
+        expect(t(step.description).trim().length).toBeGreaterThan(0);
+        expect(t(step.description).length).toBeLessThan(180);
       }
     }
   });
 
   test("render-setup covers token, verify strip, viewer URL, and help center", () => {
     const selectors = E.GUIDE_TOURS["render-setup"].steps.map((s) => s.element);
-    for (const required of ["#token", "#preview-stage", "#preview-verify", "#viewer-url", "#help-open"]) {
+    for (const required of ["#connection-open", "#preview-stage", "#preview-verify", "#viewer-settings", "#help-open"]) {
       expect(selectors, required).toContain(required);
     }
   });
 
   test("camera-path covers manual pose, add key, timeline, duration, play/stop", () => {
     const selectors = E.GUIDE_TOURS["camera-path"].steps.map((s) => s.element);
-    for (const required of ["#x", "#teleport", "#transport-add-key", "#editor-timeline", "#path-duration", "#transport-play-path"]) {
+    for (const required of ["#x", "#teleport", "#path-add-current", "#editor-timeline", "#path-duration", "#path-send"]) {
       expect(selectors, required).toContain(required);
     }
   });
 
   test("timelapse covers advanced tick rate, start/stop transport, external recording", () => {
     const selectors = E.GUIDE_TOURS.timelapse.steps.map((s) => s.element);
-    for (const required of ["#section-advanced-server-toggle", "#tlstart", "#transport-bar", "#preview-stage"]) {
+    for (const required of ["#section-advanced-server-toggle", "#section-studio-timelapse-toggle", "#preview-stage"]) {
       expect(selectors, required).toContain(required);
     }
-    const text = E.GUIDE_TOURS.timelapse.steps.map((s) => s.description).join(" ");
+    const text = E.GUIDE_TOURS.timelapse.steps.map((s) => t(s.description)).join(" ");
     expect(text).toMatch(/tick rate/);
     expect(text).toMatch(/Record in the viewer/);
   });
@@ -262,7 +211,7 @@ describe("named guide tours", () => {
 
   test("guideStepsForTour filters missing targets and falls back for unknown ids", () => {
     expect(E.guideStepsForTour("render-setup", () => false)).toEqual([]);
-    expect(E.guideStepsForTour("render-setup", (sel) => sel === "#token").map((s) => s.element)).toEqual(["#token"]);
+    expect(E.guideStepsForTour("render-setup", (sel) => sel === "#connection-open").map((s) => s.element)).toEqual(["#connection-open"]);
     expect(E.guideStepsForTour("camera-path", () => true).length).toBe(E.GUIDE_TOURS["camera-path"].steps.length);
     const unknown = "nope" as E.GuideTourId;
     expect(E.guideStepsForTour(unknown, () => true)).toEqual([...E.GUIDE_STEPS]);

@@ -2,10 +2,15 @@
 //! on the server thread (from `server_tick`); HTTP worker threads never see
 //! a host.
 
-use crate::state::{self, ActivePath, CommandAction, PlayerSnapshot, duration_ms_to_ticks};
+use crate::{
+    operator::{self, WorldAction},
+    pilot,
+    state::{self, ActivePath, CommandAction, PlayerSnapshot, duration_ms_to_ticks},
+};
 use mod_api::serde_json::{Value, json};
 use mod_api::{ChunkArea, ChunkAreaMode, ChunkPos, GameMode, PlayerRef, ServerHost};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
 
 type ExecResult = (u16, Value);
 
@@ -126,11 +131,200 @@ fn start_path(
         "points": point_count,
         "duration_ms": duration_ms,
         "duration_ticks": duration_ticks,
+        "started_tick": started_tick,
     }))
+}
+
+fn pilot_failure(status: u16, code: &'static str, error: impl Into<String>) -> ExecResult {
+    (status, json!({ "code": code, "error": error.into() }))
+}
+
+fn pilot_blocked(
+    path_player: Option<&str>,
+    timelapse: Option<&str>,
+    camera: &str,
+) -> Option<&'static str> {
+    if path_player.is_some_and(|name| name.eq_ignore_ascii_case(camera)) {
+        Some("path")
+    } else if timelapse.is_some_and(|name| name.eq_ignore_ascii_case(camera)) {
+        Some("timelapse")
+    } else {
+        None
+    }
+}
+
+fn execute_pilot(host: &mut dyn ServerHost, request: pilot::Request) -> ExecResult {
+    let config = state::read_config();
+    if !config.enabled() || config.pilot_revision != request.config_revision {
+        return pilot_failure(
+            401,
+            "camera_authorization_changed",
+            "camera authorization changed",
+        );
+    }
+    // No caller-supplied player. Re-check the configured spectator on the
+    // server thread so a queued request cannot move a player who changed modes.
+    let name = config.camera_player.clone();
+    let Some(player) = host.players().player_by_name(&name) else {
+        return pilot_failure(404, "camera_offline", "configured camera is not connected");
+    };
+    if player.is_spectator(host) != Some(true) {
+        return pilot_failure(
+            409,
+            "camera_not_spectator",
+            "configured camera must already be a spectator",
+        );
+    }
+    let tick = state::SHARED.tick.load(std::sync::atomic::Ordering::SeqCst);
+    let entity = player.entity();
+    let (Some([x, y, z]), Some([yaw, pitch])) = (entity.position(host), entity.rotation(host))
+    else {
+        return pilot_failure(
+            503,
+            "camera_pose_unavailable",
+            "camera pose is not available",
+        );
+    };
+    let current = state::PathPoint {
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+    };
+    if !current.finite() {
+        return pilot_failure(
+            503,
+            "camera_pose_unavailable",
+            "camera pose is not available",
+        );
+    }
+    let eye = entity
+        .eye_position(host)
+        .filter(|eye| eye.iter().all(|coord| coord.is_finite()));
+    let blocked = pilot_blocked(
+        state::lock_active_path()
+            .as_ref()
+            .map(|path| path.player.as_str()),
+        state::timelapse_owner().as_deref(),
+        &name,
+    );
+    let Some(motion) = request.motion else {
+        return ok(pilot::response(&name, tick, current, eye, blocked));
+    };
+    if blocked.is_some() {
+        return pilot_failure(
+            409,
+            "camera_busy",
+            "configured camera is running a path or timelapse",
+        );
+    }
+    let mut last_tick = state::SHARED
+        .last_pilot_tick
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if *last_tick == Some(tick) {
+        return pilot_failure(
+            409,
+            "camera_rate_limited",
+            "only one camera move is allowed per server tick",
+        );
+    }
+    let next = match pilot::apply_motion(motion, current, eye) {
+        Ok(pose) => pose,
+        Err(error) => return pilot_failure(400, "camera_invalid_pose", error),
+    };
+    if request.expired(Instant::now()) {
+        return pilot_failure(
+            409,
+            "camera_input_expired",
+            "camera input expired waiting for a server tick",
+        );
+    }
+    if !entity.teleport_to(host, next.position(), Some(next.rotation())) {
+        return pilot_failure(
+            409,
+            "camera_move_refused",
+            "camera movement refused by the server",
+        );
+    }
+    *last_tick = Some(tick);
+    let updated_eye = entity
+        .eye_position(host)
+        .filter(|eye| eye.iter().all(|coord| coord.is_finite()));
+    ok(pilot::response(&name, tick, next, updated_eye, None))
+}
+
+fn execute_operator(host: &mut dyn ServerHost, request: operator::Request) -> ExecResult {
+    let config = state::read_config();
+    if !config.enabled()
+        || config.pilot_revision != request.config_revision
+        || !config.loopback_configured()
+        || !request.action.permitted(
+            config.allow_world_commands,
+            config.allow_camera_player_commands,
+        )
+    {
+        return pilot_failure(
+            403,
+            "operator_disabled",
+            "operator permission is disabled or changed",
+        );
+    }
+    if request.expired() {
+        return pilot_failure(
+            409,
+            "operator_expired",
+            "the action expired waiting for a server tick",
+        );
+    }
+    let accepted = if let Some(command) = request.action.command() {
+        host.commands().run_command_with_output(command).success
+    } else {
+        let name = config.camera_player.as_str();
+        if pilot_blocked(
+            state::lock_active_path()
+                .as_ref()
+                .map(|path| path.player.as_str()),
+            state::timelapse_owner().as_deref(),
+            name,
+        )
+        .is_some()
+        {
+            return pilot_failure(
+                409,
+                "operator_camera_busy",
+                "stop the camera path or timelapse first",
+            );
+        }
+        let Some(player) = host.players().player_by_name(name) else {
+            return pilot_failure(
+                404,
+                "operator_camera_offline",
+                "the configured camera is not online",
+            );
+        };
+        match request.action {
+            WorldAction::CameraMode(mode) => {
+                player.game_mode(host) == Some(mode) || player.set_game_mode(host, mode)
+            }
+            WorldAction::CameraHotbar(slot) => {
+                player.set_selected_slot(host, usize::from(slot - 1))
+            }
+            _ => false,
+        }
+    };
+    if accepted {
+        ok(json!({"ok": true}))
+    } else {
+        pilot_failure(409, "operator_refused", "Horizon did not accept the preset")
+    }
 }
 
 fn execute(host: &mut dyn ServerHost, action: CommandAction) -> ExecResult {
     match action {
+        CommandAction::Pilot(request) => execute_pilot(host, request),
+        CommandAction::Operator(request) => execute_operator(host, request),
         CommandAction::Teleport {
             player,
             position,
@@ -428,50 +622,52 @@ pub fn fail_pending_commands(message: &str) {
 /// A path started during `current_tick` is not advanced until the next tick.
 pub fn advance_active_path(host: &mut dyn ServerHost, current_tick: u64) {
     let interval = state::read_config().path_teleport_interval_ticks.max(1);
-    let mut path = {
-        let guard = state::lock_active_path();
-        match guard.as_ref() {
-            Some(path) => path.clone(),
-            None => return,
-        }
-    };
-    let Some(should_teleport) = path.advance_one_tick(current_tick, interval) else {
-        return;
-    };
-    let finished = path.is_finished();
-
-    let Some(player) = host.players().player_by_name(&path.player) else {
-        *state::lock_active_path() = None;
-        state::set_last_error(format!(
-            "active path player {} not found; path cleared",
-            path.player
-        ));
-        return;
+    // Advance in place: do not clone all keyframes every game tick.
+    // Release the lock before calling into the game host.
+    let (name, started_tick, finished, pose) = {
+        let mut guard = state::lock_active_path();
+        let Some(path) = guard.as_mut() else {
+            return;
+        };
+        let Some(should_teleport) = path.advance_one_tick(current_tick, interval) else {
+            return;
+        };
+        (
+            path.player.clone(),
+            path.started_tick,
+            path.is_finished(),
+            should_teleport.then(|| path.sample()),
+        )
     };
 
-    let mut teleport_refused = false;
-    if should_teleport {
-        let sample = path.sample();
-        teleport_refused =
-            !player
-                .entity()
-                .teleport_to(host, sample.position(), Some(sample.rotation()));
-        if teleport_refused {
-            state::set_last_error(format!("path teleport refused for {}", path.player));
+    let Some(player) = host.players().player_by_name(&name) else {
+        finish_active_path(started_tick);
+        state::set_last_error(format!("active path player {name} not found; path cleared"));
+        return;
+    };
+    if let Some(sample) = pose {
+        if !player
+            .entity()
+            .teleport_to(host, sample.position(), Some(sample.rotation()))
+        {
+            finish_active_path(started_tick);
+            state::set_last_error(format!("path teleport refused for {name}"));
+            return;
         }
     }
-
-    let mut guard = state::lock_active_path();
     if finished {
-        *guard = None;
-    } else if let Some(current) = guard.as_mut() {
-        // Only one writer (the server thread) advances paths, but stay
-        // conservative if a stop/start raced in between.
-        if current.player == path.player {
-            current.elapsed_ticks = path.elapsed_ticks;
-        }
+        finish_active_path(started_tick);
     }
-    let _ = teleport_refused;
+}
+
+fn finish_active_path(started_tick: u64) {
+    let mut guard = state::lock_active_path();
+    if guard
+        .as_ref()
+        .is_some_and(|path| path.started_tick == started_tick)
+    {
+        *guard = None;
+    }
 }
 
 /// Snapshot online players + path progress (server thread, each tick end).
@@ -490,9 +686,14 @@ pub fn refresh_snapshot(host: &mut dyn ServerHost, tick: u64) {
     }
     let active_path = {
         let guard = state::lock_active_path();
-        guard
-            .as_ref()
-            .map(|path| (path.player.clone(), path.elapsed_ticks, path.duration_ticks))
+        guard.as_ref().map(|path| {
+            (
+                path.player.clone(),
+                path.elapsed_ticks,
+                path.duration_ticks,
+                path.started_tick,
+            )
+        })
     };
     let mut snapshot = state::lock_snapshot();
     snapshot.tick = tick;
@@ -503,6 +704,23 @@ pub fn refresh_snapshot(host: &mut dyn ServerHost, tick: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pilot_only_interlocks_paths_and_timelapses_owning_its_camera() {
+        assert_eq!(
+            pilot_blocked(Some("CameraBot"), None, "camerabot"),
+            Some("path")
+        );
+        assert_eq!(
+            pilot_blocked(None, Some("CameraBot"), "CameraBot"),
+            Some("timelapse")
+        );
+        assert_eq!(
+            pilot_blocked(Some("CameraOther"), Some("CameraOther"), "CameraBot"),
+            None
+        );
+        assert_eq!(pilot_blocked(None, None, "CameraBot"), None);
+    }
 
     #[test]
     fn clear_active_path_clears_another_players_path() {

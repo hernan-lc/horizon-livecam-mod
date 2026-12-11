@@ -3,6 +3,8 @@
  * from the in-memory getter on every request and sent only as the
  * `Authorization: Bearer …` header — it is never persisted here.
  */
+import type { MinecraftAction, MinecraftGrants } from "./minecraftPresets";
+import type { CameraPose, CameraPoseState } from "./cameraPilot";
 import type { PathBody, TeleportBody } from "./panelLogic";
 
 export interface ApiResult<T = unknown> {
@@ -29,12 +31,14 @@ export interface StatusJson {
   active_path?: {
     player?: string;
     elapsed_ticks?: number;
+    started_tick?: number;
     duration_ticks?: number;
     progress?: number;
   } | null;
   last_error?: string | null;
   listener?: { bind?: string; enabled?: boolean };
   camera_player?: string;
+  timelapse_player?: string | null;
   current_tick_rate?: number;
   [key: string]: unknown;
 }
@@ -54,11 +58,11 @@ export class LivecamApi {
     private readonly fetchFn: FetchFn = (input, init) => fetch(input, init),
   ) {}
 
-  private async request<T>(path: string, body?: unknown): Promise<ApiResult<T>> {
+  private async request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<ApiResult<T>> {
     const headers: Record<string, string> = {
       Authorization: "Bearer " + this.getToken().trim(),
     };
-    const init: RequestInit = { headers };
+    const init: RequestInit = { headers, ...(signal ? { signal } : {}) };
     if (body !== undefined) {
       init.method = "POST";
       headers["Content-Type"] = "application/json";
@@ -80,16 +84,36 @@ export class LivecamApi {
     return result;
   }
 
-  getStatus(): Promise<ApiResult<StatusJson>> {
-    return this.request<StatusJson>("/v1/status");
+  getStatus(signal?: AbortSignal): Promise<ApiResult<StatusJson>> {
+    return this.request<StatusJson>("/v1/status", undefined, signal);
+  }
+
+  getPilotPose(): Promise<ApiResult<CameraPoseState>> {
+    return this.request<CameraPoseState>("/v1/agent/camera/pose");
+  }
+
+  movePilotPose(pose: CameraPose): Promise<ApiResult<CameraPoseState>> {
+    return this.request<CameraPoseState>("/v1/agent/camera/pose", { op: "set", ...pose });
+  }
+
+  aimPilotAt(target: [number, number, number]): Promise<ApiResult<CameraPoseState>> {
+    return this.request<CameraPoseState>("/v1/agent/camera/pose", { op: "aim", target });
+  }
+
+  getMinecraftGrants(): Promise<ApiResult<MinecraftGrants>> {
+    return this.request<MinecraftGrants>("/v1/operator/minecraft");
+  }
+
+  runMinecraftPreset(action: MinecraftAction): Promise<ApiResult<{ ok: boolean }>> {
+    return this.request<{ ok: boolean }>("/v1/operator/minecraft", action);
   }
 
   getPlayers(): Promise<ApiResult<PlayersJson>> {
     return this.request<PlayersJson>("/v1/players");
   }
 
-  teleport(body: TeleportBody): Promise<ApiResult> {
-    return this.request("/v1/camera/teleport", body);
+  teleport(body: TeleportBody, signal?: AbortSignal): Promise<ApiResult> {
+    return this.request("/v1/camera/teleport", body, signal);
   }
 
   viewCenter(body: Record<string, unknown>): Promise<ApiResult> {
@@ -100,12 +124,12 @@ export class LivecamApi {
     return this.request("/v1/camera/chunk-area", body);
   }
 
-  stopCamera(body: Record<string, unknown>): Promise<ApiResult> {
-    return this.request("/v1/camera/stop", body);
+  stopCamera(body: Record<string, unknown>, signal?: AbortSignal): Promise<ApiResult> {
+    return this.request("/v1/camera/stop", body, signal);
   }
 
-  sendPath(body: PathBody): Promise<ApiResult> {
-    return this.request("/v1/camera/path", body);
+  sendPath(body: PathBody, signal?: AbortSignal): Promise<ApiResult<{ started_tick?: number }>> {
+    return this.request("/v1/camera/path", body, signal);
   }
 
   setTickRate(rate: number): Promise<ApiResult> {

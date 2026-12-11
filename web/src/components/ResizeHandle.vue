@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from "../i18n";
 import { RESIZE_KEY_STEP } from "../lib/editorLayout";
 
 /**
@@ -90,7 +91,7 @@ function onKeydown(event: KeyboardEvent): void {
     :aria-valuemin="min"
     :aria-valuemax="max"
     :aria-valuenow="value"
-    :title="`${label} — drag, or focus and use arrow keys`"
+    :title="t('workspace.resizeHint', { label })"
     class="group touch-none items-center justify-center text-zinc-600 select-none hover:text-sky-400 focus-visible:text-sky-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
     :class="orientation === 'vertical' ? 'cursor-col-resize' : 'cursor-row-resize'"
     @pointerdown="onPointerDown"

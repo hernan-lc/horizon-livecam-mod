@@ -10,16 +10,25 @@
  * the external viewer URL, under the keys exported below.
  */
 
+import { StudioInputError, type MessageParams } from "../i18n/error";
+import type { MessageKey } from "../i18n";
+
 export const BOOKMARKS_KEY = "livecam.bookmarks.v1";
 export const KEYFRAMES_KEY = "livecam.keyframes.v1";
 export const VIEWER_URL_KEY = "livecam.viewerUrl.v1";
+export const MIN_PATH_POINTS = 2;
 export const MAX_PATH_POINTS = 1024;
+export const MAX_BOOKMARK_NAME = 80;
+export const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
 export const MAX_DURATION_MS = 86400000;
+export const MAX_CHUNK_RADIUS = 32;
+export const MIN_TICK_RATE = 1;
+export const MIN_REFRESH_INTERVAL = 1;
+export const MAX_REFRESH_INTERVAL = 60;
 export const MAX_TICK_RATE = 10000;
 export const MAX_COORD_XZ = 100000000;
 export const MAX_COORD_Y = 100000;
 export const VIEWER_OPEN_FEATURES = "noopener,noreferrer";
-export const FEEDBACK_SUMMARY_MAX_LENGTH = 160;
 
 export interface PoseInput {
   x?: unknown;
@@ -92,8 +101,8 @@ export interface ScoutExportImport {
   viewerUrl: string | undefined;
 }
 
-function fail(message: string): never {
-  throw new Error(message);
+function fail(message: string, key: MessageKey, values?: MessageParams): never {
+  throw new StudioInputError(message, { key, values });
 }
 
 /* ---------------- pure validation / body building ---------------- */
@@ -102,16 +111,31 @@ export function isBlank(raw: unknown): boolean {
   return raw === null || raw === undefined || (typeof raw === "string" && raw.trim() === "");
 }
 
+const VALIDATION_FIELD_KEYS = {
+  pitch: "pose.pitchLabel",
+  yaw: "pose.yawLabel",
+  duration_ms: "validation.duration",
+  "tick rate": "inspector.tickRate",
+  radius: "inspector.radiusName",
+  "auto-refresh interval (seconds)": "library.refreshInterval",
+} as const satisfies Record<string, MessageKey>;
+function fieldDetails(label: string, values?: Record<string, number>): MessageParams {
+  return t => {
+    const key = Object.hasOwn(VALIDATION_FIELD_KEYS, label) ? VALIDATION_FIELD_KEYS[label as keyof typeof VALIDATION_FIELD_KEYS] : undefined;
+    return { field: key ? t(key) : label.toUpperCase(), ...values };
+  };
+}
+
 export function toFiniteNumber(raw: unknown, label: string): number {
-  if (isBlank(raw)) fail(label + " is required: enter a number (blank is not zero)");
+  if (isBlank(raw)) fail(label + " is required: enter a number (blank is not zero)", "validation.required", fieldDetails(label));
   const n = typeof raw === "number" ? raw : Number(String(raw).trim());
-  if (!Number.isFinite(n)) fail(label + " must be a finite number");
+  if (!Number.isFinite(n)) fail(label + " must be a finite number", "validation.number", fieldDetails(label));
   return n;
 }
 
 export function parseCoordinate(raw: unknown, label: string, limit: number): number {
   const n = toFiniteNumber(raw, label);
-  if (Math.abs(n) > limit) fail(label + " out of range (max " + limit + ")");
+  if (Math.abs(n) > limit) fail(label + " out of range (max " + limit + ")", "validation.range", fieldDetails(label, { min: -limit, max: limit }));
   return n;
 }
 
@@ -122,13 +146,14 @@ export function parseOptionalNumber(raw: unknown, label: string): number | undef
 
 export function parsePitch(raw: unknown): number | undefined {
   const n = parseOptionalNumber(raw, "pitch");
-  if (n !== undefined && (n < -90 || n > 90)) fail("pitch must be within -90..=90");
+  if (n !== undefined && (n < -90 || n > 90)) fail("pitch must be within -90..=90", "validation.range", fieldDetails("pitch", { min: -90, max: 90 }));
   return n;
 }
 
 export function parseYaw(raw: unknown): number | undefined {
   const n = parseOptionalNumber(raw, "yaw");
-  if (n !== undefined && Math.abs(n) > 1e9) fail("yaw out of range");
+  const limit = 1e9;
+  if (n !== undefined && Math.abs(n) > limit) fail("yaw out of range", "validation.range", fieldDetails("yaw", { min: -limit, max: limit }));
   return n;
 }
 
@@ -139,8 +164,8 @@ export function parseIntegerInRange(
   max: number,
 ): number {
   const n = toFiniteNumber(raw, label);
-  if (!Number.isInteger(n)) fail(label + " must be an integer");
-  if (n < min || n > max) fail(label + " must be within " + min + "..=" + max);
+  if (!Number.isInteger(n)) fail(label + " must be an integer", "validation.integer", fieldDetails(label));
+  if (n < min || n > max) fail(label + " must be within " + min + "..=" + max, "validation.range", fieldDetails(label, { min, max }));
   return n;
 }
 
@@ -149,23 +174,23 @@ export function parseDurationMs(raw: unknown): number {
 }
 
 export function parseTickRate(raw: unknown): number {
-  return parseIntegerInRange(raw, "tick rate", 1, MAX_TICK_RATE);
+  return parseIntegerInRange(raw, "tick rate", MIN_TICK_RATE, MAX_TICK_RATE);
 }
 
 export function parseChunkRadius(raw: unknown): number {
-  return parseIntegerInRange(raw, "radius", 0, 32);
+  return parseIntegerInRange(raw, "radius", 0, MAX_CHUNK_RADIUS);
 }
 
 export function parseRefreshIntervalSeconds(raw: unknown): number {
   if (isBlank(raw)) return 2;
-  return parseIntegerInRange(raw, "auto-refresh interval (seconds)", 1, 60);
+  return parseIntegerInRange(raw, "auto-refresh interval (seconds)", MIN_REFRESH_INTERVAL, MAX_REFRESH_INTERVAL);
 }
 
 /* Validate a pose from raw input values (strings from form fields or
  * numbers). yaw/pitch stay undefined when blank so teleport callers
  * can omit them (server keeps the current rotation component). */
 export function validatePose(input: PoseInput | null | undefined): ValidatedPose {
-  if (!input || typeof input !== "object") fail("pose must be an object with x, y, z");
+  if (!input || typeof input !== "object") fail("pose must be an object with x, y, z", "validation.pose");
   return {
     x: parseCoordinate(input.x, "x", MAX_COORD_XZ),
     y: parseCoordinate(input.y, "y", MAX_COORD_Y),
@@ -223,12 +248,12 @@ export function poseToPathPoint(pose: PoseInput): [number, number, number, numbe
 export function validateKeyframe(keyframe: unknown): Keyframe {
   let source: PoseInput;
   if (Array.isArray(keyframe)) {
-    if (keyframe.length !== 5) fail("keyframe point must have exactly 5 numbers [x,y,z,yaw,pitch]");
+    if (keyframe.length !== 5) fail("keyframe point must have exactly 5 numbers [x,y,z,yaw,pitch]", "validation.keyframe");
     source = { x: keyframe[0], y: keyframe[1], z: keyframe[2], yaw: keyframe[3], pitch: keyframe[4] };
   } else if (keyframe && typeof keyframe === "object") {
     source = keyframe as PoseInput;
   } else {
-    fail("keyframe must be an object or [x,y,z,yaw,pitch] array");
+    fail("keyframe must be an object or [x,y,z,yaw,pitch] array", "validation.keyframe");
   }
   const point = poseToPathPoint(source);
   const out: Keyframe = { x: point[0], y: point[1], z: point[2], yaw: point[3], pitch: point[4] };
@@ -243,13 +268,13 @@ export type PathBody = {
 };
 
 export function buildPathBody(
-  keyframes: unknown[],
+  keyframes: readonly unknown[],
   durationMs: unknown,
   player?: unknown,
 ): PathBody {
-  if (!Array.isArray(keyframes)) fail("keyframes must be an array");
-  if (keyframes.length < 2) fail("path needs at least 2 keyframes");
-  if (keyframes.length > MAX_PATH_POINTS) fail("path exceeds maximum of " + MAX_PATH_POINTS + " points");
+  if (!Array.isArray(keyframes)) fail("keyframes must be an array", "validation.project");
+  if (keyframes.length < MIN_PATH_POINTS) fail(`path needs at least ${MIN_PATH_POINTS} keyframes`, "validation.minKeys", { count: MIN_PATH_POINTS });
+  if (keyframes.length > MAX_PATH_POINTS) fail("path exceeds maximum of " + MAX_PATH_POINTS + " points", "timeline.max", { count: MAX_PATH_POINTS });
   const body: PathBody = withPlayer({} as PathBody, player) as PathBody;
   body.duration_ms = parseDurationMs(durationMs);
   body.points = keyframes.map((kf) => {
@@ -287,11 +312,11 @@ export function playerPose(player: unknown): ValidatedPose & { yaw: number; pitc
 }
 
 export function normalizeBookmark(input: unknown): Bookmark {
-  if (!input || typeof input !== "object") fail("bookmark must be an object");
+  if (!input || typeof input !== "object") fail("bookmark must be an object", "validation.bookmark");
   const source = input as PoseInput & { name?: unknown };
   const name = typeof source.name === "string" ? source.name.trim() : "";
-  if (!name) fail("bookmark name is required");
-  if (name.length > 80) fail("bookmark name must be at most 80 characters");
+  if (!name) fail("bookmark name is required", "library.nameRequired");
+  if (name.length > MAX_BOOKMARK_NAME) fail("bookmark name must be at most " + MAX_BOOKMARK_NAME + " characters", "validation.nameLength", { max: MAX_BOOKMARK_NAME });
   const p = validatePose(source);
   return {
     name,
@@ -356,41 +381,6 @@ export function formatPose(pose: {
   );
 }
 
-export function playerModeLabel(player: PlayerSnapshot): string {
-  const mode = typeof player.game_mode === "string" ? player.game_mode : "";
-  if (player.spectator) return mode ? mode + " (spectator)" : "spectator";
-  return mode || "-";
-}
-
-/** One-line summary of a `/v1/status` payload (mirrors the former panel). */
-export function formatStatusSummary(data: unknown): string {
-  if (!data || typeof data !== "object") return "No status received yet.";
-  const status = data as Record<string, unknown>;
-  let pathText = "none";
-  const activePath = status.active_path as Record<string, unknown> | null | undefined;
-  if (activePath && typeof activePath === "object") {
-    const pct =
-      typeof activePath.progress === "number" ? Math.round(activePath.progress * 100) + "%" : "?";
-    pathText =
-      (typeof activePath.player === "string" ? activePath.player : "?") + " " + pct +
-      " (" + (activePath.elapsed_ticks ?? 0) + "/" + (activePath.duration_ticks ?? 0) + " ticks)";
-  }
-  const listenerRaw = status.listener as Record<string, unknown> | null | undefined;
-  const listener =
-    listenerRaw && typeof listenerRaw === "object"
-      ? String(listenerRaw.bind ?? "?") + " enabled=" + !!listenerRaw.enabled
-      : "?";
-  return (
-    "tick=" + (status.tick !== undefined ? status.tick : "?") +
-    " | server_active=" + !!status.server_active +
-    " | tick_rate=" + (status.current_tick_rate !== undefined ? status.current_tick_rate : "?") +
-    " | camera_player=" + (status.camera_player || "-") +
-    " | active_path=" + pathText +
-    " | listener=" + listener +
-    " | last_error=" + (status.last_error || "none")
-  );
-}
-
 /**
  * Tick-rate input value (string form) from a `/v1/status` payload, or
  * null when `current_tick_rate` is missing/invalid/out of range. Used
@@ -415,19 +405,10 @@ export function formatCompactPose(pose: {
   x?: unknown;
   y?: unknown;
   z?: unknown;
-} | null | undefined): string {
+} | null | undefined, number: (n: number) => string = formatNumber): string {
   if (!pose) return "-";
-  return (
-    "X " + formatNumber(pose.x) + " · Y " + formatNumber(pose.y) + " · Z " + formatNumber(pose.z)
-  );
-}
-
-/** Display title for a timeline keyframe card: its name, else "Key N". */
-export function keyframeLabel(keyframe: Keyframe | null | undefined, index: number): string {
-  const name = typeof keyframe?.name === "string" ? keyframe.name.trim() : "";
-  if (name) return name;
-  const n = Number.isFinite(index) ? Math.floor(index) + 1 : 1;
-  return "Key " + n;
+  const axis = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? number(value) : "-";
+  return `X ${axis(pose.x)} · Y ${axis(pose.y)} · Z ${axis(pose.z)}`;
 }
 
 /**
@@ -445,7 +426,7 @@ export function clampKeyframeSelection(length: unknown, selected: unknown): numb
 
 /** A camera path can be sent once it has at least two keyframes. */
 export function canPlayPath(keyframes: unknown): boolean {
-  return Array.isArray(keyframes) && keyframes.length >= 2 && keyframes.length <= MAX_PATH_POINTS;
+  return Array.isArray(keyframes) && keyframes.length >= MIN_PATH_POINTS && keyframes.length <= MAX_PATH_POINTS;
 }
 
 function keyCountOf(input: unknown): number {
@@ -463,69 +444,7 @@ function keyCountOf(input: unknown): number {
  */
 export function keysNeededToPlay(input: unknown): number {
   const count = keyCountOf(input);
-  return count >= 2 ? 0 : 2 - count;
-}
-
-/**
- * Pluralized visible key count: "0 keys", "1 key", "2 keys". Accepts a
- * key count or the keyframe list itself (like `keysNeededToPlay`). This
- * is the single source for every visible key-count chip/label so the
- * UI never renders "1 keys".
- */
-export function keyCountLabel(input: unknown): string {
-  const count = keyCountOf(input);
-  return count === 1 ? "1 key" : `${count} keys`;
-}
-
-/**
- * Why a path cannot play yet, as a short accurately pluralized clause,
- * or null when it can play (2..MAX_PATH_POINTS keys):
- * - under the minimum: "add 1 more key" / "add 2 more keys"
- * - over the maximum: "remove 1 excess key (max 1024)" /
- *   "remove 2 excess keys (max 1024)"
- *
- * Play-button tooltips must use this instead of deriving text from
- * `keysNeededToPlay` alone: that helper returns 0 both for a playable
- * count and for an over-max count, which previously produced the
- * nonsensical "add 0 more keys" tooltip above MAX_PATH_POINTS.
- */
-export function pathPlayBlockerLabel(input: unknown): string | null {
-  const count = keyCountOf(input);
-  if (count > MAX_PATH_POINTS) {
-    const excess = count - MAX_PATH_POINTS;
-    return excess === 1
-      ? `remove 1 excess key (max ${MAX_PATH_POINTS})`
-      : `remove ${excess} excess keys (max ${MAX_PATH_POINTS})`;
-  }
-  const needed = keysNeededToPlay(count);
-  if (needed === 0) return null;
-  return needed === 1 ? "add 1 more key" : `add ${needed} more keys`;
-}
-
-/**
- * Short status label for the transport bar: "ready to play" once the
- * 2-key minimum is met, otherwise the accurately pluralized number
- * of keys still needed ("add 1 more key to play" /
- * "add 2 more keys to play"), or "too many keys to play" over the max.
- */
-export function pathPlayStatusLabel(input: unknown): string {
-  const count = keyCountOf(input);
-  if (count > MAX_PATH_POINTS) return "too many keys to play";
-  const blocker = pathPlayBlockerLabel(count);
-  if (blocker === null) return "ready to play";
-  return `${blocker} to play`;
-}
-
-/** Human duration for the timeline rail: "800ms", "8s", "1.5m". */
-export function formatDurationLabel(raw: unknown): string {
-  try {
-    const ms = parseDurationMs(raw);
-    if (ms < 1000) return ms + "ms";
-    if (ms < 60000) return formatNumber(ms / 1000) + "s";
-    return formatNumber(ms / 60000) + "m";
-  } catch {
-    return isBlank(raw) ? "-" : String(raw).trim();
-  }
+  return Math.max(0, MIN_PATH_POINTS - count);
 }
 
 /* ---------------- storage (non-secret data only) ---------------- */
@@ -554,6 +473,11 @@ export function safeStorage(): StorageLike {
   } catch {
     return memoryStorage();
   }
+}
+
+/** Whether safeStorage returned the real browser store rather than its fallback. */
+export function isPersistentStorage(storage: StorageLike): boolean {
+  try { return typeof window === "undefined" || storage === globalThis.localStorage; } catch { return false; }
 }
 
 function loadList<T>(storage: StorageLike, key: string, normalize: (item: unknown) => T): T[] {
@@ -609,17 +533,27 @@ export function normalizeViewerUrl(raw: unknown): string {
   try {
     u = new URL(String(raw).trim());
   } catch {
-    fail("viewer URL must be a valid http(s) URL or blank");
+    fail("viewer URL must be a valid http(s) URL or blank", "preview.invalidUrl");
   }
   if (u.protocol !== "http:" && u.protocol !== "https:") {
-    fail("viewer URL must be a valid http(s) URL or blank");
+    fail("viewer URL must be a valid http(s) URL or blank", "preview.invalidUrl");
   }
   return u.href;
 }
 
+/** The optional native viewer uses a local capability URL, not project data. */
+export function isPrivateNativePreviewUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost") &&
+      /^\/native-preview\/[a-f0-9]{48}\/$/.test(url.pathname);
+  } catch { return false; }
+}
+
 export function loadViewerUrl(storage: StorageLike, key: string = VIEWER_URL_KEY): string {
   try {
-    return normalizeViewerUrl(storage.getItem(key) || "");
+    const url = normalizeViewerUrl(storage.getItem(key) || "");
+    return isPrivateNativePreviewUrl(url) ? "" : url;
   } catch {
     return "";
   }
@@ -628,7 +562,8 @@ export function loadViewerUrl(storage: StorageLike, key: string = VIEWER_URL_KEY
 export function saveViewerUrl(storage: StorageLike, key: string, raw: unknown): string {
   const url = normalizeViewerUrl(raw);
   try {
-    storage.setItem(key, url);
+    if (isPrivateNativePreviewUrl(url)) storage.removeItem(key);
+    else storage.setItem(key, url);
   } catch {
     /* memory fallback still holds it via caller */
   }
@@ -694,27 +629,11 @@ export function openViewerInNewTab(url: string, opener?: WindowOpenFn): ViewerOp
   return viewerOpenOutcome(opened, VIEWER_OPEN_FEATURES);
 }
 
-/* One-line, length-bounded text for the sticky feedback bar. The full
- * message still goes to the output <pre> at the bottom; the sticky
- * bar only mirrors a summary so long API responses cannot push the
- * controls around. Auto-refresh never calls it (it passes showOut
- * false), so it causes neither scroll-jumping nor live-region chatter. */
-export function feedbackSummary(text: unknown, maxLength?: number): string {
-  let limit = FEEDBACK_SUMMARY_MAX_LENGTH;
-  if (typeof maxLength === "number" && Number.isFinite(maxLength) && maxLength >= 2) {
-    limit = Math.floor(maxLength);
-  }
-  const raw = text === null || text === undefined ? "" : String(text);
-  const firstLine = raw.split(/\r?\n/)[0]?.trim() ?? "";
-  if (firstLine.length <= limit) return firstLine;
-  return firstLine.slice(0, limit - 1) + "…";
-}
-
 /* ---------------- scout export / import ---------------- */
 
 export interface ScoutExportOptions {
   bookmarks?: unknown[];
-  keyframes?: unknown[];
+  keyframes?: readonly unknown[];
   durationMs?: unknown;
   player?: unknown;
   viewerUrl?: unknown;
@@ -741,7 +660,10 @@ export function buildScoutExport(options: ScoutExportOptions = {}): ScoutExport 
     ),
   };
   if (!isBlank(options.player)) data.player = String(options.player).trim();
-  if (!isBlank(options.viewerUrl)) data.viewer_url = normalizeViewerUrl(options.viewerUrl);
+  if (!isBlank(options.viewerUrl)) {
+    const url = normalizeViewerUrl(options.viewerUrl);
+    if (!isPrivateNativePreviewUrl(url)) data.viewer_url = url;
+  }
   return data;
 }
 
@@ -755,21 +677,22 @@ export function parseScoutExportImport(rawText: string): ScoutExportImport {
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    fail("import JSON is not valid JSON");
+    fail("import JSON is not valid JSON", "validation.json");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    fail("import JSON must be a scouting-data object");
+    fail("import JSON must be a scouting-data object", "validation.project");
   }
   const data = parsed as Record<string, unknown>;
   if (data.kind !== undefined && data.kind !== "livecam-scouting-data") {
-    fail("import JSON kind must be livecam-scouting-data");
+    fail("import JSON kind must be livecam-scouting-data", "validation.project");
   }
   const rawBookmarks = data.bookmarks === undefined ? [] : data.bookmarks;
-  if (!Array.isArray(rawBookmarks)) fail("import bookmarks must be an array");
+  if (!Array.isArray(rawBookmarks)) fail("import bookmarks must be an array", "validation.project");
   const rawKeyframes = data.keyframes === undefined ? [] : data.keyframes;
-  if (!Array.isArray(rawKeyframes)) fail("import keyframes must be an array");
+  if (!Array.isArray(rawKeyframes)) fail("import keyframes must be an array", "validation.project");
   const bookmarks = rawBookmarks.map(normalizeBookmark);
   const keyframes = rawKeyframes.map(validateKeyframe);
+  const viewerUrl = isBlank(data.viewer_url) ? undefined : normalizeViewerUrl(data.viewer_url);
   return {
     bookmarks,
     keyframes,
@@ -779,6 +702,6 @@ export function parseScoutExportImport(rawText: string): ScoutExportImport {
         : String(parseDurationMs(data.duration_ms)),
     player:
       typeof data.player === "string" && data.player.trim() ? data.player.trim() : undefined,
-    viewerUrl: isBlank(data.viewer_url) ? undefined : normalizeViewerUrl(data.viewer_url),
+    viewerUrl: viewerUrl && !isPrivateNativePreviewUrl(viewerUrl) ? viewerUrl : undefined,
   };
 }
