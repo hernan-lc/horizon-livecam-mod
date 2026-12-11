@@ -6,6 +6,7 @@
  * Run after bun run build:web, with Playwright Chromium installed.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { chromium, type Page } from "playwright";
@@ -14,7 +15,8 @@ const root = new URL("..", import.meta.url).pathname;
 const dist = path.join(root, "web/dist");
 const outDir = process.env.LIVECAM_SCREENSHOTS;
 const image = process.env.LIVECAM_DEMO_STILL;
-const captureTest = process.env.LIVECAM_CAPTURE_SMOKE === "1";
+const captureAudioTest = process.env.LIVECAM_CAPTURE_AUDIO_SMOKE === "1";
+const captureTest = captureAudioTest || process.env.LIVECAM_CAPTURE_SMOKE === "1";
 const csp = (await readFile(path.join(root, "src/http.rs"), "utf8"))
   .match(/PANEL_CONTENT_SECURITY_POLICY: &str = "([^"]+)"/)?.[1]?.replace(/\\\s+/g, " ");
 assert(csp, "the Rust panel CSP could not be read");
@@ -50,17 +52,72 @@ const status = () => ({
   timelapse_player: activeTimelapse ? "Camera" : null,
   active_path: active ? { player: "Camera", elapsed_ticks: 72, duration_ticks: 160, progress: 0.45, ...(sequenceFixture ? {started_tick: requestedTick} : {}) } : null,
 });
+const FIXTURE_SAMPLE_RATE = 8_000;
+const FIXTURE_TONE_HZ = 440;
+const MEDIA_VERIFY_TIMEOUT_MS = 5_000;
+/** One-second audible PCM fixture, served only in the isolated browser audio test. */
+function fixtureTone(): Buffer<ArrayBuffer> {
+  const samples = Buffer.alloc(FIXTURE_SAMPLE_RATE * 2);
+  for (let i = 0; i < FIXTURE_SAMPLE_RATE; i++) {
+    samples.writeInt16LE(Math.round(5_000 * Math.sin(2 * Math.PI * FIXTURE_TONE_HZ * i / FIXTURE_SAMPLE_RATE)), i * 2);
+  }
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(header.length + samples.length - 8, 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16); // PCM metadata chunk length
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(FIXTURE_SAMPLE_RATE, 24);
+  header.writeUInt32LE(FIXTURE_SAMPLE_RATE * 2, 28);
+  header.writeUInt16LE(2, 32); // byte alignment
+  header.writeUInt16LE(16, 34); // bits per sample
+  header.write("data", 36);
+  header.writeUInt32LE(samples.length, 40);
+  return Buffer.concat([header, samples]);
+}
+
+function clipStreams(file: string): Array<{ index: number; codec_type: string }> {
+  return JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=index,codec_type", "-of", "json", file], { encoding: "utf8", timeout: MEDIA_VERIFY_TIMEOUT_MS })).streams;
+}
+
+function assertAudibleSequence(file: string): void {
+  const streams = clipStreams(file);
+  assert.deepEqual(streams.map(stream => stream.codec_type).sort(), ["audio", "video"]);
+  const samples = execFileSync("ffmpeg", [
+    "-v", "error", "-i", file, "-vn", "-ar", String(FIXTURE_SAMPLE_RATE), "-ac", "1", "-f", "s16le", "pipe:1",
+  ], { timeout: MEDIA_VERIFY_TIMEOUT_MS });
+  assert(samples.length > 2_000, "decoded shared-tab sound includes samples");
+  let sumSquared = 0;
+  for (let i = 0; i < samples.length; i += 2) sumSquared += samples.readInt16LE(i) ** 2;
+  const pcmRms = Math.sqrt(sumSquared / (samples.length / 2));
+  assert(pcmRms > 300, "the recorded audio track contains non-silent fixture sound");
+  for (const codec of ["a", "v"]) {
+    const pts = execFileSync("ffprobe", [
+      "-v", "error", "-select_streams", codec, "-show_entries", "packet=pts_time", "-of", "csv=p=0", file,
+    ], { encoding: "utf8", timeout: MEDIA_VERIFY_TIMEOUT_MS }).trim().split("\n").filter(Boolean).map(line => Number(line.split(",")[0]));
+    assert(pts.length > 1 && pts.every(Number.isFinite), `the ${codec} track has valid media timestamps`);
+    const length = pts.at(-1)! - pts[0]!;
+    const gap = Math.max(...pts.slice(1).map((current, i) => current - pts[i]!));
+    assert(length < 1.8 && gap < 0.75, `the ${codec} track omits the one-second warm-up gap between shots`);
+  }
+  console.log("Tab audio passed: one shared capture, non-silent PCM, no between-shot gap and no track when off.");
+}
+
 let viewerRequests = 0;
 const viewer = Bun.serve({
   hostname: "127.0.0.1", port: 0,
   fetch(req) {
+    if (new URL(req.url).pathname === "/tone" && captureAudioTest) {
+      return new Response(fixtureTone(), { headers: { "Content-Type": "audio/wav" } });
+    }
     if (new URL(req.url).pathname === "/still" && image) return new Response(Bun.file(image));
     viewerRequests++;
     return new Response(`<!doctype html><html lang="en"><head><title>Viewer fixture</title><style>
       html,body{margin:0;background:#11141a;color:#fff;font:12px system-ui;height:100%}
       @keyframes fixture-motion{to{transform:translateX(120px)}} b{position:absolute;top:20px;left:12px;width:12px;height:12px;border-radius:50%;background:#68a4fa;animation:fixture-motion 2s infinite alternate linear}
       img{width:100%;height:100%;object-fit:contain;display:block}strong{position:absolute;bottom:12px;left:14px;background:#14171d;padding:5px 8px;border:1px solid #48505a;border-radius:4px;letter-spacing:.06em}
-      </style></head><body>${image ? '<img src="/still" alt="Static Horizon sample scene">' : ''}<b aria-hidden="true"></b><strong>VIEWER FIXTURE · NOT LIVE</strong></body></html>`,
+      </style></head><body>${image ? '<img src="/still" alt="Static Horizon sample scene">' : ''}<b aria-hidden="true"></b><strong>VIEWER FIXTURE · NOT LIVE</strong>${captureAudioTest ? '<audio src="/tone" autoplay loop></audio>' : ''}</body></html>`,
       { headers: { "Content-Type": "text/html; charset=utf-8" } });
   },
 });
@@ -158,7 +215,10 @@ const errors: string[] = [];
 const browser = await chromium.launch({
   headless: !captureTest,
   // Test policy is limited to this disposable browser process. The app always opens the browser picker.
-  args: captureTest ? ["--auto-select-tab-capture-source-by-title=LiveCam Studio", "--auto-accept-this-tab-capture"] : [],
+  args: captureTest ? [
+    "--auto-select-tab-capture-source-by-title=LiveCam Studio", "--auto-accept-this-tab-capture",
+    ...(captureAudioTest ? ["--autoplay-policy=no-user-gesture-required"] : []),
+  ] : [],
 });
 try {
   if (outDir) await mkdir(outDir, { recursive: true });
@@ -325,6 +385,7 @@ try {
     assert.match(video.suggestedFilename(), /^livecam-take-.*\.(webm|mp4)$/);
     assert.equal(await video.failure(), null);
     assert((await Bun.file((await video.path())!).size) > 1_000, "capture download has encoded bytes");
+    if (captureAudioTest) assert.deepEqual(clipStreams((await video.path())!).map(stream => stream.codec_type), ["video"]);
     if (outDir) await video.saveAs(path.join(outDir, video.suggestedFilename()));
     await page.keyboard.press("Escape");
   }
@@ -548,6 +609,11 @@ try {
     await authoring.keyboard.press("Escape");
     activeTimelapse = false;
     await authoring.locator("#take-record").click();
+    if (captureAudioTest) {
+      const audio = authoring.getByRole("switch", { name: "Include tab audio", exact: true });
+      assert(!await audio.isChecked(), "audio starts off in a fresh editor");
+      await audio.check();
+    }
     await authoring.locator("#take-sequence").click();
     await authoring.locator(".take-indicator").waitFor();
     await authoring.locator("#take-gallery").waitFor();
@@ -564,6 +630,14 @@ try {
     });
     assert.equal(captures.length, 0, "review must not require downloading a file");
     await capture(authoring, "livecam-take-review.png");
+    if (captureAudioTest) {
+      assert.equal(await authoring.locator("#take-audio-status").innerText(), "Tab audio included.");
+      const event = authoring.waitForEvent("download");
+      await authoring.locator("#take-download").click();
+      const audioTake = await event;
+      assertAudibleSequence((await audioTake.path())!);
+      if (outDir) await audioTake.saveAs(path.join(outDir, "livecam-sequence-audio-fixture.webm"));
+    }
     await authoring.keyboard.press("Escape");
     failNextShot = true;
     const beforeFailure = commands.length;

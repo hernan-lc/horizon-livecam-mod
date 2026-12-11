@@ -62,6 +62,11 @@ preview capture and video download. Use a disposable graphical session
 (for example, `xvfb-run -a bun run tools/check_editor_workspace.ts` on
 Linux) and do not point the test at a personal browsing session.
 
+Set `LIVECAM_CAPTURE_AUDIO_SMOKE=1` to add an audible embedded test viewer.
+This mode requires FFmpeg and ffprobe. It verifies a silent recording with
+audio switched off and a two-shot recording with non-silent tab audio and
+no warm-up gap in either track. The tone is a test fixture, not game audio.
+
 ## Browser recording validation
 
 This separate harness needs the running dedicated server with LiveCam,
