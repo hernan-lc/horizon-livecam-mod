@@ -4,8 +4,9 @@ Recording a sequence through Studio saves the video the preview actually
 displayed. It is fast to watch back and does not require server-side
 rendering, but it cannot recover frames skipped by the live viewer, change
 the camera after recording, or guarantee an exact resolution and frame
-cadence. Studio's current capture is silent, and the browser chooses the
-supported file format (normally WebM on desktop Chrome).
+cadence. Studio records silently by default; enabling tab audio capture
+includes the sound the browser shares for that tab. The browser chooses
+the supported file format (normally WebM on desktop Chrome).
 
 Two possible export paths solve different problems:
 
