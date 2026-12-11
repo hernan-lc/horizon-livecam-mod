@@ -1,7 +1,9 @@
 import { onScopeDispose, ref } from "vue";
 import {
+  CAPTURE_AUDIO_BITS_PER_SECOND,
   CAPTURE_BITS_PER_SECOND,
   CAPTURE_CHUNK_MS,
+  discardAudioTracks,
   getPreviewStream,
   MAX_TAKE_BYTES,
   MAX_TAKE_SECONDS,
@@ -9,12 +11,13 @@ import {
   stopTracks,
   supportsPreviewRecording,
   takeFilename,
+  type TabAudioCapture,
 } from "../lib/recording";
 
 type Stage = "idle" | "choosing" | "armed" | "recording" | "paused" | "saving";
 type Failure = "unsupported" | "denied" | "source" | "failed";
 export type CaptureInterruption = "limit" | "sourceLost" | "recorderFailed";
-type Output = { blob: Blob; filename: string };
+type Output = { blob: Blob; filename: string; tabAudio: TabAudioCapture };
 
 const RECORDER_EVENT_TIMEOUT_MS = 3_000;
 
@@ -23,6 +26,7 @@ interface Capture {
   track: MediaStreamTrack;
   recorder: MediaRecorder;
   mimeType: string;
+  tabAudio: TabAudioCapture;
   chunks: Blob[];
   bytes: number;
   started: boolean;
@@ -57,6 +61,7 @@ export function useTakeRecorder() {
   const supported = supportsPreviewRecording();
   const stage = ref<Stage>("idle");
   const failure = ref<Failure>();
+  const tabAudio = ref<TabAudioCapture>("off");
   let capture: Capture | undefined;
   let disposed = false;
 
@@ -66,7 +71,7 @@ export function useTakeRecorder() {
     clearTimeout(current.finalizeLimit);
     stopTracks(current.stream);
     const output = current.started && current.bytes > 0
-      ? { blob: new Blob(current.chunks, { type: current.recorder.mimeType || current.mimeType }), filename: takeFilename(current.mimeType) }
+      ? { blob: new Blob(current.chunks, { type: current.recorder.mimeType || current.mimeType }), filename: takeFilename(current.mimeType), tabAudio: current.tabAudio }
       : undefined;
     current.chunks = [];
     capture = undefined;
@@ -99,26 +104,56 @@ export function useTakeRecorder() {
 
   async function arm(
     preview: HTMLElement,
-    stillReady: () => boolean,
-    onInterrupt: Capture["onInterrupt"],
+    options: { includeAudio?: boolean; stillReady(): boolean; onInterrupt: Capture["onInterrupt"] },
   ): Promise<boolean> {
     if (!supported || stage.value !== "idle" || disposed) return false;
     failure.value = undefined;
+    tabAudio.value = "off";
     stage.value = "choosing";
     let stream: MediaStream | undefined;
     try {
-      stream = await getPreviewStream(preview);
+      stream = await getPreviewStream(preview, Boolean(options.includeAudio));
       if (disposed) { stopTracks(stream); return false; }
-      if (!stillReady()) throw new DOMException("The preview is no longer available", "InvalidStateError");
-      const mimeType = recordingMimeType(mime => MediaRecorder.isTypeSupported(mime));
-      if (!mimeType) throw new DOMException("No recording format available", "NotSupportedError");
-      const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: CAPTURE_BITS_PER_SECOND });
+      if (!options.stillReady()) throw new DOMException("The preview is no longer available", "InvalidStateError");
       const track = stream.getVideoTracks()[0];
       if (!track || track.readyState !== "live") throw new DOMException("Capture ended", "InvalidStateError");
+      const source = stream;
+      const selectedAudio = options.includeAudio ? source.getAudioTracks().find(audio => audio.readyState === "live") : undefined;
+      const createRecorder = (withAudio: boolean) => {
+        const mimeType = recordingMimeType(mime => MediaRecorder.isTypeSupported(mime), withAudio);
+        if (!mimeType) throw new DOMException("No recording format available", "NotSupportedError");
+        const recorder = new MediaRecorder(source, {
+          mimeType, videoBitsPerSecond: CAPTURE_BITS_PER_SECOND,
+          ...(withAudio ? { audioBitsPerSecond: CAPTURE_AUDIO_BITS_PER_SECOND } : {}),
+        });
+        return { mimeType, recorder };
+      };
+      let audio = selectedAudio;
+      let encoding: ReturnType<typeof createRecorder> | undefined;
+      if (audio) {
+        try { encoding = createRecorder(true); }
+        catch { audio = undefined; }
+      }
+      if (!encoding) {
+        discardAudioTracks(stream);
+        encoding = createRecorder(false);
+      }
+      const { recorder, mimeType } = encoding;
+      const audioState: TabAudioCapture = audio ? "included" : options.includeAudio ? "unavailable" : "off";
       let resolve!: Capture["finish"];
       const done = new Promise<Output | undefined>(fn => { resolve = fn; });
-      const current: Capture = { stream, track, recorder, mimeType, chunks: [], bytes: 0, started: false, stopped: false, done, finish: resolve, onInterrupt };
+      const current: Capture = {
+        stream, track, recorder, mimeType, tabAudio: audioState, chunks: [], bytes: 0, started: false,
+        stopped: false, done, finish: resolve, onInterrupt: options.onInterrupt,
+      };
       capture = current;
+      tabAudio.value = audioState;
+      audio?.addEventListener("ended", () => {
+        if (capture !== current || current.stopped) return;
+        // Keep the same track set; adding/removing a track ends MediaRecorder.
+        // Video can continue if only the separately shared tab audio ends.
+        tabAudio.value = current.tabAudio = "interrupted";
+      }, { once: true });
       recorder.addEventListener("dataavailable", ({ data }) => {
         if (capture !== current || !data.size) return;
         const nextBytes = current.bytes + data.size;
@@ -184,5 +219,5 @@ export function useTakeRecorder() {
 
   onScopeDispose(() => { disposed = true; void finish(); });
 
-  return { supported, stage, failure, arm, resume, pause, finish, waitForOutput };
+  return { supported, stage, failure, tabAudio, arm, resume, pause, finish, waitForOutput };
 }

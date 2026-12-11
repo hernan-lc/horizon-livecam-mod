@@ -3,15 +3,17 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from "vue";
 import { locale, t, type MessageKey } from "../i18n";
 import { useCockpitContext } from "../composables/useCockpit";
 import { type CaptureInterruption, useTakeRecorder } from "../composables/useTakeRecorder";
-import { MAX_TAKE_SECONDS } from "../lib/recording";
+import { MAX_TAKE_SECONDS, type TabAudioCapture } from "../lib/recording";
 import { type CaptureIssue, type RecordedTake, putTake, readTakes, removeTake, retainedTakes } from "../lib/recordedTakes";
 import IconButton from "./IconButton.vue";
+import FormSwitch from "./ui/FormSwitch.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 import { downloadBlob } from "../lib/downloadBlob";
 
 const props = defineProps<{ viewport: HTMLElement | null; previewReady: boolean }>();
 const { sequence } = useCockpitContext();
-const { supported, stage, failure, arm, resume, pause, finish, waitForOutput } = useTakeRecorder();
+const { supported, stage, failure, tabAudio, arm, resume, pause, finish, waitForOutput } = useTakeRecorder();
+const includeAudio = ref(false);
 const open = ref(false);
 const galleryOpen = ref(false);
 const takes = shallowRef<RecordedTake[]>([]);
@@ -35,6 +37,10 @@ const issueKeys: Record<CaptureIssue, MessageKey> = {
   failed: "sequence.failed", camera: "sequence.camera", busy: "sequence.busy", interrupted: "sequence.interrupted",
   stalled: "sequence.stalled", invalidDraft: "record.needSequence", stopped: "record.stopped",
   sourceLost: "record.sourceLost", recorderFailed: "record.failed", limit: "record.limit",
+};
+const audioStatusKeys: Record<TabAudioCapture, MessageKey> = {
+  off: "record.audioOff", included: "record.audioOn",
+  unavailable: "record.audioUnavailable", interrupted: "record.audioLost",
 };
 const WARMUP_MS = 1_000;
 let incoming: CaptureInterruption | "stopped" | undefined;
@@ -102,6 +108,12 @@ async function begin(mode: RecordedTake["mode"]): Promise<void> {
 
   // arm() invokes getDisplayMedia immediately on this click, before any await.
   incoming = undefined;
+  // Do not let a previously saved take contribute audio to the new one.
+  galleryOpen.value = false;
+  if (clipUrl.value) {
+    URL.revokeObjectURL(clipUrl.value);
+    clipUrl.value = "";
+  }
   working.value = true;
   jobStatus.value = undefined;
   const projectId = sequence.projectId;
@@ -112,7 +124,7 @@ async function begin(mode: RecordedTake["mode"]): Promise<void> {
   let issue: CaptureIssue | undefined;
   let completion: ReturnType<typeof waitForOutput> | undefined;
   try {
-    if (!await arm(viewport, () => stageReady.value && !incoming, abort)) return;
+    if (!await arm(viewport, { includeAudio: includeAudio.value, stillReady: () => stageReady.value && !incoming, onInterrupt: abort })) return;
     completion = waitForOutput();
     if (disposed) return;
     open.value = false;
@@ -174,7 +186,7 @@ async function begin(mode: RecordedTake["mode"]): Promise<void> {
           ? { key: issueKeys[issue], shot: shotName }
           : { key: output ? "record.saved" : "record.failed" };
         if (!output) open.value = true;
-        else if (issue) galleryOpen.value = true;
+        else if (issue || output.tabAudio === "unavailable" || output.tabAudio === "interrupted") galleryOpen.value = true;
       }
     }
     working.value = false;
@@ -200,6 +212,7 @@ function label(take: RecordedTake): string {
 }
 
 function showGallery(): void {
+  if (busy.value) return;
   open.value = false;
   selectedId.value ||= takes.value[0]?.id ?? "";
   galleryOpen.value = true;
@@ -217,6 +230,10 @@ function openIncompleteShot(): void {
 <template>
   <div class="flex shrink-0 items-center gap-1">
     <span v-if="stage === 'recording'" class="take-indicator" role="status">{{ t("record.live") }}</span>
+    <span v-if="canStop && (tabAudio === 'unavailable' || tabAudio === 'interrupted')" id="take-audio-warning"
+      class="max-w-28 break-words text-xs text-amber-300 max-lg:sr-only" role="status">
+      {{ t(tabAudio === "unavailable" ? "record.audioSilent" : "record.audioLost") }}
+    </span>
     <IconButton v-if="takes.length && !busy" id="take-gallery" icon="film"
       variant="ghost" size="sm" class="max-[419px]:hidden" :aria-label="t('record.gallery')" :title="t('record.gallery')" @click="showGallery" />
     <IconButton id="take-record" :icon="canStop ? 'stop' : 'record'" size="sm"
@@ -236,6 +253,11 @@ function openIncompleteShot(): void {
     <p v-if="stageReady && !failure" class="mt-2 text-xs text-zinc-400">
       {{ !sequence.canPlay.value ? t("record.needSequence") : checking ? t("record.checking") : preflight ? t(issueKeys[preflight]) : t("record.warmup") }}
     </p>
+    <div v-if="stageReady" class="mt-2">
+      <FormSwitch id="take-audio" v-model="includeAudio" :label="t('record.audioSwitch')"
+        :disabled="busy" :described-by="includeAudio ? 'take-audio-help' : undefined" />
+      <p v-if="includeAudio" id="take-audio-help" class="text-xs text-zinc-400">{{ t("record.audioExplanation") }}</p>
+    </div>
     <div class="mt-3 flex flex-wrap gap-2">
       <button id="take-sequence" type="button" class="workspace-button workspace-button-primary"
         :disabled="!stageReady || busy || checking || !!preflight || !sequence.canPlay.value || sequence.running.value"
@@ -246,7 +268,7 @@ function openIncompleteShot(): void {
         :disabled="!stageReady || busy" @click="begin('manual')">
         {{ t("record.chooseTab") }}
       </button>
-      <button v-if="takes.length" id="take-gallery-open" type="button" class="workspace-button" @click="showGallery">
+      <button v-if="takes.length" id="take-gallery-open" :disabled="busy" type="button" class="workspace-button" @click="showGallery">
         {{ t("record.gallery") }}
       </button>
       <button v-if="preflight && stageReady" type="button" class="workspace-button" :disabled="busy || checking" @click="checkSequence">
@@ -265,6 +287,9 @@ function openIncompleteShot(): void {
     <video v-if="clipUrl" id="take-review" class="w-full max-h-[50vh] bg-black" :src="clipUrl" controls playsinline
       preload="metadata" :aria-label="t('record.review')" @error="reviewUnavailable = true" />
     <p v-if="reviewUnavailable" class="mt-2 text-sm text-amber-300" role="status">{{ t("record.reviewFailed") }}</p>
+    <p v-if="selectedTake" id="take-audio-status" class="mt-2 text-xs text-zinc-400">
+      {{ t(audioStatusKeys[selectedTake.tabAudio ?? "off"]) }}
+    </p>
     <p v-if="selectedTake?.mode === 'sequence'" class="mt-2 text-sm text-zinc-300">
       {{ t("record.shotCount", { done: selectedTake.completed, total: selectedTake.total }) }}
     </p>

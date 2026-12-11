@@ -1,3 +1,5 @@
+import type { TabAudioCapture } from "./recording";
+
 /** Browser-local raw preview captures. No viewer locations or credentials. */
 const DB_NAME = "livecam-recordings";
 const DB_VERSION = 1;
@@ -17,6 +19,8 @@ export interface RecordedTake {
   mode: "manual" | "sequence";
   completed: number;
   total: number;
+  /** Older captures predate opt-in audio and are silent. */
+  tabAudio?: TabAudioCapture;
   issue?: CaptureIssue;
   shotId?: string;
   shotName?: string;

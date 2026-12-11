@@ -73,7 +73,7 @@ server's confirmed endpoint before continuing.
 1. Check the live embedded preview and open the capture control in the
    preview toolbar. Choose **Record sequence**.
 2. Select this Studio tab in the desktop browser picker once. Studio
-   captures the preview area only, with no audio, and runs the shots
+   crops the video to the preview area and runs the shots
    from the beginning.
 3. Open the saved takes from the preview toolbar and play the result in
    Studio. Download it only if you want a copy outside the editor.
@@ -84,6 +84,14 @@ short head start, but an external iframe does not confirm that its terrain
 is fully rendered. Watch difficult cuts in the preview first. If a shot
 fails or the capture is stopped, any usable footage is saved as a partial
 take with the affected shot identified.
+
+Recording is silent by default. To include sound from the embedded game,
+turn on **Include tab audio** and enable sharing tab audio in the same
+browser picker. The video stays cropped to the viewer but the audio is
+tab-wide. No microphone or system-wide audio is requested. If audio is
+not available the video continues and the take is marked silent. The
+viewer must actually play game sound; the video-only native window
+preview does not transmit native game audio.
 
 The preview recorder requires a browser with
 [Element Capture](https://developer.chrome.com/docs/web-platform/element-capture)
