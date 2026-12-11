@@ -52,6 +52,7 @@ https://github.com/user-attachments/assets/9db010f8-23ca-4de7-9f76-9d6bb8aa367c
 | Frame a shot by hand | **Fly camera** for keyboard, mouse and touch controls |
 | Compose and repeat a camera move | Studio's scene library, inspector, and timeline |
 | Give a local agent camera-only access | [Scoped camera control](docs/camera-agent.md) |
+| Set time, weather or spectator mode | [Optional Minecraft operator controls](docs/minecraft-controls.md) |
 | Record a take from Studio | **Record preview** in a supported desktop browser; download the silent clip |
 | Pilot the configured spectator from a local agent | [Scoped camera token and JSON CLI](docs/camera-agent.md) |
 | Watch or stream the shot | Horizon Web or the native client; capture the rendered view in OBS |

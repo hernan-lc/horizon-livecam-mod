@@ -3,7 +3,7 @@
 //! `server_tick` (see `host_ops`), then answered through an mpsc reply.
 
 use crate::state::{self, CommandAction, MAX_DURATION_MS, MAX_PATH_POINTS, PathPoint};
-use crate::{config::LivecamConfig, pilot};
+use crate::{config::LivecamConfig, operator, pilot};
 use mod_api::serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -674,6 +674,13 @@ fn dispatch(request: &HttpRequest, connection: Connection) -> Response {
             .push(("Cache-Control".to_owned(), "no-store".to_owned()));
         return response;
     }
+    if route_path == operator::PATH {
+        let mut response = dispatch_operator(request, &config, connection);
+        response
+            .extra_headers
+            .push(("Cache-Control".to_owned(), "no-store".to_owned()));
+        return response;
+    }
     let mut response = dispatch_inner(request, route_path, &config);
     response.cors_origin = cors_allow_origin(
         header_value(&request.headers, "origin"),
@@ -712,14 +719,7 @@ fn parse_pilot_request(
                 .push(("WWW-Authenticate".to_owned(), "Bearer".to_owned()));
             return Err(response);
         }
-        if !connection.is_loopback()
-            || req.headers.iter().any(|(name, _)| {
-                matches!(
-                    name.as_str(),
-                    "forwarded" | "via" | "x-real-ip" | "cf-connecting-ip"
-                ) || name.starts_with("x-forwarded-")
-            })
-        {
+        if !connection.is_loopback() || forwarded_request(req) {
             return Err(pilot_http_error(
                 403,
                 "camera_loopback_required",
@@ -737,13 +737,7 @@ fn parse_pilot_request(
             ));
         }
         "POST" => {
-            let json_content = header_value(&req.headers, "content-type").is_some_and(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
-            });
-            if !json_content {
+            if !is_json_content(req) {
                 return Err(pilot_http_error(
                     400,
                     "camera_invalid_pose",
@@ -772,6 +766,88 @@ fn parse_pilot_request(
         }
     };
     Ok(pilot::Request::new(config.pilot_revision, motion))
+}
+
+fn dispatch_operator(
+    request: &HttpRequest,
+    config: &LivecamConfig,
+    connection: Connection,
+) -> Response {
+    if !config.enabled() || !is_authorized(&request.headers, &config.token) {
+        return pilot_http_error(401, "operator_unauthorized", "the owner token is required");
+    }
+    if !config.loopback_configured() || !connection.is_loopback() || forwarded_request(request) {
+        return pilot_http_error(
+            403,
+            "operator_loopback_required",
+            "operator controls require a direct loopback connection",
+        );
+    }
+    match request.method.as_str() {
+        "GET" if request.body.is_empty() => Response::json(
+            200,
+            json!({
+                "ok": true,
+                "world": config.allow_world_commands,
+                "camera_player": config.allow_camera_player_commands,
+            }),
+        ),
+        "POST" => {
+            if request.body.len() > operator::MAX_BODY_BYTES {
+                return pilot_http_error(413, "operator_body_too_large", "action body too large");
+            }
+            if !is_json_content(request) {
+                return pilot_http_error(
+                    400,
+                    "operator_invalid_action",
+                    "action payload must be application/json",
+                );
+            }
+            let Ok(value) = parse_json_body(&request.body) else {
+                return pilot_http_error(400, "operator_invalid_action", "invalid action JSON");
+            };
+            let Some(action) = operator::WorldAction::parse(&value) else {
+                return pilot_http_error(
+                    400,
+                    "operator_invalid_action",
+                    "unknown action or unexpected fields",
+                );
+            };
+            if !action.permitted(
+                config.allow_world_commands,
+                config.allow_camera_player_commands,
+            ) {
+                return pilot_http_error(
+                    403,
+                    "operator_disabled",
+                    "this action has not been enabled on the server",
+                );
+            }
+            enqueue_and_wait(CommandAction::Operator(operator::Request::new(
+                config.pilot_revision,
+                action,
+            )))
+        }
+        _ => pilot_http_error(405, "operator_method_not_allowed", "method not allowed"),
+    }
+}
+
+fn forwarded_request(req: &HttpRequest) -> bool {
+    req.headers.iter().any(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "forwarded" | "via" | "x-real-ip" | "cf-connecting-ip"
+        ) || name.starts_with("x-forwarded-")
+    })
+}
+
+fn is_json_content(req: &HttpRequest) -> bool {
+    header_value(&req.headers, "content-type").is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    })
 }
 
 fn dispatch_inner(request: &HttpRequest, route_path: &str, config: &LivecamConfig) -> Response {
@@ -1894,6 +1970,55 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         let _ = join.join();
+    }
+
+    #[test]
+    fn minecraft_operator_route_defaults_off_and_never_accepts_camera_token() {
+        let mut config = LivecamConfig {
+            token: "owner-only-test-token".to_owned(),
+            camera_agent_token: "camera-agent-secret-long-and-distinct".to_owned(),
+            ..Default::default()
+        };
+        let local = Connection {
+            peer: Some("127.0.0.1:12345".parse().unwrap()),
+            local: Some("127.0.0.1:8765".parse().unwrap()),
+        };
+        let remote = Connection {
+            peer: Some("192.0.2.1:12345".parse().unwrap()),
+            ..local
+        };
+        let request = |method: &str, token: &str, body: &str| HttpRequest {
+            method: method.to_owned(),
+            path: operator::PATH.to_owned(),
+            headers: vec![
+                ("authorization".into(), format!("Bearer {token}")),
+                ("content-type".into(), "application/json".into()),
+            ],
+            body: body.as_bytes().to_vec(),
+        };
+        let fake = request("GET", &config.camera_agent_token, "");
+        assert_eq!(dispatch_operator(&fake, &config, local).status, 401);
+        let get = request("GET", &config.token, "");
+        let disabled = dispatch_operator(&get, &config, local);
+        assert_eq!(disabled.status, 200);
+        assert!(disabled.body.contains("\"world\":false"));
+        assert_eq!(dispatch_operator(&get, &config, remote).status, 403);
+        let mut forwarded = request("GET", &config.token, "");
+        forwarded
+            .headers
+            .push(("forwarded".into(), "for=example".into()));
+        assert_eq!(dispatch_operator(&forwarded, &config, local).status, 403);
+        let day = request("POST", &config.token, r#"{"action":"day"}"#);
+        assert_eq!(dispatch_operator(&day, &config, local).status, 403);
+        config.allow_world_commands = true;
+        let bad = request(
+            "POST",
+            &config.token,
+            r#"{"action":"day","command":"stop"}"#,
+        );
+        assert_eq!(dispatch_operator(&bad, &config, local).status, 400);
+        let spectator = request("POST", &config.token, r#"{"action":"camera_spectator"}"#);
+        assert_eq!(dispatch_operator(&spectator, &config, local).status, 403);
     }
 
     #[test]

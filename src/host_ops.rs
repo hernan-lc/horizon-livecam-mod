@@ -3,6 +3,7 @@
 //! a host.
 
 use crate::{
+    operator::{self, WorldAction},
     pilot,
     state::{self, ActivePath, CommandAction, PlayerSnapshot, duration_ms_to_ticks},
 };
@@ -254,9 +255,76 @@ fn execute_pilot(host: &mut dyn ServerHost, request: pilot::Request) -> ExecResu
     ok(pilot::response(&name, tick, next, updated_eye, None))
 }
 
+fn execute_operator(host: &mut dyn ServerHost, request: operator::Request) -> ExecResult {
+    let config = state::read_config();
+    if !config.enabled()
+        || config.pilot_revision != request.config_revision
+        || !config.loopback_configured()
+        || !request.action.permitted(
+            config.allow_world_commands,
+            config.allow_camera_player_commands,
+        )
+    {
+        return pilot_failure(
+            403,
+            "operator_disabled",
+            "operator permission is disabled or changed",
+        );
+    }
+    if request.expired() {
+        return pilot_failure(
+            409,
+            "operator_expired",
+            "the action expired waiting for a server tick",
+        );
+    }
+    let accepted = if let Some(command) = request.action.command() {
+        host.commands().run_command_with_output(command).success
+    } else {
+        let name = config.camera_player.as_str();
+        if pilot_blocked(
+            state::lock_active_path()
+                .as_ref()
+                .map(|path| path.player.as_str()),
+            state::timelapse_owner().as_deref(),
+            name,
+        )
+        .is_some()
+        {
+            return pilot_failure(
+                409,
+                "operator_camera_busy",
+                "stop the camera path or timelapse first",
+            );
+        }
+        let Some(player) = host.players().player_by_name(name) else {
+            return pilot_failure(
+                404,
+                "operator_camera_offline",
+                "the configured camera is not online",
+            );
+        };
+        match request.action {
+            WorldAction::CameraMode(mode) => {
+                player.game_mode(host) == Some(mode) || player.set_game_mode(host, mode)
+            }
+            WorldAction::CameraHotbar(slot) => {
+                player.set_selected_slot(host, usize::from(slot - 1))
+            }
+            _ => false,
+        }
+    };
+    if accepted {
+        ok(json!({"ok": true}))
+    } else {
+        pilot_failure(409, "operator_refused", "Horizon did not accept the preset")
+    }
+}
+
 fn execute(host: &mut dyn ServerHost, action: CommandAction) -> ExecResult {
     match action {
         CommandAction::Pilot(request) => execute_pilot(host, request),
+        CommandAction::Operator(request) => execute_operator(host, request),
         CommandAction::Teleport {
             player,
             position,

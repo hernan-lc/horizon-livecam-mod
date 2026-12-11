@@ -71,7 +71,7 @@ export function useCameraPilot(api: Dependencies) {
       schedule();
     }
   }
-  async function aim(target: [number, number, number]): Promise<boolean> {
+  async function update(request: () => Promise<CameraPoseState>): Promise<boolean> {
     if (!enabled.value || inFlight || !confirmed.value) return false;
     release();
     const run = generation;
@@ -79,7 +79,7 @@ export function useCameraPilot(api: Dependencies) {
     inFlight = true;
     aiming.value = true;
     try {
-      const state = await api.aim(target);
+      const state = await request();
       if (run !== generation) return false;
       if (state.player !== player) { stop("camera"); return false; }
       confirmed.value = state;
@@ -112,6 +112,28 @@ export function useCameraPilot(api: Dependencies) {
       if (run === generation) loading.value = false;
     }
   }
+  async function saveConfirmed(save: (state: CameraPoseState) => void): Promise<boolean> {
+    if (!enabled.value || inFlight || !confirmed.value) return false;
+    release();
+    const run = generation;
+    const player = confirmed.value.player;
+    inFlight = true;
+    try {
+      const state = await api.read();
+      if (run !== generation) return false;
+      if (state.player !== player || state.blocked) { stop(state.blocked ? "busy" : "camera"); return false; }
+      confirmed.value = state;
+      save(state);
+      return true;
+    } catch (error) {
+      if (run === generation) stop(error instanceof PilotError ? error.issue : "failed");
+      return false;
+    } finally {
+      inFlight = false;
+      schedule();
+    }
+  }
+
   function hold(id: string, direction: Direction): void {
     if (!enabled.value) return;
     pressed.set(id, direction);
@@ -128,5 +150,8 @@ export function useCameraPilot(api: Dependencies) {
     schedule();
   }
   onScopeDispose(() => stop());
-  return { enabled, loading, aiming, confirmed, issue, pace, hold, unhold, look, aim, release, releaseKeyboard, start, stop };
+  return { enabled, loading, aiming, confirmed, issue, pace, hold, unhold, look,
+    aim: (target: [number, number, number]) => update(() => api.aim(target)),
+    setPose: (pose: CameraPose) => update(() => api.move(pose)),
+    release, releaseKeyboard, saveConfirmed, start, stop };
 }

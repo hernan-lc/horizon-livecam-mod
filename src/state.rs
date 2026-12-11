@@ -217,6 +217,7 @@ impl Snapshot {
 #[derive(Debug)]
 pub enum CommandAction {
     Pilot(crate::pilot::Request),
+    Operator(crate::operator::Request),
     Teleport {
         player: Option<String>,
         position: [f64; 3],
@@ -343,6 +344,8 @@ impl LivecamConfig {
             bind: String::new(),
             token: String::new(),
             camera_agent_token: String::new(),
+            allow_world_commands: false,
+            allow_camera_player_commands: false,
             pilot_revision: 0,
             camera_player: String::new(),
             cors_origin: None,
