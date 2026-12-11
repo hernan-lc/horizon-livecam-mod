@@ -347,8 +347,10 @@ try {
   assert.match(await page.locator("[data-keyframe-index='2']").getAttribute("aria-label") ?? "", /Village pass/);
   await page.getByRole("button", { name: "Move selected key earlier" }).click();
   await page.locator("#path-duration").fill("0");
+  await page.locator("#path-duration").press("Tab");
   assert(await page.locator("#path-send").isDisabled());
   await page.locator("#path-duration").fill("8");
+  await page.locator("#path-duration").press("Tab");
   await page.locator("#path-send").click();
   await page.getByText("Live · 45%", { exact: true }).waitFor();
   assert.deepEqual(commands[0], {
@@ -454,6 +456,8 @@ try {
 
   // New user flow: never open a file chooser or the JSON dialog. Reusing the
   // same server with a fresh tab/context gives the editor an empty project.
+  // Make the disposable Chromium picker identify only the page under test.
+  await page.evaluate(() => { document.title = "First fixture page (closed capture)"; });
   const authoring = await browser.newPage({ viewport: { width: 1512, height: 900 }, locale: "en-US" });
   authoring.on("pageerror", err => errors.push(err.message));
   authoring.on("console", msg => { if (msg.text().includes("Content Security Policy")) errors.push(msg.text()); });
@@ -521,6 +525,7 @@ try {
     await authoring.locator("#take-gallery").click();
     const video = authoring.locator("#take-review");
     await video.waitFor();
+    await video.evaluate((el: HTMLVideoElement) => el.play());
     await authoring.waitForFunction(() => {
       const el = document.querySelector<HTMLVideoElement>("#take-review");
       return !!el && el.readyState >= 2 && el.videoWidth > 0;
@@ -533,8 +538,8 @@ try {
     await authoring.locator("#take-record").click();
     await authoring.locator("#take-sequence").click();
     await authoring.locator(".take-indicator").waitFor();
-    await authoring.locator("#take-gallery").click();
     await authoring.locator("#take-partial").filter({ hasText: "Valley" }).waitFor();
+    await video.evaluate((el: HTMLVideoElement) => el.play());
     await authoring.waitForFunction(() => {
       const el = document.querySelector<HTMLVideoElement>("#take-review");
       return !!el && el.readyState >= 2;
@@ -632,7 +637,7 @@ try {
   assert.equal(await page.locator("#players-body").getByText("No players yet").count(), 1);
   assert.deepEqual(errors, []);
   console.log("Editor smoke passed: strict CSP, viewer, editing, play/stop, JSON file import, pilot, operator permissions, fullscreen, focus, guides and 4 viewport sizes.");
-  if (captureTest) console.log("Real Chromium preview capture and video download passed.");
+  if (captureTest) console.log("Real Chromium capture passed: full sequence, partial recovery, in-editor playback, persistence and optional download.");
 } finally {
   await browser.close();
   clearTimeout(cutTimer);
