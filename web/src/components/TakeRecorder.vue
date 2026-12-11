@@ -139,7 +139,7 @@ async function begin(mode: RecordedTake["mode"]): Promise<void> {
           completed++;
         },
       });
-      if (outcome.shotId) {
+      if (outcome.status !== "finished" && outcome.shotId) {
         shotId = outcome.shotId;
         shotName = sequence.shots.value.find(shot => shot.id === shotId)?.name ?? shotName;
       }
