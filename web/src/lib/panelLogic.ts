@@ -10,11 +10,15 @@
  * the external viewer URL, under the keys exported below.
  */
 
+import { StudioInputError, type MessageParams } from "../i18n/error";
+import type { MessageKey } from "../i18n";
+
 export const BOOKMARKS_KEY = "livecam.bookmarks.v1";
 export const KEYFRAMES_KEY = "livecam.keyframes.v1";
 export const VIEWER_URL_KEY = "livecam.viewerUrl.v1";
 export const MIN_PATH_POINTS = 2;
 export const MAX_PATH_POINTS = 1024;
+export const MAX_BOOKMARK_NAME = 80;
 export const MAX_PROJECT_BYTES = 2 * 1024 * 1024;
 export const MAX_DURATION_MS = 86400000;
 export const MAX_CHUNK_RADIUS = 32;
@@ -97,8 +101,8 @@ export interface ScoutExportImport {
   viewerUrl: string | undefined;
 }
 
-function fail(message: string): never {
-  throw new Error(message);
+function fail(message: string, key: MessageKey, values?: MessageParams): never {
+  throw new StudioInputError(message, { key, values });
 }
 
 /* ---------------- pure validation / body building ---------------- */
@@ -107,16 +111,31 @@ export function isBlank(raw: unknown): boolean {
   return raw === null || raw === undefined || (typeof raw === "string" && raw.trim() === "");
 }
 
+const VALIDATION_FIELD_KEYS = {
+  pitch: "pose.pitchLabel",
+  yaw: "pose.yawLabel",
+  duration_ms: "validation.duration",
+  "tick rate": "inspector.tickRate",
+  radius: "inspector.radiusName",
+  "auto-refresh interval (seconds)": "library.refreshInterval",
+} as const satisfies Record<string, MessageKey>;
+function fieldDetails(label: string, values?: Record<string, number>): MessageParams {
+  return t => {
+    const key = Object.hasOwn(VALIDATION_FIELD_KEYS, label) ? VALIDATION_FIELD_KEYS[label as keyof typeof VALIDATION_FIELD_KEYS] : undefined;
+    return { field: key ? t(key) : label.toUpperCase(), ...values };
+  };
+}
+
 export function toFiniteNumber(raw: unknown, label: string): number {
-  if (isBlank(raw)) fail(label + " is required: enter a number (blank is not zero)");
+  if (isBlank(raw)) fail(label + " is required: enter a number (blank is not zero)", "validation.required", fieldDetails(label));
   const n = typeof raw === "number" ? raw : Number(String(raw).trim());
-  if (!Number.isFinite(n)) fail(label + " must be a finite number");
+  if (!Number.isFinite(n)) fail(label + " must be a finite number", "validation.number", fieldDetails(label));
   return n;
 }
 
 export function parseCoordinate(raw: unknown, label: string, limit: number): number {
   const n = toFiniteNumber(raw, label);
-  if (Math.abs(n) > limit) fail(label + " out of range (max " + limit + ")");
+  if (Math.abs(n) > limit) fail(label + " out of range (max " + limit + ")", "validation.range", fieldDetails(label, { min: -limit, max: limit }));
   return n;
 }
 
@@ -127,13 +146,14 @@ export function parseOptionalNumber(raw: unknown, label: string): number | undef
 
 export function parsePitch(raw: unknown): number | undefined {
   const n = parseOptionalNumber(raw, "pitch");
-  if (n !== undefined && (n < -90 || n > 90)) fail("pitch must be within -90..=90");
+  if (n !== undefined && (n < -90 || n > 90)) fail("pitch must be within -90..=90", "validation.range", fieldDetails("pitch", { min: -90, max: 90 }));
   return n;
 }
 
 export function parseYaw(raw: unknown): number | undefined {
   const n = parseOptionalNumber(raw, "yaw");
-  if (n !== undefined && Math.abs(n) > 1e9) fail("yaw out of range");
+  const limit = 1e9;
+  if (n !== undefined && Math.abs(n) > limit) fail("yaw out of range", "validation.range", fieldDetails("yaw", { min: -limit, max: limit }));
   return n;
 }
 
@@ -144,8 +164,8 @@ export function parseIntegerInRange(
   max: number,
 ): number {
   const n = toFiniteNumber(raw, label);
-  if (!Number.isInteger(n)) fail(label + " must be an integer");
-  if (n < min || n > max) fail(label + " must be within " + min + "..=" + max);
+  if (!Number.isInteger(n)) fail(label + " must be an integer", "validation.integer", fieldDetails(label));
+  if (n < min || n > max) fail(label + " must be within " + min + "..=" + max, "validation.range", fieldDetails(label, { min, max }));
   return n;
 }
 
@@ -170,7 +190,7 @@ export function parseRefreshIntervalSeconds(raw: unknown): number {
  * numbers). yaw/pitch stay undefined when blank so teleport callers
  * can omit them (server keeps the current rotation component). */
 export function validatePose(input: PoseInput | null | undefined): ValidatedPose {
-  if (!input || typeof input !== "object") fail("pose must be an object with x, y, z");
+  if (!input || typeof input !== "object") fail("pose must be an object with x, y, z", "validation.pose");
   return {
     x: parseCoordinate(input.x, "x", MAX_COORD_XZ),
     y: parseCoordinate(input.y, "y", MAX_COORD_Y),
@@ -228,12 +248,12 @@ export function poseToPathPoint(pose: PoseInput): [number, number, number, numbe
 export function validateKeyframe(keyframe: unknown): Keyframe {
   let source: PoseInput;
   if (Array.isArray(keyframe)) {
-    if (keyframe.length !== 5) fail("keyframe point must have exactly 5 numbers [x,y,z,yaw,pitch]");
+    if (keyframe.length !== 5) fail("keyframe point must have exactly 5 numbers [x,y,z,yaw,pitch]", "validation.keyframe");
     source = { x: keyframe[0], y: keyframe[1], z: keyframe[2], yaw: keyframe[3], pitch: keyframe[4] };
   } else if (keyframe && typeof keyframe === "object") {
     source = keyframe as PoseInput;
   } else {
-    fail("keyframe must be an object or [x,y,z,yaw,pitch] array");
+    fail("keyframe must be an object or [x,y,z,yaw,pitch] array", "validation.keyframe");
   }
   const point = poseToPathPoint(source);
   const out: Keyframe = { x: point[0], y: point[1], z: point[2], yaw: point[3], pitch: point[4] };
@@ -252,9 +272,9 @@ export function buildPathBody(
   durationMs: unknown,
   player?: unknown,
 ): PathBody {
-  if (!Array.isArray(keyframes)) fail("keyframes must be an array");
-  if (keyframes.length < MIN_PATH_POINTS) fail(`path needs at least ${MIN_PATH_POINTS} keyframes`);
-  if (keyframes.length > MAX_PATH_POINTS) fail("path exceeds maximum of " + MAX_PATH_POINTS + " points");
+  if (!Array.isArray(keyframes)) fail("keyframes must be an array", "validation.project");
+  if (keyframes.length < MIN_PATH_POINTS) fail(`path needs at least ${MIN_PATH_POINTS} keyframes`, "validation.minKeys", { count: MIN_PATH_POINTS });
+  if (keyframes.length > MAX_PATH_POINTS) fail("path exceeds maximum of " + MAX_PATH_POINTS + " points", "timeline.max", { count: MAX_PATH_POINTS });
   const body: PathBody = withPlayer({} as PathBody, player) as PathBody;
   body.duration_ms = parseDurationMs(durationMs);
   body.points = keyframes.map((kf) => {
@@ -292,11 +312,11 @@ export function playerPose(player: unknown): ValidatedPose & { yaw: number; pitc
 }
 
 export function normalizeBookmark(input: unknown): Bookmark {
-  if (!input || typeof input !== "object") fail("bookmark must be an object");
+  if (!input || typeof input !== "object") fail("bookmark must be an object", "validation.bookmark");
   const source = input as PoseInput & { name?: unknown };
   const name = typeof source.name === "string" ? source.name.trim() : "";
-  if (!name) fail("bookmark name is required");
-  if (name.length > 80) fail("bookmark name must be at most 80 characters");
+  if (!name) fail("bookmark name is required", "library.nameRequired");
+  if (name.length > MAX_BOOKMARK_NAME) fail("bookmark name must be at most " + MAX_BOOKMARK_NAME + " characters", "validation.nameLength", { max: MAX_BOOKMARK_NAME });
   const p = validatePose(source);
   return {
     name,
@@ -385,11 +405,10 @@ export function formatCompactPose(pose: {
   x?: unknown;
   y?: unknown;
   z?: unknown;
-} | null | undefined): string {
+} | null | undefined, number: (n: number) => string = formatNumber): string {
   if (!pose) return "-";
-  return (
-    "X " + formatNumber(pose.x) + " · Y " + formatNumber(pose.y) + " · Z " + formatNumber(pose.z)
-  );
+  const axis = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? number(value) : "-";
+  return `X ${axis(pose.x)} · Y ${axis(pose.y)} · Z ${axis(pose.z)}`;
 }
 
 /**
@@ -514,10 +533,10 @@ export function normalizeViewerUrl(raw: unknown): string {
   try {
     u = new URL(String(raw).trim());
   } catch {
-    fail("viewer URL must be a valid http(s) URL or blank");
+    fail("viewer URL must be a valid http(s) URL or blank", "preview.invalidUrl");
   }
   if (u.protocol !== "http:" && u.protocol !== "https:") {
-    fail("viewer URL must be a valid http(s) URL or blank");
+    fail("viewer URL must be a valid http(s) URL or blank", "preview.invalidUrl");
   }
   return u.href;
 }
@@ -658,19 +677,19 @@ export function parseScoutExportImport(rawText: string): ScoutExportImport {
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    fail("import JSON is not valid JSON");
+    fail("import JSON is not valid JSON", "validation.json");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    fail("import JSON must be a scouting-data object");
+    fail("import JSON must be a scouting-data object", "validation.project");
   }
   const data = parsed as Record<string, unknown>;
   if (data.kind !== undefined && data.kind !== "livecam-scouting-data") {
-    fail("import JSON kind must be livecam-scouting-data");
+    fail("import JSON kind must be livecam-scouting-data", "validation.project");
   }
   const rawBookmarks = data.bookmarks === undefined ? [] : data.bookmarks;
-  if (!Array.isArray(rawBookmarks)) fail("import bookmarks must be an array");
+  if (!Array.isArray(rawBookmarks)) fail("import bookmarks must be an array", "validation.project");
   const rawKeyframes = data.keyframes === undefined ? [] : data.keyframes;
-  if (!Array.isArray(rawKeyframes)) fail("import keyframes must be an array");
+  if (!Array.isArray(rawKeyframes)) fail("import keyframes must be an array", "validation.project");
   const bookmarks = rawBookmarks.map(normalizeBookmark);
   const keyframes = rawKeyframes.map(validateKeyframe);
   const viewerUrl = isBlank(data.viewer_url) ? undefined : normalizeViewerUrl(data.viewer_url);

@@ -86,10 +86,11 @@ function connectViewer(): void {
     <WorkspaceDialog v-model="settingsOpen" :title="t('preview.dialog')" title-id="viewer-settings-title">
       <form class="space-y-3" @submit.prevent="connectViewer">
         <label class="workspace-field" for="viewer-url">{{ t('preview.url') }}
-          <input id="viewer-url" v-model="viewerUrlInput" type="url" spellcheck="false" placeholder="https://…" />
+          <input id="viewer-url" v-model="viewerUrlInput" type="url" spellcheck="false" placeholder="https://…" :aria-invalid="Boolean(viewerError)"
+            :aria-describedby="viewerError ? 'viewer-url-error' : undefined" />
         </label>
         <p class="text-xs text-zinc-400">{{ t('preview.note') }}</p>
-        <p v-if="viewerError" class="text-sm text-red-300" role="alert">{{ viewerStatus }}</p>
+        <p v-if="viewerError" id="viewer-url-error" class="text-sm text-red-300" role="alert">{{ viewerStatus }}</p>
         <button id="viewer-save" type="submit" class="workspace-button workspace-button-primary">{{ t('preview.save') }}</button>
       </form>
     </WorkspaceDialog>

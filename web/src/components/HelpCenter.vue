@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from "vue";
 import { t, type MessageKey } from "../i18n";
+import { renderLocalized, StudioInputError } from "../i18n/error";
 import { useCockpitContext } from "../composables/useCockpit";
 import { GUIDE_TOUR_LIST, isCameraOnline, viewerEmbedState, type GuideTourId } from "../lib/editorLayout";
 import {
@@ -50,7 +51,9 @@ const status = {
 
 const generated = computed(() => {
   try { return { url: buildAutoplayViewerUrl(settings), error: "" }; }
-  catch (error) { return { url: "", error: String(error instanceof Error ? error.message : error) }; }
+  catch (error) {
+    return { url: "", error: error instanceof StudioInputError ? renderLocalized(t, error.detail) : t("help.invalid") };
+  }
 });
 
 const checklist = computed(() => {
@@ -73,10 +76,7 @@ watch(helpOpen, (open) => {
 watch(settings, () => { feedback.value = null; });
 
 function buildAndSave(): string | null {
-  if (!generated.value.url) {
-    feedback.value = "help.invalid";
-    return null;
-  }
+  if (!generated.value.url) return null;
   saveAutoplaySettings(storage, settings);
   return generated.value.url;
 }
@@ -120,9 +120,9 @@ async function launchTour(tourId: GuideTourId): Promise<void> {
               @input="field.key === 'cameraName' && (cameraEdited = true)" />
           </FormField>
           <FormField :label="t('help.generated')" for-id="help-generated-url">
-            <input id="help-generated-url" :value="generated.url" readonly class="workspace-input w-full font-mono" />
+            <input id="help-generated-url" :value="generated.url" :aria-describedby="generated.error ? 'help-url-error' : undefined" readonly class="workspace-input w-full font-mono" />
           </FormField>
-          <p v-if="generated.error" class="text-xs text-amber-300" :title="generated.error">{{ t("help.invalid") }}</p>
+          <p v-if="generated.error" id="help-url-error" class="text-xs text-amber-300" role="status">{{ generated.error }}</p>
           <div class="flex flex-wrap gap-1.5">
             <IconButton id="help-apply-preview" icon="save" size="sm" variant="primary" :label="t('help.apply')" @click="applyToPreview" />
             <IconButton id="help-copy-url" icon="copy" size="sm" :label="t('help.copy')" @click="copyUrl" />

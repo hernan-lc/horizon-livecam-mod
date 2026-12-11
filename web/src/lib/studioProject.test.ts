@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { effectScope } from "vue";
+import { locale, setLocale } from "../i18n";
 import { useShotSequence } from "../composables/useShotSequence";
 import type { StatusJson } from "./api";
 import { KEYFRAMES_KEY, MAX_PROJECT_BYTES, memoryStorage, saveKeyframes, type Keyframe } from "./panelLogic";
@@ -168,4 +169,31 @@ test("retry uses shot IDs; incomplete drafts do not issue camera commands", asyn
   expect(events).toEqual([["shot", ready, 1], ["before", ready, 1], ["after", ready, 1]]);
   expect(a.sent).toEqual([25]);
   a.scope.stop();
+});
+
+test("auto shot labels retranslate across locale changes and reopen without renaming custom shots", () => {
+  const initialLocale = locale.value;
+  const a = fixture();
+  try {
+    setLocale("en");
+    a.sequence.addBlank();
+    const id = a.sequence.selectedId.value;
+    expect(a.sequence.selected.value?.name).toBe("Shot 1");
+    a.sequence.addBlank();
+    a.sequence.rename(a.sequence.selectedId.value!, "Toma del pueblo");
+    const persisted = a.storage.getItem(STUDIO_PROJECT_KEY);
+    setLocale("es");
+    expect(a.sequence.shots.value.map(shot => shot.name)).toEqual(["Toma 1", "Toma del pueblo"]);
+    expect(a.storage.getItem(STUDIO_PROJECT_KEY)).toBe(persisted);
+    const restored = fixture(a.storage);
+    try {
+      expect(restored.sequence.shots.value[0]?.id).toBe(id!);
+      expect(restored.sequence.shots.value.map(shot => shot.name)).toEqual(["Toma 1", "Toma del pueblo"]);
+      setLocale("en");
+      expect(restored.sequence.shots.value.map(shot => shot.name)).toEqual(["Shot 1", "Toma del pueblo"]);
+    } finally { restored.scope.stop(); }
+  } finally {
+    setLocale(initialLocale);
+    a.scope.stop();
+  }
 });

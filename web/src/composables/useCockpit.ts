@@ -12,8 +12,9 @@ import type { MinecraftAction } from "../lib/minecraftPresets";
 import { type CameraPoseState, parseCameraPose } from "../lib/cameraPilot";
 import { PilotError } from "./useCameraPilot";
 import { useShotSequence } from "./useShotSequence";
-import { t, type MessageKey, type Values } from "../i18n";
-import { displayedProgress, labelKeyframe, pathMetrics, PROGRESS_POLL_WINDOW_MS, NOMINAL_TPS } from "../lib/pathTimeline";
+import { t, type MessageKey } from "../i18n";
+import { renderLocalized, StudioInputError, type LocalizedMessage, type MessageParams } from "../i18n/error";
+import { displayedProgress, pathMetrics, PROGRESS_POLL_WINDOW_MS, NOMINAL_TPS } from "../lib/pathTimeline";
 import { LivecamApi, type ApiResult, type PlayerJson, type StatusJson } from "../lib/api";
 import * as L from "../lib/panelLogic";
 import type { Bookmark, Keyframe, ValidatedPose } from "../lib/panelLogic";
@@ -60,8 +61,8 @@ export function useCockpit() {
   const selectedKeyframeIndex = ref(-1);
   // Short one-liners only: detail lives in chip/button tooltips.
   const viewerMessage = ref<MessageKey>("preview.empty");
-  const viewerError = ref("");
-  const viewerStatus = computed(() => viewerError.value ? t("common.error", { detail: viewerError.value }) : t(viewerMessage.value));
+  const viewerError = ref<LocalizedMessage>();
+  const viewerStatus = computed(() => viewerError.value ? renderLocalized(t, viewerError.value) : t(viewerMessage.value));
 
   // Help Center drawer (hidden until requested from the header Help
   // button). Its state lives here so the header and the drawer share it.
@@ -137,9 +138,11 @@ export function useCockpit() {
   const autoRefresh = ref(false);
   const autoInterval = ref("2");
 
-  type Feedback = { key: MessageKey; values?: Values; raw?: string };
-  const feedback = ref<Feedback>({ key: "common.ready" });
-  const outText = computed(() => feedback.value.raw ?? t(feedback.value.key, feedback.value.values));
+  const feedback = ref<LocalizedMessage & { raw?: string }>({ key: "common.ready" });
+  const outText = computed(() => {
+    const translated = renderLocalized(t, feedback.value);
+    return feedback.value.raw ? `${translated}\n\n${feedback.value.raw}` : translated;
+  });
   const exportText = ref("");
   const importText = ref("");
 
@@ -190,7 +193,7 @@ export function useCockpit() {
   }
   let autoTimer: ReturnType<typeof setInterval> | null = null;
 
-  const stickySummary = computed(() => t(feedback.value.key, feedback.value.values));
+  const stickySummary = computed(() => renderLocalized(t, feedback.value));
   const metrics = computed(() => pathMetrics(effectiveDuration.value, statusData.value));
   const paintedProgress = ref<number | null>(null);
   let paintFrame: number | undefined;
@@ -241,17 +244,18 @@ export function useCockpit() {
     })),
   );
 
-  function notify(key: MessageKey, values?: Values): void {
+  function notify(key: MessageKey, values?: MessageParams): void {
     feedback.value = { key, ...(values ? { values } : {}) };
   }
   function reportError(e: unknown): void {
-    feedback.value = { key: "feedback.failed", raw: e instanceof Error ? e.message : String(e) };
+    feedback.value = e instanceof StudioInputError ? e.detail : { key: "feedback.failed", raw: e instanceof Error ? e.message : String(e) };
   }
   function reportResult(result: ApiResult): void {
     feedback.value = {
       key: isOkResult(result) ? "feedback.requestOk" : "feedback.requestFailed",
       values: { status: result.status || "—" },
-      raw: result.status + " " + result.text,
+      // Raw server diagnostics are deliberately not rewritten or translated.
+      raw: result.text,
     };
   }
   function playerValue(): string {
@@ -446,7 +450,7 @@ export function useCockpit() {
     selectedKeyframeIndex.value = -1;
     keyframeName.value = typeof playerInfo.name === "string" ? playerInfo.name : "";
     setPoseInputs(playerPoseValue);
-    notify("library.loaded", { name: playerInfo.name || t("library.player") });
+    notify("library.loaded", translate => ({ name: playerInfo.name || translate("library.player") }));
   }
 
   function addPlayerToPath(playerInfo: PlayerJson, playerPoseValue: ValidatedPose & { yaw: number; pitch: number }): void {
@@ -460,7 +464,7 @@ export function useCockpit() {
         pitch: playerPoseValue.pitch,
       })
     ) {
-      notify("library.added", { name: playerInfo.name || t("library.player") });
+      notify("library.added", translate => ({ name: playerInfo.name || translate("library.player") }));
     }
   }
 
@@ -622,7 +626,10 @@ export function useCockpit() {
   function selectKeyframe(index: number): void {
     const keyframe = loadKeyframeAt(index);
     const selected = selectedKeyframeIndex.value;
-    if (keyframe) notify("timeline.selected", { number: selected + 1, name: labelKeyframe(keyframe, selected, t) });
+    if (keyframe) notify("timeline.selected", translate => ({
+      number: selected + 1,
+      name: keyframe.name?.trim() || translate("timeline.key", { number: selected + 1 }),
+    }));
   }
 
   function duplicateSelectedKeyframe(): void {
@@ -787,7 +794,10 @@ export function useCockpit() {
     if (sequence.editingLocked.value) return;
     try {
       const parsed = L.parseScoutExportImport(importText.value);
-      if (parsed.keyframes.length > L.MAX_PATH_POINTS) throw new Error("Too many keyframes");
+      if (parsed.keyframes.length > L.MAX_PATH_POINTS) {
+        notify("timeline.max", { count: L.MAX_PATH_POINTS });
+        return;
+      }
       sequence.edit({ keyframes: parsed.keyframes, duration: parsed.durationMs ?? pathDuration.value });
       bookmarks.value = parsed.bookmarks;
       if (parsed.player !== undefined) player.value = parsed.player;
@@ -813,9 +823,9 @@ export function useCockpit() {
   }
 
   function updateViewer(run: () => void): void {
-    viewerError.value = "";
+    viewerError.value = undefined;
     try { run(); } catch (e) {
-      viewerError.value = e instanceof Error ? e.message : String(e);
+      viewerError.value = e instanceof StudioInputError ? e.detail : { key: "preview.unavailable" };
       reportError(e);
     }
   }
@@ -837,7 +847,7 @@ export function useCockpit() {
       const url = persistViewerUrl();
       if (!url) { notify("preview.missing"); return; }
       const result = L.openViewerInNewTab(url);
-      if (result.status === "error") throw new Error(result.message);
+      if (result.status === "error") throw new StudioInputError(result.message, { key: "preview.unavailable" });
       notify("preview.opened");
     });
   }

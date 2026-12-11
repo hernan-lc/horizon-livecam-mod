@@ -25,7 +25,18 @@ const working = ref(false);
 const checking = ref(false);
 const preflight = ref<CaptureIssue | null>(null);
 const storageWarning = ref(false);
-const jobStatus = ref<{ key: MessageKey; shot?: string }>();
+const jobStatus = ref<{ key: MessageKey; shotId?: string; shot?: string }>();
+function currentShotName(shotId?: string, fallback?: string): string | undefined {
+  const shot = shotId && sequence.shots.value.find(row => row.id === shotId);
+  return shot ? sequence.label(shot) : fallback;
+}
+const jobMessage = computed(() => {
+  const job = jobStatus.value;
+  if (!job) return "";
+  const shot = currentShotName(job.shotId, job.shot);
+  return t(job.key, shot ? { shot } : undefined);
+});
+const incompleteShotName = computed(() => currentShotName(selectedTake.value?.shotId, selectedTake.value?.shotName));
 const stageReady = computed(() => supported && props.previewReady && Boolean(props.viewport));
 const busy = computed(() => working.value || stage.value !== "idle");
 const canStop = computed(() => working.value && stage.value !== "choosing" && stage.value !== "saving" && stage.value !== "idle");
@@ -136,7 +147,7 @@ async function begin(mode: RecordedTake["mode"]): Promise<void> {
         onShot(shot) {
           shotId = shot.id;
           shotName = shot.name;
-          jobStatus.value = { key: "record.preparingShot", shot: shot.name };
+          jobStatus.value = { key: "record.preparingShot", shotId: shot.id, shot: shot.name };
         },
         async beforeShot(shot, signal) {
           if (signal.aborted || incoming) return;
@@ -144,7 +155,7 @@ async function begin(mode: RecordedTake["mode"]): Promise<void> {
           shotName = shot.name;
           if (!stageReady.value) { abort("sourceLost"); return; }
           await resume();
-          jobStatus.value = { key: "record.recordingShot", shot: shot.name };
+          jobStatus.value = { key: "record.recordingShot", shotId: shot.id, shot: shot.name };
         },
         async afterShot() {
           await pause();
@@ -181,9 +192,9 @@ async function begin(mode: RecordedTake["mode"]): Promise<void> {
           catch { storageWarning.value = true; }
         }
         jobStatus.value = issue && output
-          ? { key: "record.partialSaved", shot: shotName }
+          ? { key: "record.partialSaved", shotId, shot: shotName }
           : issue
-          ? { key: issueKeys[issue], shot: shotName }
+          ? { key: issueKeys[issue], shotId, shot: shotName }
           : { key: output ? "record.saved" : "record.failed" };
         if (!output) open.value = true;
         else if (issue || output.tabAudio === "unavailable" || output.tabAudio === "interrupted") galleryOpen.value = true;
@@ -242,13 +253,13 @@ function openIncompleteShot(): void {
       @click="canStop ? abort('stopped') : (open = true)" />
   </div>
   <div v-if="jobStatus" id="take-current-status" class="sr-only" role="status">
-    {{ t(jobStatus.key, jobStatus.shot ? { shot: jobStatus.shot } : undefined) }}
+    {{ jobMessage }}
   </div>
   <WorkspaceDialog v-model="open" :title="t('record.title')" title-id="record-take-title">
     <p class="text-sm text-zinc-300">{{ message }}</p>
     <p v-if="failure" class="mt-2 text-sm text-red-300" role="alert">{{ t(`record.${failure}`) }}</p>
     <p v-if="jobStatus" class="mt-2 text-sm text-zinc-300">
-      {{ t(jobStatus.key, jobStatus.shot ? { shot: jobStatus.shot } : undefined) }}
+      {{ jobMessage }}
     </p>
     <p v-if="stageReady && !failure" class="mt-2 text-xs text-zinc-400">
       {{ !sequence.canPlay.value ? t("record.needSequence") : checking ? t("record.checking") : preflight ? t(issueKeys[preflight]) : t("record.warmup") }}
@@ -294,7 +305,7 @@ function openIncompleteShot(): void {
       {{ t("record.shotCount", { done: selectedTake.completed, total: selectedTake.total }) }}
     </p>
     <p v-if="selectedTake?.issue" id="take-partial" class="mt-2 text-sm text-amber-300" role="status">
-      {{ selectedTake.shotName ? t("record.partialShot", { shot: selectedTake.shotName }) : t("record.partialGeneric") }}
+      {{ incompleteShotName ? t("record.partialShot", { shot: incompleteShotName }) : t("record.partialGeneric") }}
       {{ t(issueKeys[selectedTake.issue]) }}
     </p>
     <p v-if="storageWarning" class="mt-2 text-sm text-amber-300" role="status">{{ t("record.storageWarning") }}</p>

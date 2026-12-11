@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { t } from "../i18n";
+import { locale, t } from "../i18n";
 import { useCockpitContext } from "../composables/useCockpit";
 import { useCameraPilot } from "../composables/useCameraPilot";
 import { FLIGHT_PACES, PILOT_KEYS, PILOT_MAX_HORIZONTAL, type Direction, type FlightPace } from "../lib/cameraPilot";
@@ -76,10 +76,13 @@ watch(confirmed, state => {
     for (const field of poseFields) axisValues[field] = String(state.pose[field]);
   }
 });
+const readoutNumber = computed(() => new Intl.NumberFormat(locale.value, {
+  minimumFractionDigits: 1, maximumFractionDigits: 1, useGrouping: false,
+}).format);
 const readout = computed(() => {
   const value = confirmed.value?.pose;
   if (!value) return undefined;
-  return [value.x, value.y, value.z, value.yaw, value.pitch].map(n => n.toFixed(1));
+  return [value.x, value.y, value.z, value.yaw, value.pitch].map(readoutNumber.value);
 });
 watch(canControl, allowed => { if (!allowed) stop(locked.value ? "busy" : undefined); });
 watch([cockpit.token, cockpit.player], () => { if (enabled.value || loading.value) stop(); });

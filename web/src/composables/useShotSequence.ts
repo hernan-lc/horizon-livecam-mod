@@ -1,15 +1,16 @@
 import { computed, onScopeDispose, ref, shallowRef } from "vue";
-import { t, type MessageKey, type Values } from "../i18n";
+import { t, type MessageKey, type Translate } from "../i18n";
+import type { MessageParams } from "../i18n/error";
 import { downloadBlob } from "../lib/downloadBlob";
-import { MAX_PROJECT_BYTES, moveItem, type StorageLike } from "../lib/panelLogic";
+import { MAX_PROJECT_BYTES, moveItem, type Keyframe, type StorageLike } from "../lib/panelLogic";
 import { inspectSequenceStatus, playShots, type SequenceIssue, type SequencePlayer, type Shot } from "../lib/shotSequence";
 import {
-  blankShot, DEFAULT_SHOT_DURATION_MS, formatProject, loadStudioProject, MAX_PROJECT_UNDO, MAX_STUDIO_SHOTS, parseShotBackup,
+  blankShot, DEFAULT_SHOT_DURATION_MS, displayShotName, formatProject, loadStudioProject, MAX_PROJECT_UNDO, MAX_STUDIO_SHOTS, parseShotBackup,
   playbackShot, projectId as makeId, sameKeyframes, shotDraft, shotName, STUDIO_PROJECT_FILE, STUDIO_PROJECT_KEY,
-  type ShotDraft, type ShotSource, type StudioProject,
+  type ShotDraft, type ShotSource, type StudioProject, type StudioShot,
 } from "../lib/studioProject";
 
-export type SequencePlaybackShot = Shot & { id: string; index: number };
+export type SequencePlaybackShot = Shot & { id: string; index: number; keyframes: readonly Keyframe[]; autoNumber?: number };
 type PlaybackIssue = SequenceIssue | "invalidDraft";
 export type SequencePlayResult =
   | { status: "finished" }
@@ -29,12 +30,14 @@ interface SequenceDependencies {
   transport: Omit<SequencePlayer, "signal" | "onShot" | "beforeShot" | "afterShot" | "playerOverride" | "settleMs">;
   mutatingPath(): boolean;
   player(): string;
-  notify(key: MessageKey, values?: Values): void;
+  notify(key: MessageKey, values?: MessageParams): void;
   onSelection(): void;
 }
 
 export function useShotSequence(io: SequenceDependencies) {
   const defaultName = (number: number) => t("sequence.defaultName", { number });
+  const label = (shot: Pick<StudioShot, "name" | "autoNumber">, translate: Translate = t) =>
+    displayShotName(shot, number => translate("sequence.defaultName", { number }));
   const initial = loadStudioProject(io.storage, defaultName);
   const project = shallowRef(initial.project);
   const projectId = initial.project.id;
@@ -45,14 +48,19 @@ export function useShotSequence(io: SequenceDependencies) {
   const active = shallowRef<SequencePlaybackShot>();
   const running = ref(false);
   const stopping = ref(false);
-  const shots = computed(() => project.value.shots);
+  // Keep localized display text out of persisted project state. Callers that
+  // already read .name still see a useful name; custom names are never translated.
+  const shots = computed(() => project.value.shots.map(shot => {
+    const name = label(shot);
+    return name === shot.name ? shot : { ...shot, name };
+  }));
   const selectedId = computed(() => project.value.selectedId);
   const selected = computed(() => shots.value.find(shot => shot.id === selectedId.value));
   const editingLocked = computed(() => running.value || io.mutatingPath());
   const canUndo = computed(() => history.value.length > 0 && !editingLocked.value);
   const playable = computed(() => shots.value.map((shot, index): SequencePlaybackShot | null => {
     const path = playbackShot(shot);
-    return path ? { ...path, id: shot.id, index } : null;
+    return path ? { ...path, id: shot.id, index, keyframes: shot.keyframes, autoNumber: shot.autoNumber } : null;
   }));
   let controller: AbortController | undefined;
   let disposed = false;
@@ -86,16 +94,16 @@ export function useShotSequence(io: SequenceDependencies) {
     io.onSelection();
   }
 
-  function nextName(): string {
-    let number = shots.value.length + 1;
-    while (shots.value.some(shot => shot.name === defaultName(number))) number++;
-    return defaultName(number);
+  function newBlankShot(existing: readonly StudioShot[] = project.value.shots): StudioShot {
+    let number = existing.length + 1;
+    while (existing.some(shot => shot.autoNumber === number || label(shot) === defaultName(number))) number++;
+    return blankShot(defaultName(number), makeId(), number);
   }
 
   function addBlank(): boolean {
     if (editingLocked.value || shots.value.length >= MAX_STUDIO_SHOTS) return false;
-    const next = blankShot(nextName(), makeId());
-    setProject({ ...project.value, shots: [...shots.value, next], selectedId: next.id }, true);
+    const next = newBlankShot();
+    setProject({ ...project.value, shots: [...project.value.shots, next], selectedId: next.id }, true);
     io.onSelection();
     return true;
   }
@@ -104,12 +112,12 @@ export function useShotSequence(io: SequenceDependencies) {
     if (editingLocked.value) return false;
     try {
       const updated = shotDraft(draft);
-      const previous = selected.value;
+      const previous = project.value.shots.find(shot => shot.id === selectedId.value);
       if (previous) {
         if (previous.duration === updated.duration && sameKeyframes(previous.keyframes, updated.keyframes)) return false;
-        setProject({ ...project.value, shots: shots.value.map(shot => shot.id === previous.id ? { ...shot, ...updated } : shot) }, true);
+        setProject({ ...project.value, shots: project.value.shots.map(shot => shot.id === previous.id ? { ...shot, ...updated } : shot) }, true);
       } else {
-        const next = { ...blankShot(nextName(), makeId()), ...updated };
+        const next = { ...newBlankShot(), ...updated };
         setProject({ ...project.value, shots: [next], selectedId: next.id }, true);
       }
       return true;
@@ -124,7 +132,10 @@ export function useShotSequence(io: SequenceDependencies) {
     const shot = shots.value.find(shot => shot.id === id);
     const name = shotName(value);
     if (!shot || !name || shot.name === name) return false;
-    setProject({ ...project.value, shots: shots.value.map(shot => shot.id === id ? { ...shot, name } : shot) }, true);
+    setProject({
+      ...project.value,
+      shots: project.value.shots.map(shot => shot.id === id ? { ...shot, name, autoNumber: undefined } : shot),
+    }, true);
     return true;
   }
 
@@ -132,14 +143,14 @@ export function useShotSequence(io: SequenceDependencies) {
     if (editingLocked.value) return;
     const index = shots.value.findIndex(shot => shot.id === id);
     if (index < 0 || index + direction < 0 || index + direction >= shots.value.length) return;
-    setProject({ ...project.value, shots: moveItem(shots.value, index, direction) }, true);
+    setProject({ ...project.value, shots: moveItem(project.value.shots, index, direction) }, true);
   }
 
   function remove(id: string): void {
     if (editingLocked.value) return;
     const index = shots.value.findIndex(shot => shot.id === id);
     if (index < 0) return;
-    const next = shots.value.filter(shot => shot.id !== id);
+    const next = project.value.shots.filter(shot => shot.id !== id);
     const nextSelection = id === selectedId.value ? next[Math.min(index, next.length - 1)]?.id ?? null : selectedId.value;
     const selectionChanged = nextSelection !== selectedId.value;
     setProject({ ...project.value, shots: next, selectedId: nextSelection }, true);
@@ -164,10 +175,17 @@ export function useShotSequence(io: SequenceDependencies) {
         io.notify("sequence.max", { count: MAX_STUDIO_SHOTS });
         return false;
       }
-      const fresh = restored.map(({ name, duration, keyframes }) => ({ name: name || nextName(), duration, keyframes, id: makeId() }));
+      const fresh: StudioShot[] = [];
+      for (const { name, duration, keyframes, autoNumber } of restored) {
+        if (!name || autoNumber !== undefined) {
+          fresh.push({ ...newBlankShot([...project.value.shots, ...fresh]), duration, keyframes });
+        } else {
+          fresh.push({ name, duration, keyframes, id: makeId() });
+        }
+      }
       const nextSelection = selectedId.value ?? fresh[0]!.id;
       const selectionChanged = nextSelection !== selectedId.value;
-      setProject({ ...project.value, shots: [...shots.value, ...fresh], selectedId: nextSelection }, true);
+      setProject({ ...project.value, shots: [...project.value.shots, ...fresh], selectedId: nextSelection }, true);
       if (selectionChanged) io.onSelection();
       return true;
     } catch {
@@ -226,7 +244,7 @@ export function useShotSequence(io: SequenceDependencies) {
           const shot = plan[pathIndex]!;
           active.value = shot;
           shotId = shot.id;
-          io.notify("sequence.playing", { shot: shot.name });
+          io.notify("sequence.playing", translate => ({ shot: label(shot, translate) }));
           options.onShot?.(shot);
         },
         beforeShot(pathIndex, _shot, signal) { return options.beforeShot?.(plan[pathIndex]!, signal); },
@@ -259,7 +277,7 @@ export function useShotSequence(io: SequenceDependencies) {
   persist();
   onScopeDispose(() => { disposed = true; stop(); });
   return {
-    projectId, shots, selectedId, selected, running, stopping, current: active, editingLocked,
+    projectId, shots, selectedId, selected, label, running, stopping, current: active, editingLocked,
     canUndo, storageIssue, canPlay: computed(() => canStartAt()), canStartAt, preflight,
     addBlank, edit, rename, select, undo, importBackups, move, remove, download, play, stop,
     keyframes: computed(() => selected.value?.keyframes ?? []),

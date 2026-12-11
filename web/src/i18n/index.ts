@@ -22,7 +22,9 @@ export function resolveLocale(languages: Iterable<string | null | undefined>): L
 }
 
 function formatMessage(locale: Locale, key: MessageKey, values?: Values): string {
-  return messages[locale][key].replace(/\{([\w]+)\}/g, (placeholder, name: string) =>
+  const catalog: Partial<Record<MessageKey, string>> = messages[locale] ?? messages[DEFAULT_LOCALE];
+  const message = catalog[key] ?? messages[DEFAULT_LOCALE][key];
+  return message.replace(/\{([\w]+)\}/g, (placeholder, name: string) =>
     values && Object.hasOwn(values, name) ? String(values[name]) : placeholder,
   );
 }
@@ -44,7 +46,8 @@ export function createLocalePreference(storage: StorageLike, preferred: readonly
   return { locale: readonly(active), setLocale, t };
 }
 
-const preference = createLocalePreference(safeStorage(), typeof navigator === "undefined" ? [] : navigator.languages);
+const preference = createLocalePreference(safeStorage(), typeof navigator === "undefined" ? [] :
+  [...(navigator.languages ?? []), navigator.language]);
 export const { locale, setLocale, t } = preference;
 if (typeof document !== "undefined") {
   watch(locale, value => {

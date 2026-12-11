@@ -10,9 +10,10 @@ export const MAX_STUDIO_SHOTS = 16; // 12 legacy shots plus the independent lega
 export const MAX_PROJECT_UNDO = 40;
 const MAX_ID_LENGTH = 64;
 const MAX_DURATION_TEXT = 12;
+const MAX_AUTO_SHOT_NUMBER = 9999;
 
 export type ShotDraft = Readonly<{ keyframes: readonly Keyframe[]; duration: string }>;
-export type StudioShot = ShotDraft & Readonly<{ id: string; name: string }>;
+export type StudioShot = ShotDraft & Readonly<{ id: string; name: string; autoNumber?: number }>;
 export type StudioProject = Readonly<{ id: string; selectedId: string | null; shots: readonly StudioShot[] }>;
 export type ShotSource = Omit<StudioShot, "id">;
 
@@ -34,8 +35,15 @@ export function shotDraft({ keyframes, duration }: ShotDraft): ShotDraft {
   };
 }
 
-export function blankShot(name: string, id: string): StudioShot {
-  return { id, name: shotName(name), duration: DEFAULT_SHOT_DURATION_MS, keyframes: [] };
+export function blankShot(name: string, id: string, autoNumber?: number): StudioShot {
+  return { id, name: shotName(name), duration: DEFAULT_SHOT_DURATION_MS, keyframes: [], ...(autoNumber === undefined ? {} : { autoNumber }) };
+}
+
+export function displayShotName(
+  shot: Pick<StudioShot, "name" | "autoNumber">,
+  defaultName: (number: number) => string,
+): string {
+  return shot.autoNumber === undefined ? shot.name : defaultName(shot.autoNumber);
 }
 
 export function sameKeyframes(left: readonly Keyframe[], right: readonly Keyframe[]): boolean {
@@ -71,7 +79,9 @@ export function parseProject(text: string): StudioProject {
     ids.add(id);
     const name = typeof row.name === "string" && shotName(row.name);
     if (!name) throw new Error("Invalid shot name");
-    return { id, name, ...shotDraft(row) };
+    const n = row.autoNumber;
+    const autoNumber = typeof n === "number" && Number.isSafeInteger(n) && n > 0 && n <= MAX_AUTO_SHOT_NUMBER ? n : undefined;
+    return { id, name, ...shotDraft(row), ...(autoNumber === undefined ? {} : { autoNumber }) };
   });
   const selectedId = data.selectedId;
   if (selectedId !== null && !ids.has(selectedId)) throw new Error("Invalid selected shot");
@@ -84,8 +94,8 @@ export function formatProject(project: StudioProject): string {
     version: STUDIO_PROJECT_VERSION,
     id: project.id,
     selectedId: project.selectedId,
-    shots: project.shots.map(({ id, name, duration, keyframes }) => ({
-      id, name, duration, keyframes: keyframes.map(({ x, y, z, yaw, pitch, name }) => ({ x, y, z, yaw, pitch, name })),
+    shots: project.shots.map(({ id, name, duration, keyframes, autoNumber }) => ({
+      id, name, duration, autoNumber, keyframes: keyframes.map(({ x, y, z, yaw, pitch, name }) => ({ x, y, z, yaw, pitch, name })),
     })),
   });
 }
@@ -140,7 +150,8 @@ export function loadStudioProject(
       shots[match] = { ...shot, ...shotDraft({ keyframes: draft, duration: shot.duration }) };
       selectedId = shot.id;
     } else {
-      const shot = blankShot(defaultName(shots.length + 1), makeId());
+      const number = shots.length + 1;
+      const shot = blankShot(defaultName(number), makeId(), number);
       shots.push({ ...shot, ...shotDraft({ keyframes: draft, duration: shot.duration }) });
       selectedId = shot.id;
     }

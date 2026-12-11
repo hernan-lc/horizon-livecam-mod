@@ -59,7 +59,7 @@ function run(): void { open.value = false; void sequence.play(); }
   <div class="sequence-control">
     <IconButton id="sequence-open" icon="layers" size="sm" variant="ghost"
       :label="t('sequence.open')" :aria-label="t('sequence.open')" @click="open = true" />
-    <span v-if="current" class="sequence-now" role="status">{{ current.name }}</span>
+    <span v-if="current" class="sequence-now" role="status">{{ sequence.label(current) }}</span>
   </div>
   <WorkspaceDialog v-model="open" :title="t('sequence.open')" title-id="shot-sequence-title">
     <div class="space-y-3">

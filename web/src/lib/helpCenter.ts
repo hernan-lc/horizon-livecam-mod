@@ -16,6 +16,7 @@
  */
 
 import { translator, type MessageKey, type Translate } from "../i18n";
+import { StudioInputError } from "../i18n/error";
 import { isBlank, type StorageLike } from "./panelLogic.ts";
 import type { ViewerEmbedState } from "./editorLayout.ts";
 
@@ -82,10 +83,10 @@ function viewerBaseForBuild(raw: unknown): string {
   try {
     url = new URL(text);
   } catch {
-    throw new Error("viewer base URL must be a valid http(s) URL");
+    throw new StudioInputError("viewer base URL must be a valid http(s) URL", { key: "help.viewerInvalid" });
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new Error("viewer base URL must be a valid http(s) URL");
+    throw new StudioInputError("viewer base URL must be a valid http(s) URL", { key: "help.viewerInvalid" });
   }
   // Preserve an explicit path such as /horizon.html; drop any old query.
   return `${url.origin}${url.pathname}`;
@@ -99,18 +100,18 @@ function relayForBuild(raw: unknown): string {
   try {
     url = new URL(text);
   } catch {
-    throw new Error("relay URL must be a valid ws(s) URL");
+    throw new StudioInputError("relay URL must be a valid ws(s) URL", { key: "help.relayInvalid" });
   }
   if (url.protocol !== "ws:" && url.protocol !== "wss:") {
-    throw new Error("relay URL must be a valid ws(s) URL");
+    throw new StudioInputError("relay URL must be a valid ws(s) URL", { key: "help.relayInvalid" });
   }
   return url.href;
 }
 
-function tokenForBuild(raw: unknown, fallback: string, label: string): string {
+function tokenForBuild(raw: unknown, fallback: string, label: string, field: MessageKey): string {
   const text = trimStr(raw);
   if (!text) return fallback;
-  if (/\s/.test(text)) throw new Error(`${label} must not contain spaces`);
+  if (/\s/.test(text)) throw new StudioInputError(`${label} must not contain spaces`, { key: "validation.noSpaces", values: t => ({ field: t(field) }) });
   return text;
 }
 
@@ -128,9 +129,9 @@ function tokenForBuild(raw: unknown, fallback: string, label: string): string {
  */
 export function buildAutoplayViewerUrl(input: Partial<AutoplaySettings> = {}): string {
   const base = viewerBaseForBuild(input.viewerBase);
-  const server = tokenForBuild(input.serverAddress, DEFAULT_SERVER_ADDRESS, "server address");
+  const server = tokenForBuild(input.serverAddress, DEFAULT_SERVER_ADDRESS, "server address", "help.serverAddress");
   const relay = relayForBuild(input.relayUrl);
-  const camera = tokenForBuild(input.cameraName, DEFAULT_CAMERA_NAME, "camera name");
+  const camera = tokenForBuild(input.cameraName, DEFAULT_CAMERA_NAME, "camera name", "help.camera");
   const args = `--control --server ${server} --name ${camera} --render-distance ${AUTOPLAY_RENDER_DISTANCE}`;
   return (
     `${base}?autoplay=1&camera=1&resources=${AUTOPLAY_RESOURCES}` +

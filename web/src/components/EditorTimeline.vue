@@ -19,6 +19,14 @@ const { current: liveShot, selected: editingShot, shots, editingLocked, canUndo,
 const shotNameInput = ref<HTMLInputElement | null>(null);
 const shotStrip = ref<HTMLElement | null>(null);
 const nameEditId = ref<string | undefined>(undefined);
+const nameDraft = ref<string>();
+function startRename(id: string): void {
+  nameEditId.value = id;
+  nameDraft.value = undefined;
+}
+function stageRename(event: Event): void {
+  if (nameEditId.value === editingShot.value?.id) nameDraft.value = (event.target as HTMLInputElement).value;
+}
 const SCROLL_PADDING_PX = 8;
 function scrollIntoLane(container: HTMLElement, child: HTMLElement): void {
   const lane = container.getBoundingClientRect();
@@ -40,13 +48,16 @@ async function addShot(): Promise<void> {
 function renameShot(event: Event): void {
   const input = event.target as HTMLInputElement;
   const shot = editingShot.value;
-  if (!shot || !nameEditId.value || nameEditId.value !== shot.id) return;
-  if (!sequence.rename(shot.id, input.value)) input.value = shot.name;
+  const newName = nameDraft.value;
+  const sameShot = shot && nameEditId.value === shot.id;
+  nameDraft.value = undefined;
+  nameEditId.value = undefined;
+  if (sameShot && newName !== undefined && !sequence.rename(shot.id, newName)) input.value = shot.name;
 }
 function finishRename(event: Event): void {
   (event.target as HTMLInputElement).blur();
 }
-const points = computed(() => liveShot.value ? liveShot.value.points.map(([x, y, z, yaw, pitch]) => ({ x, y, z, yaw, pitch })) : keyframes.value);
+const points = computed(() => liveShot.value?.keyframes ?? keyframes.value);
 const shownDuration = computed(() => liveShot.value?.durationMs ?? duration.value);
 const zoomed = ref(false);
 const RULER_DIVISIONS = 4;
@@ -102,10 +113,10 @@ function onKeyNavigation(event: KeyboardEvent, index: number): void {
     <header class="timeline-toolbar">
       <div class="timeline-heading">
         <h2>{{ t('timeline.heading') }}</h2>
-        <span v-if="liveShot" class="timeline-shot-label" role="status">{{ liveShot.name }}</span>
+        <span v-if="liveShot" class="timeline-shot-label" role="status">{{ sequence.label(liveShot) }}</span>
         <input v-else-if="editingShot" :key="editingShot.id" id="timeline-shot-name" ref="shotNameInput"
-          class="timeline-shot-name" :value="editingShot.name" :maxlength="MAX_SHOT_NAME" :disabled="editingLocked"
-          :aria-label="t('sequence.name')" @focus="nameEditId = editingShot.id" @change="renameShot" @keydown.enter.prevent="finishRename" />
+          class="timeline-shot-name" :value="nameEditId === editingShot.id ? nameDraft ?? editingShot.name : editingShot.name" :maxlength="MAX_SHOT_NAME" :disabled="editingLocked"
+          :aria-label="t('sequence.name')" @focus="startRename(editingShot.id)" @input="stageRename" @blur="renameShot" @keydown.enter.prevent="finishRename" />
         <span class="timeline-count">{{ t(count === 1 ? "timeline.keysOne" : "timeline.keysOther", { count }) }}</span>
       </div>
       <div v-if="!liveShot" class="timeline-tools">

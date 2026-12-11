@@ -12,6 +12,19 @@
 - `src/state.rs`: live snapshots and camera-path interpolation.
 - `tools/`: Bun CLI, native cinematic runner, and validation harnesses.
 
+## Add a Studio language
+
+1. Add a locale catalog under `web/src/i18n/` typed against the English
+   keys, like the Spanish catalog. Keep interpolation names unchanged;
+   the wording and the order of those names can change.
+2. Register the catalog and the language's own display name in
+   `web/src/i18n/index.ts`. Studio matches regional browser preferences
+   (for example, `es-PE` uses Spanish), and the header picker takes priority.
+3. Run `bun test web/src/i18n/index.test.ts` and the browser smoke test.
+   Format display numbers and dates with the selected locale; keep API
+   numbers, protocol values, user names, and file formats unchanged.
+   For JS-off accessibility, add a labeled fallback to `web/index.html`.
+
 ## Build and check the editor
 
 ```bash
