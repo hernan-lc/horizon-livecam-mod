@@ -34,6 +34,7 @@ const layoutStyle = computed<StyleValue>(() => ({
   "--lc-left-w": `${railColumnWidth(layout.value, "left")}px`,
   "--lc-right-w": `${railColumnWidth(layout.value, "right")}px`,
   "--lc-timeline-h": `${layout.value.timelineHeight}px`,
+  "--lc-timeline-min": `${TIMELINE_MIN}px`,
 }));
 </script>
 

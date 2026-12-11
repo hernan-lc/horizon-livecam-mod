@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { locale, t } from "../i18n";
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import { MAX_DURATION_MS, MAX_PATH_POINTS } from "../lib/panelLogic";
+import { MAX_STUDIO_SHOTS } from "../lib/studioProject";
+import { MAX_SHOT_NAME } from "../lib/shotSequence";
 import { keyFraction, labelKeyframe, rulerTicks, timecode, NOMINAL_TPS, MS_PER_SECOND, MIN_DURATION_STEP_S, timelineZoomWidth } from "../lib/pathTimeline";
 import IconButton from "./IconButton.vue";
 import ConfirmDialog from "./ui/ConfirmDialog.vue";
@@ -12,17 +14,64 @@ const { keyframes, pathDuration, statusData, pathStatus, effectiveSelectedKeyfra
 const clearOpen = ref(false);
 const strip = ref<HTMLElement | null>(null);
 const { duration, progress, progressOnDraft, paintedOnDraft, paintedProgress, wallTime } = pathStatus;
-const { current: liveShot } = cockpit.sequence;
+const sequence = cockpit.sequence;
+const { current: liveShot, selected: editingShot, shots, editingLocked, canUndo, storageIssue } = sequence;
+const shotNameInput = ref<HTMLInputElement | null>(null);
+const shotStrip = ref<HTMLElement | null>(null);
+const nameEditId = ref<string | undefined>(undefined);
+const SCROLL_PADDING_PX = 8;
+function scrollIntoLane(container: HTMLElement, child: HTMLElement): void {
+  const lane = container.getBoundingClientRect();
+  const item = child.getBoundingClientRect();
+  if (item.left < lane.left) container.scrollLeft += item.left - lane.left - SCROLL_PADDING_PX;
+  else if (item.right > lane.right) container.scrollLeft += item.right - lane.right + SCROLL_PADDING_PX;
+}
+watch(() => liveShot.value?.id ?? editingShot.value?.id, () => {
+  const lane = shotStrip.value;
+  const current = lane?.querySelector<HTMLElement>('[aria-current="true"]');
+  if (lane && current) scrollIntoLane(lane, current);
+}, { flush: "post" });
+async function addShot(): Promise<void> {
+  if (!sequence.addBlank()) return;
+  await nextTick();
+  shotNameInput.value?.focus();
+  shotNameInput.value?.select();
+}
+function renameShot(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const shot = editingShot.value;
+  if (!shot || !nameEditId.value || nameEditId.value !== shot.id) return;
+  if (!sequence.rename(shot.id, input.value)) input.value = shot.name;
+}
+function finishRename(event: Event): void {
+  (event.target as HTMLInputElement).blur();
+}
 const points = computed(() => liveShot.value ? liveShot.value.points.map(([x, y, z, yaw, pitch]) => ({ x, y, z, yaw, pitch })) : keyframes.value);
 const shownDuration = computed(() => liveShot.value?.durationMs ?? duration.value);
 const zoomed = ref(false);
 const RULER_DIVISIONS = 4;
-const durationSeconds = computed({
-  get: () => pathDuration.value === "" ? "" : Number(pathDuration.value) / MS_PER_SECOND,
-  set: (value: string | number) => {
-    pathDuration.value = value === "" ? "" : String(Math.round(Number(value) * MS_PER_SECOND));
-  },
-});
+const durationSeconds = computed(() => pathDuration.value === "" ? "" : Number(pathDuration.value) / MS_PER_SECOND);
+const durationDraft = ref<string>();
+const durationEditId = ref<string | null | undefined>(undefined);
+function startDurationEdit(): void {
+  durationEditId.value = editingShot.value?.id ?? null;
+  durationDraft.value = undefined;
+}
+function previewDuration(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const ms = Math.round(input.valueAsNumber * MS_PER_SECOND);
+  durationDraft.value = input.validity.badInput || input.value === "" ? "" : String(Math.max(0, ms));
+  cockpit.setEditingDuration(durationDraft.value);
+}
+function commitDuration(): void {
+  const draft = durationDraft.value;
+  durationDraft.value = undefined;
+  const stillSelected = durationEditId.value === (editingShot.value?.id ?? null);
+  durationEditId.value = undefined;
+  cockpit.setEditingDuration(undefined);
+  if (stillSelected && draft !== undefined) cockpit.setPathDuration(draft);
+}
+
 const count = computed(() => points.value.length);
 const playhead = computed(() => liveShot.value ? (paintedProgress.value ?? 0) : (paintedOnDraft.value ?? (selected.value >= 0 && duration.value !== null ? keyFraction(selected.value, count.value) : null)));
 const ticks = computed(() => rulerTicks(shownDuration.value ?? 0, RULER_DIVISIONS));
@@ -30,17 +79,13 @@ const laneWidth = computed(() => timelineZoomWidth(count.value, zoomed.value));
 const progressText = computed(() => new Intl.NumberFormat(locale.value, { style: "percent" }).format(progress.value ?? 0));
 const wallTimeText = computed(() => new Intl.NumberFormat(locale.value, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format((wallTime.value ?? 0) / MS_PER_SECOND));
 
-const KEY_SCROLL_PADDING_PX = 8;
 const selectedButton = (index: number) => strip.value?.querySelector<HTMLElement>(`[data-keyframe-index="${index}"]`);
 
 watch([selected, zoomed], ([i]) => {
   if (i < 0 || !strip.value) return;
   const button = selectedButton(i);
   if (!button) return;
-  const parent = strip.value.getBoundingClientRect();
-  const child = button.getBoundingClientRect();
-  if (child.left < parent.left) strip.value.scrollLeft += child.left - parent.left - KEY_SCROLL_PADDING_PX;
-  else if (child.right > parent.right) strip.value.scrollLeft += child.right - parent.right + KEY_SCROLL_PADDING_PX;
+  scrollIntoLane(strip.value, button);
 }, { flush: "post" });
 function onKeyNavigation(event: KeyboardEvent, index: number): void {
   const target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: count.value - 1 }[event.key];
@@ -58,12 +103,18 @@ function onKeyNavigation(event: KeyboardEvent, index: number): void {
       <div class="timeline-heading">
         <h2>{{ t('timeline.heading') }}</h2>
         <span v-if="liveShot" class="timeline-shot-label" role="status">{{ liveShot.name }}</span>
+        <input v-else-if="editingShot" :key="editingShot.id" id="timeline-shot-name" ref="shotNameInput"
+          class="timeline-shot-name" :value="editingShot.name" :maxlength="MAX_SHOT_NAME" :disabled="editingLocked"
+          :aria-label="t('sequence.name')" @focus="nameEditId = editingShot.id" @change="renameShot" @keydown.enter.prevent="finishRename" />
         <span class="timeline-count">{{ t(count === 1 ? "timeline.keysOne" : "timeline.keysOther", { count }) }}</span>
       </div>
       <div v-if="!liveShot" class="timeline-tools">
         <label class="duration-field" :title="t('timeline.durationHint', { rate: NOMINAL_TPS })">
           <span>{{ t('timeline.duration') }}</span>
-          <input id="path-duration" v-model="durationSeconds" type="number" :min="MIN_DURATION_STEP_S" :max="MAX_DURATION_MS / MS_PER_SECOND" :step="MIN_DURATION_STEP_S" :aria-label="t('timeline.durationName')" />
+          <input :key="editingShot?.id ?? 'none'" id="path-duration" :value="durationSeconds" type="number"
+            :min="MIN_DURATION_STEP_S" :max="MAX_DURATION_MS / MS_PER_SECOND" :step="MIN_DURATION_STEP_S"
+            :aria-label="t('timeline.durationName')" :disabled="editingLocked"
+            @focus="startDurationEdit" @input="previewDuration" @blur="commitDuration" @keydown.enter.prevent="finishRename" />
           <span>{{ t('common.seconds') }}</span>
         </label>
         <IconButton id="path-add-current" icon="plus" :label="t('timeline.add')" size="sm" :aria-label="t('timeline.addName')" :disabled="count >= MAX_PATH_POINTS" @click="cockpit.addCurrentPoseAsKeyframe" />
@@ -78,6 +129,23 @@ function onKeyNavigation(event: KeyboardEvent, index: number): void {
         </div>
       </div>
     </header>
+
+    <div class="timeline-shots">
+      <IconButton id="timeline-new-shot" icon="plus" size="sm" :label="t('sequence.new')"
+        :disabled="editingLocked || shots.length >= MAX_STUDIO_SHOTS" @click="addShot" />
+      <ol ref="shotStrip" id="timeline-shot-strip" class="timeline-shot-strip" :aria-label="t('sequence.open')">
+        <li v-for="(shot, index) in shots" :key="shot.id">
+          <button type="button" class="timeline-shot-chip" :data-shot-id="shot.id"
+            :aria-current="(liveShot?.id ?? editingShot?.id) === shot.id ? 'true' : undefined"
+            :disabled="editingLocked" :title="shot.name" @click="sequence.select(shot.id)">
+            <span class="text-zinc-400 tabular-nums">{{ index + 1 }}.</span><span class="truncate">{{ shot.name }}</span>
+          </button>
+        </li>
+      </ol>
+      <IconButton id="timeline-undo" icon="undo" size="sm" variant="ghost" :aria-label="t('sequence.undo')"
+        :disabled="!canUndo" @click="sequence.undo" />
+    </div>
+    <p v-if="storageIssue" class="timeline-storage-warning" role="alert">{{ t('sequence.storageIssue') }}</p>
 
     <div class="timeline-content">
       <div class="timeline-track-label" aria-hidden="true"><span>01</span><strong>{{ t('timeline.camera') }}</strong></div>

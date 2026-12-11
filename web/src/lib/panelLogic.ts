@@ -248,7 +248,7 @@ export type PathBody = {
 };
 
 export function buildPathBody(
-  keyframes: unknown[],
+  keyframes: readonly unknown[],
   durationMs: unknown,
   player?: unknown,
 ): PathBody {
@@ -456,6 +456,11 @@ export function safeStorage(): StorageLike {
   }
 }
 
+/** Whether safeStorage returned the real browser store rather than its fallback. */
+export function isPersistentStorage(storage: StorageLike): boolean {
+  try { return typeof window === "undefined" || storage === globalThis.localStorage; } catch { return false; }
+}
+
 function loadList<T>(storage: StorageLike, key: string, normalize: (item: unknown) => T): T[] {
   try {
     const raw = storage.getItem(key);
@@ -609,7 +614,7 @@ export function openViewerInNewTab(url: string, opener?: WindowOpenFn): ViewerOp
 
 export interface ScoutExportOptions {
   bookmarks?: unknown[];
-  keyframes?: unknown[];
+  keyframes?: readonly unknown[];
   durationMs?: unknown;
   player?: unknown;
   viewerUrl?: unknown;

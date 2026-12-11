@@ -9,6 +9,7 @@ import PoseFields from "./PoseFields.vue";
 
 const cockpit = useCockpitContext();
 const { pose, chunkRadius, tickRate, keyframeName, selectedKeyframe, effectiveSelectedKeyframeIndex } = cockpit;
+const { editingLocked } = cockpit.sequence;
 </script>
 
 <template>
@@ -23,7 +24,7 @@ const { pose, chunkRadius, tickRate, keyframeName, selectedKeyframe, effectiveSe
       </label>
       <PoseFields :pose="pose" />
       <div class="mt-3 grid gap-2">
-        <button type="button" class="workspace-button workspace-button-primary" :disabled="!selectedKeyframe" @click="cockpit.updateSelectedKeyframe()">{{ t('inspector.update') }}</button>
+        <button type="button" class="workspace-button workspace-button-primary" :disabled="!selectedKeyframe || editingLocked" @click="cockpit.updateSelectedKeyframe()">{{ t('inspector.update') }}</button>
         <button id="teleport" type="button" class="workspace-button" @click="cockpit.teleport()">{{ t('inspector.apply') }}</button>
       </div>
     </PanelSection>

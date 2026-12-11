@@ -19,6 +19,20 @@ export type Shot = Readonly<{ name: string; durationMs: number; points: PathBody
 type Point = PathBody["points"][number];
 export type ShotCheck = "pending" | "complete" | "interrupted";
 export type SequenceIssue = "failed" | "busy" | "camera" | "interrupted" | "stalled";
+export const SEQUENCE_MIN_SETTLE_MS = 100;
+export const SEQUENCE_MAX_SETTLE_MS = 2500;
+
+function atPosition(point: Point, actual?: [number, number, number]): boolean {
+  return Boolean(actual?.length === 3 && actual.every(Number.isFinite) &&
+    Math.hypot(...actual.map((value, index) => value - point[index]!)) <= POSITION_EPSILON);
+}
+
+export function inspectSequenceStatus(status: StatusJson | null, playerOverride: string): { player: string } | { issue: SequenceIssue } {
+  if (!status?.server_active) return { issue: "failed" };
+  if (status.active_path) return { issue: "busy" };
+  const player = playerOverride.trim() || status.camera_player;
+  return player && status.players?.some(value => value.name === player) ? { player } : { issue: "camera" };
+}
 
 export function fromPath(name: string, path: PathBody): Shot {
   const title = name.trim().slice(0, MAX_SHOT_NAME);
@@ -77,7 +91,7 @@ export function shotStatus(status: StatusJson, expected: {
   }
   const point = status.players?.find(player => player.name === expected.player)?.position;
   if (status.last_error && status.last_error !== expected.previousError) return "interrupted";
-  if (point?.every(Number.isFinite) && point.length === 3 && Math.hypot(...point.map((value, index) => value - expected.finalPoint[index]!)) <= POSITION_EPSILON) {
+  if (atPosition(expected.finalPoint, point)) {
     return "complete";
   }
   return expected.wasActive ? "interrupted" : "pending";
@@ -90,6 +104,10 @@ export interface SequencePlayer {
   send(path: PathBody): Promise<{ accepted: boolean; startedTick?: number }>;
   cancel(player: string): Promise<void>;
   onShot(index: number, shot: Shot): void;
+  beforeShot?(index: number, shot: Shot, signal: AbortSignal): Promise<void> | void;
+  afterShot?(index: number, shot: Shot): Promise<void> | void;
+  stage?(point: Point, player: string): Promise<boolean>;
+  settleMs?: number;
   onStatus(status: StatusJson): void;
   sleep?(milliseconds: number): Promise<void>;
   now?(): number;
@@ -102,15 +120,32 @@ export async function playShots(shots: readonly Shot[], io: SequencePlayer): Pro
   if (!shots.length || io.signal.aborted) return null;
   const initial = await io.status();
   if (io.signal.aborted) return null;
-  if (!initial?.server_active) return "failed";
-  io.onStatus(initial);
-  if (initial.active_path) return "busy";
-  const player = io.playerOverride.trim() || initial.camera_player;
-  if (!player || !initial.players?.some(value => value.name === player)) return "camera";
-  let previousError = initial.last_error;
+  if (initial) io.onStatus(initial);
+  const inspection = inspectSequenceStatus(initial, io.playerOverride);
+  if ("issue" in inspection) return inspection.issue;
+  const { player } = inspection;
+  let previousError = initial?.last_error;
+  const settleMs = io.settleMs && Number.isFinite(io.settleMs) && io.settleMs > 0
+    ? Math.min(SEQUENCE_MAX_SETTLE_MS, Math.max(SEQUENCE_MIN_SETTLE_MS, io.settleMs)) : 0;
   for (const [index, shot] of shots.entries()) {
     if (io.signal.aborted) return null;
     io.onShot(index, shot);
+    if (io.signal.aborted) return null;
+    if (settleMs) {
+      const origin = shot.points[0]!;
+      if (!io.stage || !await io.stage(origin, player)) return io.signal.aborted ? null : "failed";
+      await waitForSettle(settleMs, io.signal, io.sleep);
+      if (io.signal.aborted) return null;
+      const ready = await io.status();
+      if (io.signal.aborted) return null;
+      if (ready) io.onStatus(ready);
+      const checked = inspectSequenceStatus(ready, player);
+      if ("issue" in checked) return checked.issue;
+      const pose = ready?.players?.find(value => value.name === player);
+      if (!atPosition(origin, pose?.position) || (ready?.last_error && ready.last_error !== previousError)) return "interrupted";
+    }
+    await io.beforeShot?.(index, shot, io.signal);
+    if (io.signal.aborted) return null;
     const sent = await io.send({ player, duration_ms: shot.durationMs, points: shot.points });
     if (io.signal.aborted) {
       // The POST may have been in flight when Stop was clicked.
@@ -140,7 +175,11 @@ export async function playShots(shots: readonly Shot[], io: SequencePlayer): Pro
       errors = 0;
       io.onStatus(status);
       const check = shotStatus(status, { player, finalPoint: shot.points.at(-1)!, startedTick: sent.startedTick, wasActive, previousError });
-      if (check === "complete") { previousError = status.last_error; break; }
+      if (check === "complete") {
+        previousError = status.last_error;
+        await io.afterShot?.(index, shot);
+        break;
+      }
       if (check === "interrupted") return "interrupted";
       const next = status.active_path?.elapsed_ticks;
       if (Number.isFinite(next) && next! > elapsed) {
@@ -153,4 +192,18 @@ export async function playShots(shots: readonly Shot[], io: SequencePlayer): Pro
     }
   }
   return null;
+}
+
+function waitForSettle(ms: number, signal: AbortSignal, sleep?: SequencePlayer["sleep"]): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  if (sleep) return sleep(ms);
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
 }

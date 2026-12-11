@@ -97,3 +97,36 @@ test("the private native preview URL stays in memory and out of project JSON", (
   expect(JSON.stringify(buildScoutExport({ viewerUrl: url }))).not.toContain("/native-preview/");
   expect(parseScoutExportImport(JSON.stringify({ viewer_url: url })).viewerUrl).toBeUndefined();
 });
+
+test("stages each shot while capture is paused and rechecks player and exact start position", async () => {
+  const h = harness([status(), status(), status(5), status(0, 90), status(10, 90)]);
+  const events: string[] = [];
+  h.io.settleMs = 300;
+  const sleep = h.io.sleep!;
+  h.io.sleep = async ms => { if (ms === 300) events.push("warmup"); await sleep(ms); };
+  h.io.stage = async (point, player) => { events.push(`stage:${point[1]}:${player}`); return true; };
+  h.io.beforeShot = i => { events.push(`recording:${i}`); };
+  h.io.afterShot = i => { events.push(`paused:${i}`); };
+  expect(await playShots([shot, second], h.io)).toBeNull();
+  expect(events).toEqual(["stage:80:Camera", "warmup", "recording:0", "paused:0", "stage:90:Camera", "warmup", "recording:1", "paused:1"]);
+});
+
+test("a wrong start pose, disconnected camera or busy server during warmup never resumes capture", async () => {
+  for (const ready of [status(1), status(0, 80, { players: [] }), status(0, 80, { active_path: path })]) {
+    const h = harness([status(), ready]);
+    h.io.settleMs = 300;
+    h.io.stage = async () => true;
+    h.io.beforeShot = () => { throw new Error("Do not resume a take while not ready"); };
+    expect(await playShots([shot, second], h.io)).not.toBeNull();
+    expect(h.starts).toEqual([]);
+  }
+});
+
+test("stopping while staging never starts the path", async () => {
+  const h = harness([status()]);
+  h.io.settleMs = 300;
+  h.io.stage = async () => { h.controller.abort(); return true; };
+  expect(await playShots([shot, second], h.io)).toBeNull();
+  expect(h.starts).toEqual([]);
+  expect(h.cancelled).toEqual([]);
+});

@@ -57,11 +57,11 @@ export class LivecamApi {
     private readonly fetchFn: FetchFn = (input, init) => fetch(input, init),
   ) {}
 
-  private async request<T>(path: string, body?: unknown): Promise<ApiResult<T>> {
+  private async request<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<ApiResult<T>> {
     const headers: Record<string, string> = {
       Authorization: "Bearer " + this.getToken().trim(),
     };
-    const init: RequestInit = { headers };
+    const init: RequestInit = { headers, ...(signal ? { signal } : {}) };
     if (body !== undefined) {
       init.method = "POST";
       headers["Content-Type"] = "application/json";
@@ -83,8 +83,8 @@ export class LivecamApi {
     return result;
   }
 
-  getStatus(): Promise<ApiResult<StatusJson>> {
-    return this.request<StatusJson>("/v1/status");
+  getStatus(signal?: AbortSignal): Promise<ApiResult<StatusJson>> {
+    return this.request<StatusJson>("/v1/status", undefined, signal);
   }
 
   getPilotPose(): Promise<ApiResult<CameraPoseState>> {
@@ -111,8 +111,8 @@ export class LivecamApi {
     return this.request<PlayersJson>("/v1/players");
   }
 
-  teleport(body: TeleportBody): Promise<ApiResult> {
-    return this.request("/v1/camera/teleport", body);
+  teleport(body: TeleportBody, signal?: AbortSignal): Promise<ApiResult> {
+    return this.request("/v1/camera/teleport", body, signal);
   }
 
   viewCenter(body: Record<string, unknown>): Promise<ApiResult> {
@@ -123,12 +123,12 @@ export class LivecamApi {
     return this.request("/v1/camera/chunk-area", body);
   }
 
-  stopCamera(body: Record<string, unknown>): Promise<ApiResult> {
-    return this.request("/v1/camera/stop", body);
+  stopCamera(body: Record<string, unknown>, signal?: AbortSignal): Promise<ApiResult> {
+    return this.request("/v1/camera/stop", body, signal);
   }
 
-  sendPath(body: PathBody): Promise<ApiResult<{ started_tick?: number }>> {
-    return this.request("/v1/camera/path", body);
+  sendPath(body: PathBody, signal?: AbortSignal): Promise<ApiResult<{ started_tick?: number }>> {
+    return this.request("/v1/camera/path", body, signal);
   }
 
   setTickRate(rate: number): Promise<ApiResult> {

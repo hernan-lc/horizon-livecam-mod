@@ -51,7 +51,7 @@ describe("pane sizing", () => {
     expect(E.paneSizeFromDelta("left", 290, 40)).toBe(330);
     expect(E.paneSizeFromDelta("left", 290, -500)).toBe(E.LEFT_RAIL_MIN);
     expect(E.paneSizeFromDelta("right", 330, 500)).toBe(E.RIGHT_RAIL_MAX);
-    expect(E.paneSizeFromDelta("timeline", 190, Number.NaN)).toBe(190);
+    expect(E.paneSizeFromDelta("timeline", E.TIMELINE_DEFAULT, Number.NaN)).toBe(E.TIMELINE_DEFAULT);
     expect(E.paneSizeFromDelta("timeline", "junk", 10)).toBe(E.TIMELINE_DEFAULT + 10);
   });
 

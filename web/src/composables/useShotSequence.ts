@@ -1,100 +1,268 @@
-import { computed, onScopeDispose, ref } from "vue";
-import type { MessageKey, Values } from "../i18n";
+import { computed, onScopeDispose, ref, shallowRef } from "vue";
+import { t, type MessageKey, type Values } from "../i18n";
 import { downloadBlob } from "../lib/downloadBlob";
-import type { StorageLike } from "../lib/panelLogic";
+import { MAX_PROJECT_BYTES, moveItem, type StorageLike } from "../lib/panelLogic";
+import { inspectSequenceStatus, playShots, type SequenceIssue, type SequencePlayer, type Shot } from "../lib/shotSequence";
 import {
-  formatSequence, fromPath, fromScoutJson, MAX_SHOTS, moveShot, parseShotSequence, playShots,
-  SHOT_LIST_FILE, SHOTS_KEY, type SequencePlayer, type Shot,
-} from "../lib/shotSequence";
+  blankShot, DEFAULT_SHOT_DURATION_MS, formatProject, loadStudioProject, MAX_PROJECT_UNDO, MAX_STUDIO_SHOTS, parseShotBackup,
+  playbackShot, projectId as makeId, sameKeyframes, shotDraft, shotName, STUDIO_PROJECT_FILE, STUDIO_PROJECT_KEY,
+  type ShotDraft, type ShotSource, type StudioProject,
+} from "../lib/studioProject";
+
+export type SequencePlaybackShot = Shot & { id: string; index: number };
+type PlaybackIssue = SequenceIssue | "invalidDraft";
+export type SequencePlayResult =
+  | { status: "finished" }
+  | { status: "stopped"; shotId?: string }
+  | { status: "failed"; issue: PlaybackIssue; shotId?: string };
+interface SequencePlayOptions {
+  startAt?: string;
+  settleMs?: number;
+  onShot?(shot: SequencePlaybackShot): void;
+  beforeShot?(shot: SequencePlaybackShot, signal: AbortSignal): void | Promise<void>;
+  afterShot?(shot: SequencePlaybackShot): void | Promise<void>;
+}
 
 interface SequenceDependencies {
   storage: StorageLike;
-  transport: Omit<SequencePlayer, "signal" | "onShot" | "playerOverride">;
-  draft(): Parameters<typeof fromPath>[1];
+  isPersistent?: boolean;
+  transport: Omit<SequencePlayer, "signal" | "onShot" | "beforeShot" | "afterShot" | "playerOverride" | "settleMs">;
+  mutatingPath(): boolean;
   player(): string;
   notify(key: MessageKey, values?: Values): void;
-  load(shot: Shot): void;
+  onSelection(): void;
 }
 
 export function useShotSequence(io: SequenceDependencies) {
-  let initial: Shot[] = [];
-  try { initial = parseShotSequence(io.storage.getItem(SHOTS_KEY) ?? "{}"); } catch { /* no valid saved sequence */ }
-  const shots = ref<Shot[]>(initial);
-  const active = ref<number | null>(null);
+  const defaultName = (number: number) => t("sequence.defaultName", { number });
+  const initial = loadStudioProject(io.storage, defaultName);
+  const project = shallowRef(initial.project);
+  const projectId = initial.project.id;
+  let lastStored = initial.stored;
+  const blockedSave = ref(initial.recovery || io.isPersistent === false);
+  const storageIssue = ref(blockedSave.value);
+  const history = shallowRef<readonly StudioProject[]>([]);
+  const active = shallowRef<SequencePlaybackShot>();
   const running = ref(false);
   const stopping = ref(false);
-  const current = computed(() => active.value === null ? undefined : shots.value[active.value]);
+  const shots = computed(() => project.value.shots);
+  const selectedId = computed(() => project.value.selectedId);
+  const selected = computed(() => shots.value.find(shot => shot.id === selectedId.value));
+  const editingLocked = computed(() => running.value || io.mutatingPath());
+  const canUndo = computed(() => history.value.length > 0 && !editingLocked.value);
+  const playable = computed(() => shots.value.map((shot, index): SequencePlaybackShot | null => {
+    const path = playbackShot(shot);
+    return path ? { ...path, id: shot.id, index } : null;
+  }));
   let controller: AbortController | undefined;
   let disposed = false;
 
-  function save(next: Shot[]): void {
-    shots.value = next;
-    try { io.storage.setItem(SHOTS_KEY, formatSequence(next)); } catch { /* usable for the current session */ }
-  }
-  function append(shot: Shot): void {
-    if (shots.value.length >= MAX_SHOTS) { io.notify("sequence.max", { count: MAX_SHOTS }); return; }
-    save([...shots.value, shot]);
-  }
-  function addDraft(name: string): void {
-    if (running.value) return;
-    try { append(fromPath(name, io.draft())); } catch { io.notify("sequence.invalidDraft"); }
-  }
-  function importProject(name: string, text: string): void {
-    if (running.value) return;
-    try { append(fromScoutJson(name, text)); } catch { io.notify("sequence.invalidProject"); }
-  }
-  function importSequence(text: string): void {
-    if (running.value) return;
+  function persist(): void {
+    if (blockedSave.value) return;
     try {
-      const incoming = parseShotSequence(text);
-      if (!incoming.length) { io.notify("sequence.invalidProject"); return; }
-      if (incoming.length + shots.value.length > MAX_SHOTS) { io.notify("sequence.max", { count: MAX_SHOTS }); return; }
-      save([...shots.value, ...incoming]);
-    } catch { io.notify("sequence.invalidProject"); }
+      // Refuse to silently overwrite a different tab's edits.
+      if (io.storage.getItem(STUDIO_PROJECT_KEY) !== lastStored) {
+        blockedSave.value = true;
+        storageIssue.value = true;
+        return;
+      }
+      const encoded = formatProject(project.value);
+      if (new TextEncoder().encode(encoded).length > MAX_PROJECT_BYTES) throw new Error("Project is too large");
+      if (encoded !== lastStored) io.storage.setItem(STUDIO_PROJECT_KEY, encoded);
+      lastStored = encoded;
+      storageIssue.value = false;
+    } catch { storageIssue.value = true; }
   }
-  function move(index: number, direction: -1 | 1): void {
-    if (!running.value) save(moveShot(shots.value, index, direction));
+
+  function setProject(next: StudioProject, recordHistory: boolean): void {
+    if (recordHistory) history.value = [...history.value.slice(-(MAX_PROJECT_UNDO - 1)), project.value];
+    project.value = next;
+    persist();
   }
-  function remove(index: number): void {
-    if (!running.value) save(shots.value.filter((_, i) => i !== index));
+
+  function select(id: string): void {
+    if (editingLocked.value || id === selectedId.value || !shots.value.some(shot => shot.id === id)) return;
+    setProject({ ...project.value, selectedId: id }, false);
+    io.onSelection();
   }
-  function select(index: number): void {
-    const shot = shots.value[index];
-    if (shot && !running.value) io.load(shot);
+
+  function nextName(): string {
+    let number = shots.value.length + 1;
+    while (shots.value.some(shot => shot.name === defaultName(number))) number++;
+    return defaultName(number);
   }
+
+  function addBlank(): boolean {
+    if (editingLocked.value || shots.value.length >= MAX_STUDIO_SHOTS) return false;
+    const next = blankShot(nextName(), makeId());
+    setProject({ ...project.value, shots: [...shots.value, next], selectedId: next.id }, true);
+    io.onSelection();
+    return true;
+  }
+
+  function edit(draft: ShotDraft): boolean {
+    if (editingLocked.value) return false;
+    try {
+      const updated = shotDraft(draft);
+      const previous = selected.value;
+      if (previous) {
+        if (previous.duration === updated.duration && sameKeyframes(previous.keyframes, updated.keyframes)) return false;
+        setProject({ ...project.value, shots: shots.value.map(shot => shot.id === previous.id ? { ...shot, ...updated } : shot) }, true);
+      } else {
+        const next = { ...blankShot(nextName(), makeId()), ...updated };
+        setProject({ ...project.value, shots: [next], selectedId: next.id }, true);
+      }
+      return true;
+    } catch {
+      io.notify("sequence.invalidDraft");
+      return false;
+    }
+  }
+
+  function rename(id: string, value: string): boolean {
+    if (editingLocked.value) return false;
+    const shot = shots.value.find(shot => shot.id === id);
+    const name = shotName(value);
+    if (!shot || !name || shot.name === name) return false;
+    setProject({ ...project.value, shots: shots.value.map(shot => shot.id === id ? { ...shot, name } : shot) }, true);
+    return true;
+  }
+
+  function move(id: string, direction: -1 | 1): void {
+    if (editingLocked.value) return;
+    const index = shots.value.findIndex(shot => shot.id === id);
+    if (index < 0 || index + direction < 0 || index + direction >= shots.value.length) return;
+    setProject({ ...project.value, shots: moveItem(shots.value, index, direction) }, true);
+  }
+
+  function remove(id: string): void {
+    if (editingLocked.value) return;
+    const index = shots.value.findIndex(shot => shot.id === id);
+    if (index < 0) return;
+    const next = shots.value.filter(shot => shot.id !== id);
+    const nextSelection = id === selectedId.value ? next[Math.min(index, next.length - 1)]?.id ?? null : selectedId.value;
+    const selectionChanged = nextSelection !== selectedId.value;
+    setProject({ ...project.value, shots: next, selectedId: nextSelection }, true);
+    if (selectionChanged) io.onSelection();
+  }
+
+  function undo(): void {
+    const previous = history.value.at(-1);
+    if (editingLocked.value || !previous) return;
+    const before = selected.value;
+    history.value = history.value.slice(0, -1);
+    setProject(previous, false);
+    if (selected.value !== before) io.onSelection();
+  }
+
+  function importBackups(files: readonly { name: string; text: string }[]): boolean {
+    if (!files.length || editingLocked.value) return false;
+    try {
+      const restored: readonly ShotSource[] = files.flatMap(({ name, text }) => parseShotBackup(name, text));
+      if (!restored.length) throw new Error("No imported shots");
+      if (shots.value.length + restored.length > MAX_STUDIO_SHOTS) {
+        io.notify("sequence.max", { count: MAX_STUDIO_SHOTS });
+        return false;
+      }
+      const fresh = restored.map(({ name, duration, keyframes }) => ({ name: name || nextName(), duration, keyframes, id: makeId() }));
+      const nextSelection = selectedId.value ?? fresh[0]!.id;
+      const selectionChanged = nextSelection !== selectedId.value;
+      setProject({ ...project.value, shots: [...shots.value, ...fresh], selectedId: nextSelection }, true);
+      if (selectionChanged) io.onSelection();
+      return true;
+    } catch {
+      io.notify("sequence.invalidProject");
+      return false;
+    }
+  }
+
   function download(): void {
-    downloadBlob(new Blob([formatSequence(shots.value)], { type: "application/json" }), SHOT_LIST_FILE);
+    downloadBlob(new Blob([formatProject(project.value)], { type: "application/json" }), STUDIO_PROJECT_FILE);
   }
-  async function play(): Promise<void> {
-    if (running.value || !shots.value.length) return;
-    running.value = true;
-    const run = new AbortController();
-    controller = run;
+
+  function startIndex(id?: string): number {
+    return id === undefined ? 0 : shots.value.findIndex(shot => shot.id === id);
+  }
+
+  function canStartAt(id?: string): boolean {
+    const index = startIndex(id);
+    return index >= 0 && index < shots.value.length && playable.value.slice(index).every(shot => shot !== null);
+  }
+
+  async function preflight(): Promise<SequenceIssue | null> {
+    if (editingLocked.value) return "busy";
     try {
-      const issue = await playShots(shots.value, {
+      const player = io.player();
+      const status = await io.transport.status();
+      const inspected = inspectSequenceStatus(status, player);
+      if (status) io.transport.onStatus(status);
+      return editingLocked.value ? "busy" : "issue" in inspected ? inspected.issue : null;
+    } catch { return "failed"; }
+  }
+
+  async function play(options: SequencePlayOptions = {}): Promise<SequencePlayResult> {
+    if (editingLocked.value) return { status: "failed", issue: "busy" };
+    const index = startIndex(options.startAt);
+    if (!canStartAt(options.startAt)) {
+      const draftIndex = index >= 0 ? playable.value.findIndex((shot, shotIndex) => shotIndex >= index && shot === null) : -1;
+      const invalid = draftIndex < 0 ? undefined : shots.value[draftIndex];
+      if (invalid) select(invalid.id);
+      io.notify("sequence.invalidDraft");
+      return { status: "failed", issue: "invalidDraft", shotId: invalid?.id };
+    }
+    const plan = playable.value.slice(index) as SequencePlaybackShot[];
+    const run = new AbortController();
+    let shotId: string | undefined = plan[0]?.id;
+    running.value = true;
+    controller = run;
+    let outcome: SequencePlayResult;
+    try {
+      const issue = await playShots(plan, {
         ...io.transport,
         playerOverride: io.player(),
         signal: run.signal,
-        onShot(index, shot) {
-          active.value = index;
+        settleMs: options.settleMs,
+        onShot(pathIndex) {
+          const shot = plan[pathIndex]!;
+          active.value = shot;
+          shotId = shot.id;
           io.notify("sequence.playing", { shot: shot.name });
+          options.onShot?.(shot);
         },
+        beforeShot(pathIndex, _shot, signal) { return options.beforeShot?.(plan[pathIndex]!, signal); },
+        afterShot(pathIndex) { return options.afterShot?.(plan[pathIndex]!); },
       });
-      if (!disposed) io.notify(issue ? `sequence.${issue}` : run.signal.aborted ? "sequence.stopped" : "sequence.finished");
+      outcome = issue ? { status: "failed", issue, shotId } :
+        run.signal.aborted ? { status: "stopped", shotId } : { status: "finished" };
     } catch {
-      if (!disposed) io.notify("sequence.failed");
+      outcome = { status: "failed", issue: "failed", shotId };
     } finally {
       controller = undefined;
-      active.value = null;
+      active.value = undefined;
       stopping.value = false;
       running.value = false;
     }
+    if (!disposed) {
+      if (outcome.status !== "finished" && outcome.shotId) select(outcome.shotId);
+      io.notify(outcome.status === "failed" ? `sequence.${outcome.issue}` : `sequence.${outcome.status}`);
+    }
+    return outcome;
   }
+
   function stop(): void {
     if (!controller || stopping.value) return;
     stopping.value = true;
     controller.abort();
   }
+
+  // Persist the ID even for an empty project (recordings are keyed by it).
+  persist();
   onScopeDispose(() => { disposed = true; stop(); });
-  return { shots, running, stopping, current, addDraft, importProject, importSequence, move, remove, select, download, play, stop };
+  return {
+    projectId, shots, selectedId, selected, running, stopping, current: active, editingLocked,
+    canUndo, storageIssue, canPlay: computed(() => canStartAt()), canStartAt, preflight,
+    addBlank, edit, rename, select, undo, importBackups, move, remove, download, play, stop,
+    keyframes: computed(() => selected.value?.keyframes ?? []),
+    duration: computed(() => selected.value?.duration ?? DEFAULT_SHOT_DURATION_MS),
+  };
 }
