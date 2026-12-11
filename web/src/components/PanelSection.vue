@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { t } from "../i18n";
+import StudioIcon from "./ui/StudioIcon.vue";
 import { computed } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
 import { isSectionCollapsed } from "../lib/editorLayout";
-import { ICON_PATHS, type IconName } from "../lib/icons";
+import { type IconName } from "../lib/icons";
 
 const props = withDefaults(
   defineProps<{
@@ -47,55 +49,16 @@ function toggle(): void {
           class="flex min-w-0 cursor-pointer items-center gap-1.5 uppercase focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 hover:text-zinc-200"
           :aria-expanded="!collapsed"
           :aria-controls="bodyId"
-          :aria-label="`${collapsed ? 'Expand' : 'Collapse'} ${title}`"
-          :title="hint ?? `${collapsed ? 'Expand' : 'Collapse'} ${title}`"
+          :aria-label="t(collapsed ? 'common.expand' : 'common.collapse', { title })"
+          :title="hint ?? t(collapsed ? 'common.expand' : 'common.collapse', { title })"
           @click="toggle"
         >
-          <svg
-            class="h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform"
-            :class="collapsed ? '-rotate-90' : undefined"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            focusable="false"
-          >
-            <path v-for="(d, i) in ICON_PATHS.chevronDown" :key="i" :d="d" />
-          </svg>
-          <svg
-            v-if="icon"
-            class="h-3.5 w-3.5 shrink-0 text-sky-400"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            focusable="false"
-          >
-            <path v-for="(d, i) in ICON_PATHS[icon]" :key="i" :d="d" />
-          </svg>
+          <StudioIcon name="chevronDown" class="h-3.5 w-3.5 shrink-0 text-zinc-500 transition-transform" :class="collapsed ? '-rotate-90' : undefined" />
+          <StudioIcon v-if="icon" :name="icon" class="h-3.5 w-3.5 shrink-0 text-sky-400" />
           <span class="truncate">{{ title }}</span>
         </button>
         <template v-else>
-          <svg
-            v-if="icon"
-            class="h-3.5 w-3.5 shrink-0 text-sky-400"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-            focusable="false"
-          >
-            <path v-for="(d, i) in ICON_PATHS[icon]" :key="i" :d="d" />
-          </svg>
+          <StudioIcon v-if="icon" :name="icon" class="h-3.5 w-3.5 shrink-0 text-sky-400" />
           <span class="truncate">{{ title }}</span>
         </template>
       </h2>

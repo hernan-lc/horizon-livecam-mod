@@ -11,8 +11,8 @@ newly staged; the original save and actors aren't included.
 | 0:00–0:05 | Slow drift past the lookout | [01-lookout.json](examples/lookout/01-lookout.json) |
 | 0:05–0:10 | Lift and reveal of the village | [02-village-reveal.json](examples/lookout/02-village-reveal.json) |
 
-Each JSON holds one five-second path with 25 poses. Copy a file's raw JSON
-into **Project JSON** in [Studio](studio.md#frame-play-and-save). Save your
+Each JSON holds one five-second path with 25 poses. Open a file or paste
+its raw JSON into **Project JSON** in [Studio](studio.md#frame-play-and-save). Save your
 current project first and import the two shots separately. They are tied
 to the demo world's coordinates; in other worlds, check framing and
 terrain before playback. The cut between shots is in the video, not in

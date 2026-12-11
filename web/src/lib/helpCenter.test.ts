@@ -1,3 +1,5 @@
+import { translator } from "../i18n";
+const english = translator("en");
 /**
  * Tests for the Help Center pure helpers: autoplay URL generation
  * (exact shape, encoding, defaults, path preservation), non-secret
@@ -169,9 +171,9 @@ describe("render checklist", () => {
     const items = H.renderChecklist(base);
     expect(items.map((i) => i.status)).toEqual(["pass", "pass", "pass", "manual", "pass", "manual"]);
     // Truthfulness: manual items admit cross-origin blindness.
-    expect(items[3]!.detail).toMatch(/cannot inspect/);
-    expect(items[5]!.detail).toMatch(/cannot see cross-origin pixels/);
-    expect(items[2]!.detail).toMatch(/load only|not rendered pixels/);
+    expect(items[3]!.detail).toMatch(/external viewer/);
+    expect(items[5]!.detail).toMatch(/external viewer/);
+    expect(items[2]!.detail).toMatch(/does not verify rendered pixels/);
   });
 
   test("unknown status is unknown everywhere knowable, never a false pass", () => {
@@ -189,7 +191,7 @@ describe("render checklist", () => {
 
     const hidden = H.renderChecklist({ ...base, viewer: "hidden" });
     expect(hidden[2]!.status).toBe("fail");
-    expect(hidden[2]!.detail).toMatch(/hidden/);
+    expect(hidden[2]!.detail).toMatch(/Show preview/);
 
     const loading = H.renderChecklist({ ...base, frameLoaded: false });
     expect(loading[2]!.status).toBe("unknown");
@@ -206,7 +208,7 @@ describe("render checklist", () => {
 
 describe("troubleshooting data", () => {
   test("covers the six documented topics with concise bodies", () => {
-    expect(H.HELP_TROUBLESHOOTING.map((i) => i.id)).toEqual([
+    expect(H.troubleshooting(english).map((i) => i.id)).toEqual([
       "blank-black",
       "resources-stuck",
       "no-chunks",
@@ -214,12 +216,12 @@ describe("troubleshooting data", () => {
       "timelapse-black",
       "performance",
     ]);
-    for (const item of H.HELP_TROUBLESHOOTING) {
+    for (const item of H.troubleshooting(english)) {
       expect(item.title.trim().length).toBeGreaterThan(0);
       expect(item.body.trim().length).toBeGreaterThan(0);
       expect(item.body.length).toBeLessThan(420);
     }
-    const byId = new Map(H.HELP_TROUBLESHOOTING.map((i) => [i.id, i]));
+    const byId = new Map(H.troubleshooting(english).map((i) => [i.id, i]));
     expect(byId.get("blank-black")!.body).toMatch(/Open in new tab/);
     expect(byId.get("blank-black")!.body).toMatch(/no-threads/);
     expect(byId.get("blank-black")!.body).toMatch(/HORIZON_COSMETICS=0/);

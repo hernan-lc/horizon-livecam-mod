@@ -1477,11 +1477,12 @@ mod tests {
             "export-out",
             "export-download",
             "import-apply",
-            "Import scout JSON",
+            "studio-language",
+            "livecam.locale.v1",
             "viewer-url",
             "viewer-open",
             "viewer-frame",
-            // Sticky feedback bar mirroring #out (see feedbackSummary).
+            // Accessible footer feedback; full diagnostics remain in the log.
             "sticky-status",
             "sticky-status-text",
             "aria-live",
@@ -1491,7 +1492,6 @@ mod tests {
             "viewcenter",
             "tickrate",
             "tlstart",
-            "does not render video",
             "/v1/camera/path",
             "/v1/camera/teleport",
             "/v1/status",

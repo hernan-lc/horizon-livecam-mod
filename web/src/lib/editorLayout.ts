@@ -1,3 +1,4 @@
+import type { MessageKey } from "../i18n";
 /**
  * Pure editor-layout helpers: collapsible sections, rail collapse,
  * desktop pane widths, and the preview verification-strip state.
@@ -187,23 +188,6 @@ export function viewerEmbedState(viewerUrl: unknown, viewerVisible: unknown): Vi
   return viewerVisible ? "embedded" : "hidden";
 }
 
-export interface VerificationInput {
-  serverKnown: boolean;
-  serverActive: boolean;
-  cameraPlayer: string;
-  cameraOnline: boolean;
-  viewer: ViewerEmbedState;
-  frameLoaded: boolean;
-}
-
-export interface VerificationChip {
-  id: "server" | "camera" | "viewer";
-  label: string;
-  title: string;
-  tone: "ok" | "warn" | "muted";
-}
-
-/** True when a player with `cameraPlayer` appears in the player list. */
 export function isCameraOnline(players: unknown, cameraPlayer: unknown): boolean {
   const name = typeof cameraPlayer === "string" ? cameraPlayer.trim() : "";
   if (!name || !Array.isArray(players)) return false;
@@ -214,91 +198,13 @@ export function isCameraOnline(players: unknown, cameraPlayer: unknown): boolean
   });
 }
 
-/**
- * Compact chips for the preview verification strip: server status,
- * camera-body presence, viewer embed state. The server chip is a
- * verification indicator only — this page cannot power the server on
- * (the mod runs inside the server); Refresh re-reads `/v1/status`.
- * Video rendering stays in the external viewer, never claimed here.
- */
-export function verificationChips(input: VerificationInput): VerificationChip[] {
-  const server: VerificationChip = !input.serverKnown
-    ? {
-        id: "server",
-        label: "Server —",
-        title: "No status yet. Choose Verify to read /v1/status. This page cannot power the server on or off.",
-        tone: "muted",
-      }
-    : input.serverActive
-      ? {
-          id: "server",
-          label: "Server on",
-          title: "Last /v1/status reported the server active. Verify re-reads it; the mod server cannot be powered from inside itself.",
-          tone: "ok",
-        }
-      : {
-          id: "server",
-          label: "Server off",
-          title: "Last /v1/status reported the server inactive (or unreachable). Verify re-reads it.",
-          tone: "warn",
-        };
-
-  const cameraName = input.cameraPlayer.trim();
-  const camera: VerificationChip = !input.serverKnown
-    ? {
-        id: "camera",
-        label: "Camera —",
-        title: "Camera-body presence is unknown until status and players are refreshed.",
-        tone: "muted",
-      }
-    : input.cameraOnline
-      ? {
-          id: "camera",
-          label: cameraName ? `Camera · ${cameraName}` : "Camera on",
-          title: `Camera body ${cameraName || "player"} is online in the last player list.`,
-          tone: "ok",
-        }
-      : {
-          id: "camera",
-          label: cameraName ? `Camera · ${cameraName} off` : "Camera off",
-          title: `Camera body ${cameraName || "(server default)"} was not in the last player list — it must join the server to be driven.`,
-          tone: "warn",
-        };
-
-  const viewer: VerificationChip =
-    input.viewer === "embedded"
-      ? {
-          id: "viewer",
-          label: input.frameLoaded ? "Viewer ready" : "Viewer loading",
-          title: input.frameLoaded
-            ? "Viewer iframe fired its load event. Rendering is in that external Horizon Web/native viewer — pixels are not inspectable cross-origin from this page."
-            : "Viewer iframe is embedded but its load event has not fired yet. Rendering is external (Horizon Web/native).",
-          tone: input.frameLoaded ? "ok" : "muted",
-        }
-      : input.viewer === "hidden"
-        ? {
-            id: "viewer",
-            label: "Viewer hidden",
-            title: "A viewer URL is saved but the embedded preview is hidden. Choose Show to embed it again.",
-            tone: "muted",
-          }
-        : {
-            id: "viewer",
-            label: "No viewer URL",
-            title: "No viewer URL saved. Rendering is external: paste the Horizon Web/native viewer URL below, or open it in a new tab beside this editor.",
-            tone: "warn",
-          };
-
-  return [server, camera, viewer];
-}
-
 /* ---------------- optional guide (driver.js steps) ---------------- */
 
 export interface GuideStepInfo {
   /** CSS selector the tour highlights. */
   element: string;
-  title: string;
-  description: string;
+  title: MessageKey;
+  description: MessageKey;
   side?: "top" | "bottom" | "left" | "right";
   align?: "start" | "center" | "end";
 }
@@ -312,44 +218,44 @@ export interface GuideStepInfo {
 export const GUIDE_STEPS: readonly GuideStepInfo[] = [
   {
     element: "#preview-stage",
-    title: "Preview",
-    description: "External viewer renders the video. Use Viewer settings to connect it.",
+    title: "guide.general.preview.title",
+    description: "guide.general.preview.note",
     side: "bottom",
   },
   {
     element: "#transport-bar",
-    title: "Transport",
-    description: "Step between camera keys or play the path on the server.",
+    title: "guide.general.transport.title",
+    description: "guide.general.transport.note",
     side: "top",
   },
   {
     element: "#editor-timeline",
-    title: "Timeline",
-    description: "Camera keys in playback order. Two or more keys make a playable path; drag the top edge to resize.",
+    title: "guide.general.timeline.title",
+    description: "guide.general.timeline.note",
     side: "bottom",
   },
   {
     element: "#library-rail",
-    title: "Scene library",
-    description: "Live players and saved bookmarks. Collapse or resize this rail from its edge.",
+    title: "guide.general.library.title",
+    description: "guide.general.library.note",
     side: "right",
   },
   {
     element: "#inspector-rail",
-    title: "Inspector",
-    description: "Edit the selected key or pose. Timelapse and server controls stay below.",
+    title: "guide.general.inspector.title",
+    description: "guide.general.inspector.note",
     side: "left",
   },
   {
     element: "#connection-open",
-    title: "Token & player",
-    description: "Token is session-only — never stored or exported. Player defaults to the server camera.",
+    title: "guide.general.connection.title",
+    description: "guide.general.connection.note",
     side: "bottom",
   },
   {
     element: "#viewer-settings",
-    title: "Viewer URL",
-    description: "Optional saved viewer URL for the embedded preview; this page never renders video itself.",
+    title: "guide.general.viewer.title",
+    description: "guide.general.viewer.note",
     side: "top",
   },
 ];
@@ -365,8 +271,8 @@ export type GuideTourId = "general" | "render-setup" | "camera-path" | "timelaps
 
 export interface GuideTour {
   id: GuideTourId;
-  label: string;
-  description: string;
+  label: MessageKey;
+  description: MessageKey;
   steps: readonly GuideStepInfo[];
 }
 
@@ -387,154 +293,154 @@ export const GUIDE_TOUR_IDS: readonly GuideTourId[] = [
 export const GUIDE_TOURS: Record<GuideTourId, GuideTour> = {
   general: {
     id: "general",
-    label: "General tour",
-    description: "Preview, transport, timeline, rails, and token/viewer inputs.",
+    label: "guide.tour.general.label",
+    description: "guide.tour.general.note",
     steps: GUIDE_STEPS,
   },
   "render-setup": {
     id: "render-setup",
-    label: "Render setup",
-    description: "Token, verification strip, viewer URL, and the Help Center builder.",
+    label: "guide.tour.setup.label",
+    description: "guide.tour.setup.note",
     steps: [
       {
         element: "#connection-open",
-        title: "Token & player",
-        description: "Paste the session token first; a blank player uses the server camera. Nothing is stored.",
+        title: "guide.setup.connection.title",
+        description: "guide.setup.connection.note",
         side: "bottom",
       },
       {
         element: "#preview-stage",
-        title: "Preview status",
-        description: "The external viewer is independent of the camera controls. An iframe load does not verify rendered video.",
+        title: "guide.setup.status.title",
+        description: "guide.setup.status.note",
         side: "bottom",
       },
       {
         element: "#preview-verify",
-        title: "Verify",
-        description: "Re-reads /v1/status and reloads the frame. It cannot power the server on.",
+        title: "guide.setup.refresh.title",
+        description: "guide.setup.refresh.note",
         side: "bottom",
       },
       {
         element: "#viewer-settings",
-        title: "Viewer URL",
-        description: "The saved non-secret viewer address. Apply an autoplay URL from Help to fill this in.",
+        title: "guide.setup.viewer.title",
+        description: "guide.setup.viewer.note",
         side: "top",
       },
       {
         element: "#help-open",
-        title: "Help center",
-        description: "Open Help for the render checklist and the autoplay URL builder.",
+        title: "guide.setup.help.title",
+        description: "guide.setup.help.note",
         side: "bottom",
       },
     ],
   },
   "camera-path": {
     id: "camera-path",
-    label: "Camera path",
-    description: "Manual pose, add keys, duration, then play/stop the path.",
+    label: "guide.tour.path.label",
+    description: "guide.tour.path.note",
     steps: [
       {
         element: "#x",
-        title: "Manual pose",
-        description: "Set X/Y/Z/yaw/pitch here, or load a player/bookmark pose, then teleport to frame the shot.",
+        title: "guide.path.pose.title",
+        description: "guide.path.pose.note",
         side: "left",
       },
       {
         element: "#teleport",
-        title: "Teleport",
-        description: "Moves the camera body to this pose so you can judge framing in the external viewer.",
+        title: "guide.path.apply.title",
+        description: "guide.path.apply.note",
         side: "top",
       },
       {
         element: "#path-add-current",
-        title: "Add key",
-        description: "Adds the current pose to the timeline. A playable path needs at least two keys.",
+        title: "guide.path.add.title",
+        description: "guide.path.add.note",
         side: "top",
       },
       {
         element: "#editor-timeline",
-        title: "Timeline",
-        description: "Select a diamond to edit the key; reorder or delete with the timeline controls.",
+        title: "guide.path.timeline.title",
+        description: "guide.path.timeline.note",
         side: "bottom",
       },
       {
         element: "#path-duration",
-        title: "Duration",
-        description: "Total path time in ms at a nominal 20 tps; a higher tick rate plays it faster in wall-clock time.",
+        title: "guide.path.duration.title",
+        description: "guide.path.duration.note",
         side: "bottom",
       },
       {
         element: "#path-send",
-        title: "Play & stop",
-        description: "Play sends the path to the server; Stop halts it and clears the view center.",
+        title: "guide.path.transport.title",
+        description: "guide.path.transport.note",
         side: "top",
       },
     ],
   },
   timelapse: {
     id: "timelapse",
-    label: "Timelapse",
-    description: "Tick rate first, then start/stop — recording stays in your viewer.",
+    label: "guide.tour.timelapse.label",
+    description: "guide.tour.timelapse.note",
     steps: [
       {
         element: "#section-advanced-server-toggle",
-        title: "Advanced tick rate",
-        description: "Expand Advanced and set the tick rate first — timelapse start uses this rate.",
+        title: "guide.timelapse.rate.title",
+        description: "guide.timelapse.rate.note",
         side: "left",
       },
       {
         element: "#section-studio-timelapse-toggle",
-        title: "Start timelapse",
-        description: "Sets spectator mode, tick rate, and pose/path on the server only. It renders no video.",
+        title: "guide.timelapse.start.title",
+        description: "guide.timelapse.start.note",
         side: "top",
       },
       {
         element: "#section-studio-timelapse-toggle",
-        title: "Stop timelapse",
-        description: "Use Timelapse → Stop in the inspector to restore the normal tick rate.",
+        title: "guide.timelapse.stop.title",
+        description: "guide.timelapse.stop.note",
         side: "top",
       },
       {
         element: "#preview-stage",
-        title: "Record externally",
-        description: "Record in the viewer/browser (studio record, OBS, MediaRecorder) while it runs.",
+        title: "guide.timelapse.record.title",
+        description: "guide.timelapse.record.note",
         side: "bottom",
       },
     ],
   },
   layout: {
     id: "layout",
-    label: "Editor layout",
-    description: "Collapse and resize rails, the timeline, and sections.",
+    label: "guide.tour.layout.label",
+    description: "guide.tour.layout.note",
     steps: [
       {
         element: "#library-rail",
-        title: "Scene library rail",
-        description: "Collapse this rail to an icon strip with its chevron, or drag its right edge to resize.",
+        title: "guide.layout.library.title",
+        description: "guide.layout.library.note",
         side: "right",
       },
       {
         element: "#resize-left-rail",
-        title: "Resize handle",
-        description: "Drag, or focus it and use the arrow keys. Sizes persist locally — never the token.",
+        title: "guide.layout.resize.title",
+        description: "guide.layout.resize.note",
         side: "right",
       },
       {
         element: "#inspector-rail",
-        title: "Inspector rail",
-        description: "Same collapse/resize on the right. Manual controls stay at the top of the rail.",
+        title: "guide.layout.inspector.title",
+        description: "guide.layout.inspector.note",
         side: "left",
       },
       {
         element: "#resize-timeline",
-        title: "Timeline resize",
-        description: "Drag the timeline top edge up or down, or focus the handle and use the arrow keys.",
+        title: "guide.layout.timeline.title",
+        description: "guide.layout.timeline.note",
         side: "bottom",
       },
       {
         element: "#section-advanced-server-toggle",
-        title: "Collapsible sections",
-        description: "Chevron headers fold sections away; Advanced and Share start folded.",
+        title: "guide.layout.sections.title",
+        description: "guide.layout.sections.note",
         side: "left",
       },
     ],

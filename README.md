@@ -17,6 +17,16 @@ https://github.com/user-attachments/assets/a24893d9-df88-4d97-b722-6e0c6b96ce25
 
 [Demo notes and both editable camera paths](docs/demo-lookout.md)
 
+## From the editor
+
+Create three keyframes, play the route, and download the take without leaving
+Studio. This walkthrough uses a local bridge to a real Horizon single-player
+world; it is not a dedicated-server compatibility test.
+
+https://github.com/user-attachments/assets/4c966025-9719-46b4-ac6c-7cf68ed9ca60
+
+The game-only output is separate from the walkthrough shown above.
+
 ## Quick start
 
 1. [Build and install the mod](docs/install.md) on a local test server.
@@ -34,6 +44,7 @@ https://github.com/user-attachments/assets/a24893d9-df88-4d97-b722-6e0c6b96ce25
 | I want to… | Use |
 |---|---|
 | Compose and repeat a camera move | Studio's scene library, inspector, and timeline |
+| Record a take from Studio | **Record preview** in a supported desktop browser; download the silent clip |
 | Watch or stream the shot | Horizon Web or the native client; capture the rendered view in OBS |
 | Save a replay for later | Horizon's client-side `studio record` to save an `.mcpr` packet replay |
 | Produce an MP4 from multiple shots | The [native production harness](docs/cinematic-harness.md#running-the-harness) and FFmpeg |

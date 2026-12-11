@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 /**
  * Optional guided tours, powered by the bundled driver.js package.
  *
@@ -32,22 +33,22 @@ export function startGuide(tourId: GuideTourId = "general"): boolean {
   const steps: DriveStep[] = guideStepsForTour(tourId, elementPresentAndVisible).map((step) => ({
     element: step.element,
     popover: {
-      title: step.title,
-      description: step.description,
+      title: t(step.title),
+      description: t(step.description),
       side: step.side ?? "bottom",
       align: step.align ?? "start",
     },
   }));
   if (steps.length === 0) return false;
   driver({
-    animate: true,
+    animate: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
     showProgress: true,
     allowClose: true,
     skipMissingElement: true,
-    nextBtnText: "Next",
-    prevBtnText: "Back",
-    doneBtnText: "Done",
-    closeBtnLabel: "Close tour",
+    nextBtnText: t("guide.next"),
+    prevBtnText: t("guide.back"),
+    doneBtnText: t("guide.done"),
+    closeBtnLabel: t("guide.close"),
     steps,
   }).drive();
   return true;
