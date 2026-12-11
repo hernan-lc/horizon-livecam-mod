@@ -197,3 +197,45 @@ test("auto shot labels retranslate across locale changes and reopen without rena
     a.scope.stop();
   }
 });
+
+test("copy a shot by value, paste with a new ID, and undo the entire edit in one step", () => {
+  const a = fixture();
+  const sequence = a.sequence;
+  try {
+    sequence.addBlank();
+    const source = sequence.selectedId.value!;
+    sequence.rename(source, "Original");
+    sequence.edit({ keyframes: keys, duration: "5500" });
+    expect(sequence.copy(source)).toBeTrue();
+    sequence.rename(source, "Changed later");
+    sequence.edit({ keyframes: secondKeys, duration: "1000" });
+    const result = sequence.paste(source);
+    expect(result).toBeString();
+    expect(result).not.toBe(source);
+    expect(sequence.selectedId.value).toBe(result);
+    expect(sequence.selected.value?.name).toBe("Original");
+    expect(sequence.keyframes.value).toEqual(keys);
+    expect(sequence.duration.value).toBe("5500");
+    sequence.undo();
+    expect(sequence.shots.value).toHaveLength(1);
+    expect(sequence.selected.value?.name).toBe("Changed later");
+    expect(sequence.keyframes.value).toEqual(secondKeys);
+  } finally { a.scope.stop(); }
+});
+
+test("drag-style direct moves replace one project snapshot and keep the selected shot", () => {
+  const a = fixture();
+  const sequence = a.sequence;
+  try {
+    for (let i = 0; i < 4; i++) sequence.addBlank();
+    const ids = sequence.shots.value.map(shot => shot.id);
+    sequence.select(ids[1]!);
+    expect(sequence.moveTo(ids[0]!, 3)).toBeTrue();
+    expect(sequence.shots.value.map(shot => shot.id)).toEqual([...ids.slice(1), ids[0]]);
+    expect(sequence.selectedId.value).toBe(ids[1]!);
+    expect(sequence.moveTo(ids[0]!, 3)).toBeFalse();
+    expect(sequence.moveTo(ids[0]!, -1)).toBeFalse();
+    sequence.undo();
+    expect(sequence.shots.value.map(shot => shot.id)).toEqual(ids);
+  } finally { a.scope.stop(); }
+});

@@ -14,6 +14,7 @@ import { PilotError } from "./useCameraPilot";
 import { useShotSequence } from "./useShotSequence";
 import { t, type MessageKey } from "../i18n";
 import { renderLocalized, StudioInputError, type LocalizedMessage, type MessageParams } from "../i18n/error";
+import { selectionAfterMove } from "../lib/timelineEditing";
 import { displayedProgress, pathMetrics, PROGRESS_POLL_WINDOW_MS, NOMINAL_TPS } from "../lib/pathTimeline";
 import { LivecamApi, type ApiResult, type PlayerJson, type StatusJson } from "../lib/api";
 import * as L from "../lib/panelLogic";
@@ -632,6 +633,30 @@ export function useCockpit() {
     }));
   }
 
+  const copiedKey = ref<Keyframe>();
+  const canPasteKey = computed(() => Boolean(copiedKey.value) && !sequence.editingLocked.value &&
+    keyframes.value.length < L.MAX_PATH_POINTS);
+
+  function copyKeyframe(index: number): boolean {
+    const keyframe = keyframes.value[index];
+    if (!keyframe || sequence.editingLocked.value) return false;
+    copiedKey.value = { ...keyframe };
+    notify("timeline.copied");
+    return true;
+  }
+
+  function pasteKeyframe(afterIndex?: number): number | null {
+    if (!canPasteKey.value || !copiedKey.value) return null;
+    const insertion = afterIndex !== undefined && afterIndex >= 0 && afterIndex < keyframes.value.length
+      ? afterIndex + 1 : keyframes.value.length;
+    const next = [...keyframes.value];
+    next.splice(insertion, 0, { ...copiedKey.value });
+    if (!sequence.edit({ keyframes: next, duration: pathDuration.value })) return null;
+    loadKeyframeAt(insertion);
+    notify("timeline.pasted", { position: insertion + 1 });
+    return insertion;
+  }
+
   function duplicateSelectedKeyframe(): void {
     const index = effectiveSelectedKeyframeIndex.value;
     const keyframe = keyframes.value[index];
@@ -646,14 +671,15 @@ export function useCockpit() {
     notify("timeline.added", { number: index + 2 });
   }
 
-  function moveKeyframe(index: number, delta: number): void {
+  function moveKeyframe(index: number, delta: number): boolean {
     const target = index + delta;
+    if (!Number.isInteger(target) || !Number.isInteger(index) || target === index || index < 0 ||
+      index >= keyframes.value.length || target < 0 || target >= keyframes.value.length) return false;
     const next = L.moveItem<Keyframe>(keyframes.value, index, delta);
-    if (!sequence.edit({ keyframes: next, duration: pathDuration.value })) return;
-    if (target >= 0 && target < keyframes.value.length) {
-      if (selectedKeyframeIndex.value === index) selectedKeyframeIndex.value = target;
-      else if (selectedKeyframeIndex.value === target) selectedKeyframeIndex.value = index;
-    }
+    if (!sequence.edit({ keyframes: next, duration: pathDuration.value })) return false;
+    selectedKeyframeIndex.value = selectionAfterMove(selectedKeyframeIndex.value, index, target);
+    notify("timeline.moved", { position: target + 1 });
+    return true;
   }
 
   function deleteKeyframe(index: number): void {
@@ -935,6 +961,9 @@ export function useCockpit() {
     selectKeyframe,
     moveKeyframe,
     duplicateSelectedKeyframe,
+    copyKeyframe,
+    pasteKeyframe,
+    canPasteKey,
     deleteKeyframe,
     addCurrentPoseAsKeyframe,
     sendPath,

@@ -45,6 +45,7 @@ export function useShotSequence(io: SequenceDependencies) {
   const blockedSave = ref(initial.recovery || io.isPersistent === false);
   const storageIssue = ref(blockedSave.value);
   const history = shallowRef<readonly StudioProject[]>([]);
+  const copiedShot = shallowRef<ShotSource>();
   const active = shallowRef<SequencePlaybackShot>();
   const running = ref(false);
   const stopping = ref(false);
@@ -139,11 +140,43 @@ export function useShotSequence(io: SequenceDependencies) {
     return true;
   }
 
-  function move(id: string, direction: -1 | 1): void {
-    if (editingLocked.value) return;
+  function moveTo(id: string, target: number): boolean {
+    if (editingLocked.value || !Number.isInteger(target)) return false;
     const index = shots.value.findIndex(shot => shot.id === id);
-    if (index < 0 || index + direction < 0 || index + direction >= shots.value.length) return;
-    setProject({ ...project.value, shots: moveItem(project.value.shots, index, direction) }, true);
+    if (index < 0 || target === index || target < 0 || target >= shots.value.length) return false;
+    setProject({ ...project.value, shots: moveItem(project.value.shots, index, target - index) }, true);
+    io.notify("sequence.moved", { position: target + 1 });
+    return true;
+  }
+
+  function move(id: string, direction: -1 | 1): void {
+    const index = shots.value.findIndex(shot => shot.id === id);
+    if (index >= 0) moveTo(id, index + direction);
+  }
+
+  function copy(id: string): boolean {
+    if (editingLocked.value) return false;
+    const shot = project.value.shots.find(shot => shot.id === id);
+    if (!shot) return false;
+    copiedShot.value = { name: shot.name, autoNumber: shot.autoNumber, ...shotDraft(shot) };
+    io.notify("sequence.copied");
+    return true;
+  }
+
+  function paste(afterId?: string): string | null {
+    const snapshot = copiedShot.value;
+    if (!snapshot || editingLocked.value || shots.value.length >= MAX_STUDIO_SHOTS) return null;
+    const index = shots.value.findIndex(shot => shot.id === afterId);
+    const insertion = index >= 0 ? index + 1 : shots.value.length;
+    const base = snapshot.autoNumber === undefined
+      ? blankShot(snapshot.name, makeId()) : newBlankShot();
+    const shot = { ...base, ...shotDraft(snapshot) };
+    const next = [...project.value.shots];
+    next.splice(insertion, 0, shot);
+    setProject({ ...project.value, shots: next, selectedId: shot.id }, true);
+    io.onSelection();
+    io.notify("sequence.pasted");
+    return shot.id;
   }
 
   function remove(id: string): void {
@@ -279,7 +312,8 @@ export function useShotSequence(io: SequenceDependencies) {
   return {
     projectId, shots, selectedId, selected, label, running, stopping, current: active, editingLocked,
     canUndo, storageIssue, canPlay: computed(() => canStartAt()), canStartAt, preflight,
-    addBlank, edit, rename, select, undo, importBackups, move, remove, download, play, stop,
+    addBlank, edit, rename, select, undo, importBackups, move, moveTo, remove, download, play, stop,
+    copy, paste, canPaste: computed(() => Boolean(copiedShot.value) && !editingLocked.value && shots.value.length < MAX_STUDIO_SHOTS),
     keyframes: computed(() => selected.value?.keyframes ?? []),
     duration: computed(() => selected.value?.duration ?? DEFAULT_SHOT_DURATION_MS),
   };

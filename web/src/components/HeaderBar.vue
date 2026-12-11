@@ -44,7 +44,7 @@ function connect(): void {
         <MinecraftPresets />
         <IconButton id="help-open" icon="help" size="sm" variant="ghost" :aria-label="t('workspace.help')" :title="t('workspace.help')" @click="cockpit.openHelp" />
         <IconButton icon="book" size="sm" variant="ghost" :aria-label="t('workspace.guide')" :title="t('workspace.guide')" @click="startEditorGuide" />
-        <IconButton id="workspace-export" icon="download" :label="t('workspace.json')" size="sm" :aria-label="t('workspace.json')" @click="exportOpen = true" />
+        <IconButton id="workspace-export" icon="download" :label="t('workspace.backups')" size="sm" :aria-label="t('workspace.backups')" @click="exportOpen = true" />
       </div>
     </div>
     <WorkspaceDialog v-model="connectionOpen" :title="t('workspace.connectionTitle')" title-id="connection-title">
@@ -59,7 +59,7 @@ function connect(): void {
         <button type="submit" class="workspace-button workspace-button-primary">{{ t('workspace.connect') }}</button>
       </form>
     </WorkspaceDialog>
-    <WorkspaceDialog v-model="exportOpen" :title="t('workspace.json')" title-id="project-json-title">
+    <WorkspaceDialog v-model="exportOpen" :title="t('workspace.backups')" title-id="project-json-title">
       <ExportPanel />
     </WorkspaceDialog>
   </header>
