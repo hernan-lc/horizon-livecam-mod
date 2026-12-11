@@ -40,7 +40,7 @@ onScopeDispose(pause);
     <p class="text-xs text-zinc-400">{{ t('lava.simulation') }}</p>
     <div class="lava-step-tabs" aria-labelledby="lava-current-title">
       <button v-for="(entry, i) in LAVA_GUIDE_STEPS" :key="entry.scene" type="button" class="workspace-button"
-        :data-lava-step="i" :aria-current="step === i ? 'step' : undefined" :title="t(entry.title)" @click="go(i)">
+        :data-lava-step="i" :aria-current="step === i ? 'step' : undefined" :aria-label="t(entry.title)" :title="t(entry.title)" @click="go(i)">
         <span class="lava-step-number">{{ i + 1 }}</span><span class="lava-step-name">{{ t(entry.title) }}</span>
       </button>
     </div>

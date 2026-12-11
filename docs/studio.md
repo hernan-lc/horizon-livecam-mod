@@ -38,7 +38,7 @@ spectator mode. A normal teleport doesn't change game mode.
    pair of adjacent keys the same amount of time.
 5. To keep editing, switch to another shot in the timeline. Changes are
    saved locally. Use **Backups** to import or save a portable copy. Raw
-   JSON lives under **Legacy JSON** for older tooling.
+   JSON lives under **Advanced: scouting JSON** for older tooling.
 
 Backups contain project data, not video or tokens. The legacy single-shot
 format can contain optional non-secret viewer settings. Keep credentials
@@ -74,6 +74,18 @@ can point out the controls in place.
 
 A failed or interrupted shot stops sequence playback. Studio checks the
 server's confirmed endpoint before continuing.
+
+## Play the lava lake tutorial
+
+Open **Help → Lava lake → Nether portal**. The visual guide shows the
+tools, water turning lava sources into obsidian, the ten-block frame,
+and the expected result after ignition. It runs without a connected
+game and does not send commands. Its stone diagram is a reconstruction,
+not a recorded player input stream.
+
+A real player can perform the same moves in a game client independently
+of Studio's camera. The current Studio operator permissions do not give
+the camera buttons the ability to use a bucket or place blocks.
 
 ## Record and watch the sequence
 
