@@ -140,10 +140,11 @@ pub fn is_authorized(headers: &[(String, String)], token: &str) -> bool {
 /// `<a download>` at a `blob:` object URL; a download activation is
 /// not a CSP-gated fetch/navigation, and the panel cannot be framed
 /// for Firefox's in-frame `frame-src` download quirk to apply, so it
-/// needs no `blob:` allowance (`blob:` stays only in `img-src`).
+/// needs no `blob:` allowance. `media-src blob:` allows only playback
+/// of local recorded takes through their object URLs, not remote video.
 pub const PANEL_X_FRAME_OPTIONS: &str = "DENY";
 pub const PANEL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; \
-    script-src 'self'; style-src 'self'; img-src 'self' blob:; font-src 'self'; \
+    script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src blob:; font-src 'self'; \
     connect-src 'self'; frame-src http: https:; child-src http: https:; worker-src 'none'; \
     object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -1503,7 +1504,14 @@ mod tests {
         // another source Chrome ignores it and warns). The export
         // download clicks a top-level `<a download>` at a `blob:` URL,
         // which no fetch directive gates, so no `blob:` allowance is
-        // added to `default-src`/`frame-src`; `blob:` stays in `img-src`.
+        // added to `default-src`/`frame-src`. Take playback only allows local
+        // object URLs, not remote video or any network fetch.
+        assert_eq!(
+            csp.split(';')
+                .map(str::trim)
+                .find(|rule| rule.starts_with("media-src ")),
+            Some("media-src blob:")
+        );
         assert!(csp.contains("default-src 'none';"), "{csp}");
         assert!(!csp.contains("default-src 'none' blob:"), "{csp}");
         assert!(csp.contains("frame-src http: https:;"), "{csp}");
