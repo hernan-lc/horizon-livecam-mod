@@ -474,6 +474,29 @@ try {
     await authoring.getByText("Server online", { exact: true }).waitFor();
   }
   await authoring.goto(baseUrl);
+
+  // Live locale changes update fallback labels, while a custom name survives.
+  await authoring.locator("#timeline-new-shot").click();
+  const dynamicShot = authoring.locator("#timeline-shot-name");
+  const autoId = await shotButtons.first().getAttribute("data-shot-id");
+  assert.equal(await dynamicShot.inputValue(), "Shot 1");
+  await authoring.locator("#path-add-current").click();
+  await keyButtons.first().click();
+  await authoring.locator("#studio-language").selectOption("es");
+  assert.equal(await dynamicShot.inputValue(), "Toma 1");
+  assert.equal(await shotButtons.first().getAttribute("data-shot-id"), autoId);
+  await authoring.locator("#sticky-status-text").getByText("Clave 1 seleccionada: Clave 1.", {exact: true}).waitFor();
+  await dynamicShot.fill("Valley custom");
+  await dynamicShot.press("Enter");
+  await authoring.reload();
+  await authoring.locator("html[lang=es]").waitFor();
+  assert.equal(await dynamicShot.inputValue(), "Valley custom");
+  await authoring.locator("#studio-language").selectOption("en");
+  assert.equal(await dynamicShot.inputValue(), "Valley custom");
+  await authoring.getByRole("button", { name: "Shots", exact: true }).click();
+  await authoring.getByRole("button", { name: "Remove shot", exact: true }).click();
+  await authoring.keyboard.press("Escape");
+
   await connectAuthoring();
   assert.equal(await keyButtons.count(), 0);
   for (const [title, x, seconds] of [["Ridge", 100, 3], ["Valley", 200, 4]] as const) {
@@ -620,11 +643,19 @@ try {
   await noPageOverflow(page);
   await page.getByRole("button", { name: "Ayuda", exact: true }).click();
   await page.getByRole("dialog", { name: "Ayuda", exact: true }).waitFor();
+  const helpRelayInput = page.locator("#help-relay-url");
+  const relay = await helpRelayInput.inputValue();
+  await helpRelayInput.fill("https://relay.invalid/");
+  await page.locator("#help-url-error").getByText("Introduce una URL del relay que empiece por ws:// o wss://.", {exact: true}).waitFor();
+  assert.equal(await page.locator("#help-generated-url").getAttribute("aria-describedby"), "help-url-error");
+  await helpRelayInput.fill(relay);
+  await page.locator("#help-url-error").waitFor({state: "hidden"});
   await page.getByRole("button", { name: "Expandir Verificación de imagen de Minecraft", exact: true }).click();
   await page.getByText("Minecraft visible en el visor externo", { exact: true }).waitFor();
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Guía del editor", exact: true }).click();
   await page.locator(".driver-popover").getByText("Vista previa", { exact: true }).waitFor();
+  await page.locator(".driver-popover").getByText(/^Paso 1 de [0-9]+$/).waitFor();
   await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 1512, height: 900 });
   await page.locator('[data-viewport-mode="wide"]').waitFor();
