@@ -115,6 +115,12 @@ export function useTimelineDrag({ locked, items, surface, commit }: DragOptions)
 
   const up = (event: PointerEvent) => finish(event, true);
   const cancel = (event?: PointerEvent) => finish(event);
+  function lostCapture(event: PointerEvent): void {
+    // Touch initially captures on the hit-tested inner span. Transferring
+    // capture to its button emits an expected, bubbling lost event on
+    // that span. Only cancellation of the button's own capture ends drag.
+    if (event.target === event.currentTarget) finish(event);
+  }
   const blur = () => finish();
   const hidden = () => { if (document.hidden) finish(); };
   const escape = (event: KeyboardEvent) => {
@@ -148,5 +154,5 @@ export function useTimelineDrag({ locked, items, surface, commit }: DragOptions)
     clearTimeout(clearClick);
   });
 
-  return { state: readonly(state), start, cancel, allowClick };
+  return { state: readonly(state), start, cancel, lostCapture, allowClick };
 }

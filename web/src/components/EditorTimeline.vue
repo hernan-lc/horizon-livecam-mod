@@ -143,7 +143,7 @@ function moveKey(from: number, to: number, focus: boolean): boolean {
   return true;
 }
 
-const { state: drag, start: startDrag, cancel: cancelDrag, allowClick } = useTimelineDrag({
+const { state: drag, start: startDrag, cancel: cancelDrag, lostCapture, allowClick } = useTimelineDrag({
   locked: () => editingLocked.value,
   items,
   surface: lane => lane === "shots" ? shotStrip.value : strip.value,
@@ -264,7 +264,7 @@ function onLaneKey(event: KeyboardEvent, lane: TimelineLane, index: number): voi
               :disabled="editingLocked" :title="shot.name"
               :class="{ 'timeline-edit-cue': editCue?.lane === 'shots' && editCue.id === shot.id }"
               aria-keyshortcuts="Control+C Meta+C Control+V Meta+V Alt+ArrowLeft Alt+ArrowRight"
-              @pointerdown="startDrag($event, 'shots', index)" @lostpointercapture="cancelDrag"
+              @pointerdown="startDrag($event, 'shots', index)" @lostpointercapture="lostCapture"
               @click="clickShot($event, shot.id)" @keydown="onLaneKey($event, 'shots', index)">
               <span class="text-zinc-400 tabular-nums">{{ index + 1 }}.</span><span class="truncate">{{ shot.name }}</span>
             </button>
@@ -305,7 +305,7 @@ function onLaneKey(event: KeyboardEvent, lane: TimelineLane, index: number): voi
                   :aria-current="!liveShot && index === selected ? 'true' : undefined"
                   :title="`${labelKeyframe(keyframe, index, t)} · ${shownDuration === null ? t('timeline.invalid') : timecode(keyFraction(index, count) * shownDuration)}`"
                   aria-keyshortcuts="Control+C Meta+C Control+V Meta+V Alt+ArrowLeft Alt+ArrowRight"
-                  @pointerdown="startDrag($event, 'keys', index)" @lostpointercapture="cancelDrag"
+                  @pointerdown="startDrag($event, 'keys', index)" @lostpointercapture="lostCapture"
                   @click="clickKey($event, index)"
                   @keydown="onLaneKey($event, 'keys', index)"
                 >
