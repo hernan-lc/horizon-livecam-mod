@@ -63,7 +63,7 @@ export const es = {
   "sequence.finished": "Secuencia terminada.",
   "sequence.stopped": "Secuencia detenida.",
   "sequence.failed": "No se pudo confirmar la reproducción. Comprueba el estado antes de reintentar.",
-  "sequence.busy": "Detén el recorrido activo antes de reproducir la secuencia.",
+  "sequence.busy": "Detén el recorrido o timelapse antes de reproducir la secuencia.",
   "sequence.camera": "Conecta al jugador de cámara antes de reproducir.",
   "sequence.interrupted": "La toma no llegó a su destino. No se inició la siguiente.",
   "sequence.stalled": "La cámara dejó de avanzar. No se inició la siguiente.",

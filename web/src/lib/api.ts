@@ -38,6 +38,7 @@ export interface StatusJson {
   last_error?: string | null;
   listener?: { bind?: string; enabled?: boolean };
   camera_player?: string;
+  timelapse_player?: string | null;
   current_tick_rate?: number;
   [key: string]: unknown;
 }

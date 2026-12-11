@@ -29,7 +29,7 @@ function atPosition(point: Point, actual?: [number, number, number]): boolean {
 
 export function inspectSequenceStatus(status: StatusJson | null, playerOverride: string): { player: string } | { issue: SequenceIssue } {
   if (!status?.server_active) return { issue: "failed" };
-  if (status.active_path) return { issue: "busy" };
+  if (status.active_path || status.timelapse_player) return { issue: "busy" };
   const player = playerOverride.trim() || status.camera_player;
   return player && status.players?.some(value => value.name === player) ? { player } : { issue: "camera" };
 }
@@ -81,7 +81,7 @@ export const moveShot = (shots: readonly Shot[], index: number, offset: -1 | 1) 
 export function shotStatus(status: StatusJson, expected: {
   player: string; finalPoint: Point; startedTick?: number; wasActive: boolean; previousError?: string | null;
 }): ShotCheck {
-  if (!status.server_active) return "interrupted";
+  if (!status.server_active || status.timelapse_player) return "interrupted";
   const path = status.active_path;
   if (path) {
     if (path.player !== expected.player || (

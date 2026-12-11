@@ -61,7 +61,7 @@ export const en = {
   "sequence.finished": "Sequence finished.",
   "sequence.stopped": "Sequence stopped.",
   "sequence.failed": "Could not confirm playback with the server. Check its status before retrying.",
-  "sequence.busy": "Stop the active camera path before playing the sequence.",
+  "sequence.busy": "Stop the active camera path or timelapse before playing the sequence.",
   "sequence.camera": "Connect the camera player before playing.",
   "sequence.interrupted": "The shot did not reach its endpoint. The next shot was not started.",
   "sequence.stalled": "The camera stopped progressing. The next shot was not started.",

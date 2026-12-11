@@ -520,7 +520,7 @@ try {
     // A fixed timelapse can own the camera without an active path.
     activeTimelapse = true;
     await authoring.locator("#take-record").click();
-    await authoring.getByText("Stop the active camera path before playing the sequence.", { exact: true }).waitFor();
+    await authoring.getByText("Stop the active camera path or timelapse before playing the sequence.", { exact: true }).waitFor();
     assert(await authoring.locator("#take-sequence").isDisabled());
     await authoring.keyboard.press("Escape");
     activeTimelapse = false;
