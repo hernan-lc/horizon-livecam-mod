@@ -708,6 +708,25 @@ try {
     await noPageOverflow(mobile);
     await capture(mobile, "livecam-editing-mobile.png", true);
 
+    // Send genuine touch input through Chromium rather than synthetic DOM
+    // events. Confirm the horizontal gesture reorders and leaves scroll APIs
+    // free for vertical page gestures and edge-autoscrolling.
+    await mobileKeys.last().scrollIntoViewIfNeeded();
+    const keyLane = mobile.locator(".timeline-scroll");
+    await keyLane.evaluate(el => { el.scrollLeft = 0; });
+    const touch = await mobile.context().newCDPSession(mobile);
+    const start = await middle(mobileKeys.first());
+    const edge = await keyLane.boundingBox();
+    assert(edge);
+    const finish = { x: edge.x + edge.width - 8, y: start.y };
+    await touch.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [start] });
+    for (let i = 1; i <= 6; i++) {
+      await touch.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ y: start.y, x: start.x + (finish.x - start.x) * i / 6 }] });
+    }
+    await mobile.locator("#keyframes-list li:last-child[data-drop-target=after]").waitFor({timeout: 4000});
+    await touch.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    assert.match(await mobileKeys.last().getAttribute("aria-label") ?? "", /Two/);
+    await touch.detach();
   } finally { await mobile.close(); }
 
   // Recovery is separate from same-session demo: refresh proves autosave.
