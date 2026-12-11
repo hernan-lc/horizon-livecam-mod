@@ -36,13 +36,13 @@ spectator mode. A normal teleport doesn't change game mode.
    the external viewer and the timeline's progress. Duration is
    nominal at 20 ticks per second, and the server gives every
    pair of adjacent keys the same amount of time.
-5. Open **Project JSON** to generate, copy, or download the current
-   path. To import a [demo path](demo-lookout.md), choose its JSON file
-   or paste the contents, then select **Import scout JSON**. Save a copy
-   before confirming the replacement of existing keys and bookmarks.
+5. To keep editing, switch to another shot in the timeline. Changes are
+   saved locally. Use **Backups** to import or save a portable copy. Raw
+   JSON lives under **Legacy JSON** for older tooling.
 
-Project JSON contains camera data, duration, and optional non-secret viewer
-settings, but no video or token. Keep credentials out of viewer URLs.
+Backups contain project data, not video or tokens. The legacy single-shot
+format can contain optional non-secret viewer settings. Keep credentials
+out of viewer URLs.
 
 Studio follows the browser language when supported; use the header picker
 to switch between English and Spanish. Select a key and use the arrow keys
@@ -60,10 +60,17 @@ can point out the controls in place.
 2. Add the next shot from the same timeline. Select any shot to continue
    editing its keys and duration in place, or undo a change. Studio saves
    the project locally in this browser.
-3. Use **Shots** to reorder or remove shots, play the sequence, or save a
-   backup. The file picker is only for bringing in other projects. For
-   example, the [lookout demo](demo-lookout.md) provides two old-format
-   project files; it is not required to author a sequence.
+3. Drag the shot chips or keyframes to reorder them. The destination
+   highlights before you release. A keyframe snaps to an order slot,
+   so total duration stays the same and keys are still evenly spaced.
+4. Use the copy and paste buttons to reuse a shot or keyframe. You can
+   copy a keyframe in one shot, select another shot, and paste it there.
+   The focused timeline also accepts Ctrl/Cmd+C and Ctrl/Cmd+V. Text
+   fields keep their normal clipboard behavior. Use the move buttons
+   instead of dragging when preferred.
+5. Use **Shots** to play the sequence or remove an unwanted shot. Undo
+   reverses a drop or paste as a single edit. File import is optional;
+   the [lookout demo](demo-lookout.md) includes older files to try.
 
 A failed or interrupted shot stops sequence playback. Studio checks the
 server's confirmed endpoint before continuing.
