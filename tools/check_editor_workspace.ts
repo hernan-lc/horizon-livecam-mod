@@ -613,6 +613,15 @@ try {
   };
   async function startTimelineDrag(selector: string) {
     const row = authoring.locator(selector);
+    await row.first().scrollIntoViewIfNeeded();
+    await row.last().scrollIntoViewIfNeeded();
+    // A previous undo can still be animating the shot chips. Wait for every
+    // displayed lane item to settle before using raw mouse coordinates.
+    await row.evaluateAll(async buttons => {
+      await Promise.allSettled(buttons.flatMap(button => button.closest("li")?.getAnimations({ subtree: true }) ?? [])
+        .filter(animation => animation.effect?.getComputedTiming().iterations !== Infinity)
+        .map(animation => animation.finished));
+    });
     const start = await middle(row.first());
     const end = await middle(row.last());
     await authoring.mouse.move(start.x, start.y);
