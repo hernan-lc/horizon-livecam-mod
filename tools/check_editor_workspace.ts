@@ -27,6 +27,7 @@ let sequenceEndpoint: [number, number, number] | undefined;
 let sequenceRotation: [number, number] | undefined;
 let cutTimer: ReturnType<typeof setTimeout> | undefined;
 let requestedTick = 0;
+let activeTimelapse = false;
 let failNextShot = false;
 let rejectedShot = false;
 let pilotPose = {x: 100, y: 82, z: -152, yaw: 0, pitch: 0};
@@ -46,6 +47,7 @@ const actors = [
 const status = () => ({
   ok: true, server_active: true, tick: 420, current_tick_rate: 80, camera_player: "Camera",
   players: sequenceEndpoint ? [{ ...actors[0], position: sequenceEndpoint, rotation: sequenceRotation ?? actors[0]!.rotation }, actors[1]] : actors,
+  timelapse_player: activeTimelapse ? "Camera" : null,
   active_path: active ? { player: "Camera", elapsed_ticks: 72, duration_ticks: 160, progress: 0.45, ...(sequenceFixture ? {started_tick: requestedTick} : {}) } : null,
 });
 let viewerRequests = 0;
@@ -515,6 +517,13 @@ try {
     const captures: string[] = [];
     authoring.on("download", download => captures.push(download.suggestedFilename()));
     const beforeRecord = commands.length;
+    // A fixed timelapse can own the camera without an active path.
+    activeTimelapse = true;
+    await authoring.locator("#take-record").click();
+    await authoring.getByText("Stop the active camera path before playing the sequence.", { exact: true }).waitFor();
+    assert(await authoring.locator("#take-sequence").isDisabled());
+    await authoring.keyboard.press("Escape");
+    activeTimelapse = false;
     await authoring.locator("#take-record").click();
     await authoring.locator("#take-sequence").click();
     await authoring.locator(".take-indicator").waitFor();

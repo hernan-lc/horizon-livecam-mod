@@ -962,6 +962,10 @@ fn dispatch_inner(request: &HttpRequest, route_path: &str, config: &LivecamConfi
                     "current_tick_rate".to_owned(),
                     json!(state::SHARED.current_tick_rate.load(Ordering::SeqCst)),
                 );
+                obj.insert(
+                    "timelapse_player".to_owned(),
+                    json!(state::timelapse_owner()),
+                );
             }
             Response::json(200, value)
         }

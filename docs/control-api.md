@@ -111,12 +111,14 @@ Snapshot refreshed at every server-tick end:
   "last_error": null,
   "listener": { "bind": "127.0.0.1:8765", "enabled": true },
   "camera_player": "CameraBot",
+  "timelapse_player": null,
   "current_tick_rate": 20
 }
 ```
 
-`active_path` is `null` when no path is running. `last_error` is the most
-recent execution/bind error, or `null`.
+`active_path` is `null` when no path is running. `timelapse_player` is
+the active timelapse owner, or `null`. `last_error` is the most recent
+execution/bind error, or `null`.
 
 ## GET /v1/players
 
