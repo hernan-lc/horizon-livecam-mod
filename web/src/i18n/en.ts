@@ -96,6 +96,7 @@ export const en = {
   "record.savedTakes": "Local recordings",
   "record.noTakes": "No recordings yet.",
   "record.review": "Review the original capture",
+  "record.reviewFailed": "The browser could not play this capture.",
   "record.openShot": "Open incomplete shot",
   "record.shotCount": "{done} of {total} shots completed",
   "record.discard": "Remove take",

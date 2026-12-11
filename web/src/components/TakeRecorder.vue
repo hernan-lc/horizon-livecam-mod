@@ -18,6 +18,7 @@ const takes = shallowRef<RecordedTake[]>([]);
 const selectedId = ref("");
 const selectedTake = computed(() => takes.value.find(take => take.id === selectedId.value) ?? takes.value[0]);
 const clipUrl = ref("");
+const reviewUnavailable = ref(false);
 const working = ref(false);
 const checking = ref(false);
 const preflight = ref<CaptureIssue | null>(null);
@@ -47,6 +48,7 @@ async function updateTakeList(): Promise<void> {
     const saved = await readTakes(sequence.projectId);
     if (disposed || run !== readGeneration) return;
     takes.value = retainedTakes([...saved, ...takes.value]);
+    if (!takes.value.some(take => take.id === selectedId.value)) selectedId.value = takes.value[0]?.id ?? "";
   } catch {
     if (!disposed && run === readGeneration) storageWarning.value = true;
   }
@@ -54,6 +56,7 @@ async function updateTakeList(): Promise<void> {
 
 watch([selectedTake, galleryOpen], ([take, visible]) => {
   if (clipUrl.value) URL.revokeObjectURL(clipUrl.value);
+  reviewUnavailable.value = false;
   clipUrl.value = take && visible ? URL.createObjectURL(take.blob) : "";
 });
 watch(open, (isOpen) => { if (isOpen && stageReady.value) void checkSequence(); });
@@ -188,7 +191,7 @@ async function discard(): Promise<void> {
   catch { storageWarning.value = true; return; }
   ++readGeneration;
   takes.value = takes.value.filter(row => row.id !== take.id);
-  selectedId.value = "";
+  selectedId.value = takes.value[0]?.id ?? "";
 }
 
 function label(take: RecordedTake): string {
@@ -260,7 +263,8 @@ function openIncompleteShot(): void {
     </label>
     <p v-if="!takes.length" class="text-sm text-zinc-300">{{ t("record.noTakes") }}</p>
     <video v-if="clipUrl" id="take-review" class="w-full max-h-[50vh] bg-black" :src="clipUrl" controls playsinline
-      preload="metadata" :aria-label="t('record.review')" />
+      preload="metadata" :aria-label="t('record.review')" @error="reviewUnavailable = true" />
+    <p v-if="reviewUnavailable" class="mt-2 text-sm text-amber-300" role="status">{{ t("record.reviewFailed") }}</p>
     <p v-if="selectedTake?.mode === 'sequence'" class="mt-2 text-sm text-zinc-300">
       {{ t("record.shotCount", { done: selectedTake.completed, total: selectedTake.total }) }}
     </p>

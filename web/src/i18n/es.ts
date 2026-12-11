@@ -98,6 +98,7 @@ export const es = {
   "record.savedTakes": "Grabaciones locales",
   "record.noTakes": "Todavía no hay grabaciones.",
   "record.review": "Reproducir la grabación original",
+  "record.reviewFailed": "El navegador no pudo reproducir esta grabación.",
   "record.openShot": "Abrir toma incompleta",
   "record.shotCount": "Tomas completas: {done} de {total}",
   "record.discard": "Eliminar toma",
