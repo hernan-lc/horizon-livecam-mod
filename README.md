@@ -6,7 +6,7 @@ spectator account. An external Horizon client renders the world; the
 server mod moves the camera but doesn't record or encode video.
 
 [Install](docs/install.md) · [Make your first shot](docs/studio.md) ·
-[Fly the camera](docs/studio.md#fly-the-camera) · [Record a cinematic](docs/cinematic-production.md) · [HTTP API](docs/control-api.md)
+[Fly the camera](docs/studio.md#fly-the-camera) · [Record a sequence](docs/studio.md#record-and-watch-the-sequence) · [HTTP API](docs/control-api.md)
 
 ## Demo: The Lookout
 
@@ -42,8 +42,9 @@ https://github.com/user-attachments/assets/9db010f8-23ca-4de7-9f76-9d6bb8aa367c
 3. Use **Connect viewer** for a Horizon Web preview, or keep the native
    Horizon client open beside Studio.
 4. Load a player pose or enter one in the inspector, then add a key.
-   Add a second key, set the duration, and press **Play camera path**. Use **Project
-   JSON** to save the path for another session.
+   Add a second key and set the duration. Use **New shot** to keep editing
+   on the same timeline; the project autosaves in this browser. Export a
+   backup only when you need to move the project.
 
 ## From camera path to video
 
@@ -53,11 +54,11 @@ https://github.com/user-attachments/assets/9db010f8-23ca-4de7-9f76-9d6bb8aa367c
 | Compose and repeat a camera move | Studio's scene library, inspector, and timeline |
 | Give a local agent camera-only access | [Scoped camera control](docs/camera-agent.md) |
 | Set time, weather or spectator mode | [Optional Minecraft operator controls](docs/minecraft-controls.md) |
-| Record a take from Studio | **Record preview** in a supported desktop browser; download the silent clip |
+| Record and review a sequence | **Record sequence** in desktop Chrome, then open **Saved takes** inside Studio |
 | Pilot the configured spectator from a local agent | [Scoped camera token and JSON CLI](docs/camera-agent.md) |
 | Watch or stream the shot | Horizon Web or the native client; capture the rendered view in OBS |
 | Save a replay for later | Horizon's client-side `studio record` to save an `.mcpr` packet replay |
-| Produce an MP4 from multiple shots | The [native production harness](docs/cinematic-harness.md#running-the-harness) and FFmpeg |
+| Produce a quality-controlled MP4 | The [native production harness](docs/cinematic-harness.md#running-the-harness) and FFmpeg, currently outside Studio |
 
 ## Limitations
 

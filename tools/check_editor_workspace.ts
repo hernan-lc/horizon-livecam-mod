@@ -24,8 +24,11 @@ let active = false;
 let denyConnection = false;
 let sequenceFixture = false;
 let sequenceEndpoint: [number, number, number] | undefined;
+let sequenceRotation: [number, number] | undefined;
 let cutTimer: ReturnType<typeof setTimeout> | undefined;
 let requestedTick = 0;
+let failNextShot = false;
+let rejectedShot = false;
 let pilotPose = {x: 100, y: 82, z: -152, yaw: 0, pitch: 0};
 let pilotWrites: Array<typeof pilotPose> = [];
 let pilotActiveWrites = 0;
@@ -42,7 +45,7 @@ const actors = [
 ];
 const status = () => ({
   ok: true, server_active: true, tick: 420, current_tick_rate: 80, camera_player: "Camera",
-  players: sequenceEndpoint ? [{ ...actors[0], position: sequenceEndpoint }, actors[1]] : actors,
+  players: sequenceEndpoint ? [{ ...actors[0], position: sequenceEndpoint, rotation: sequenceRotation ?? actors[0]!.rotation }, actors[1]] : actors,
   active_path: active ? { player: "Camera", elapsed_ticks: 72, duration_ticks: 160, progress: 0.45, ...(sequenceFixture ? {started_tick: requestedTick} : {}) } : null,
 });
 let viewerRequests = 0;
@@ -53,8 +56,9 @@ const viewer = Bun.serve({
     viewerRequests++;
     return new Response(`<!doctype html><html lang="en"><head><title>Viewer fixture</title><style>
       html,body{margin:0;background:#11141a;color:#fff;font:12px system-ui;height:100%}
+      @keyframes fixture-motion{to{transform:translateX(120px)}} b{position:absolute;top:20px;left:12px;width:12px;height:12px;border-radius:50%;background:#68a4fa;animation:fixture-motion 2s infinite alternate linear}
       img{width:100%;height:100%;object-fit:contain;display:block}strong{position:absolute;bottom:12px;left:14px;background:#14171d;padding:5px 8px;border:1px solid #48505a;border-radius:4px;letter-spacing:.06em}
-      </style></head><body>${image ? '<img src="/still" alt="Static Horizon sample scene">' : ''}<strong>VIEWER FIXTURE · NOT LIVE</strong></body></html>`,
+      </style></head><body>${image ? '<img src="/still" alt="Static Horizon sample scene">' : ''}<b aria-hidden="true"></b><strong>VIEWER FIXTURE · NOT LIVE</strong></body></html>`,
       { headers: { "Content-Type": "text/html; charset=utf-8" } });
   },
 });
@@ -105,11 +109,24 @@ const server = Bun.serve({
     if (req.method === "POST" && route.startsWith("/v1/")) {
       const body = await req.json();
       commands.push({ route, authorization: req.headers.get("Authorization"), body });
+      if (route === "/v1/camera/teleport" && sequenceFixture) {
+        sequenceEndpoint = [body.x, body.y, body.z];
+        sequenceRotation = [body.yaw, body.pitch];
+        return Response.json({ ok: true, player: "Camera", position: sequenceEndpoint, rotation: [body.yaw, body.pitch] });
+      }
       if (route === "/v1/camera/path") {
+        if (failNextShot && !rejectedShot && body.points[0][0] === 200) {
+          rejectedShot = true;
+          return Response.json({ error: "Shot rejected by test fixture" }, { status: 409 });
+        }
         active = true;
         if (sequenceFixture) {
-          const point = body.points.at(-1).slice(0, 3) as [number, number, number];
-          cutTimer = setTimeout(() => { active = false; sequenceEndpoint = point; }, CUT_FIXTURE_MS);
+          const last = body.points.at(-1);
+          cutTimer = setTimeout(() => {
+            active = false;
+            sequenceEndpoint = last.slice(0, 3) as [number, number, number];
+            sequenceRotation = last.slice(3) as [number, number];
+          }, CUT_FIXTURE_MS);
           return Response.json({ ok: true, started_tick: ++requestedTick });
         }
       }
@@ -299,6 +316,7 @@ try {
     await page.getByText("Recording", { exact: true }).waitFor();
     await page.waitForTimeout(950); // give the real desktop capture time to produce frames
     await page.getByRole("button", { name: "Stop recording", exact: true }).click();
+    await page.locator("#take-gallery").click();
     const event = page.waitForEvent("download");
     await page.getByRole("button", { name: "Download video", exact: true }).click();
     const video = await event;
@@ -306,6 +324,7 @@ try {
     assert.equal(await video.failure(), null);
     assert((await Bun.file((await video.path())!).size) > 1_000, "capture download has encoded bytes");
     if (outDir) await video.saveAs(path.join(outDir, video.suggestedFilename()));
+    await page.keyboard.press("Escape");
   }
   await page.getByRole("button", { name: "Hide preview", exact: true }).click();
   await page.getByRole("heading", { name: "Preview hidden" }).waitFor();
@@ -408,7 +427,10 @@ try {
   sequenceFixture = true;
   await page.getByRole("button", {name: "Shots", exact: true}).click();
   await page.locator("#sequence-files").setInputFiles(projectPaths);
-  await page.locator("#sequence-list li").nth(1).waitFor();
+  await page.locator("#sequence-list li").nth(2).waitFor();
+  // Keep the original editor draft through import; remove it explicitly when
+  // checking the old two-shot backup scenario.
+  await page.getByRole("button", {name: "Remove shot", exact: true}).first().click();
   await page.getByRole("button", {name: "Move shot down", exact: true}).first().click();
   assert.match(await page.locator("#sequence-list li").first().innerText(), /02-village-reveal/);
   const shotListDownload = page.waitForEvent("download");
@@ -429,6 +451,106 @@ try {
   await page.locator(".sequence-now").waitFor();
   await page.locator("#camerastop").click();
   await page.locator("#sticky-status-text").getByText("Sequence stopped.", {exact:true}).waitFor();
+
+  // New user flow: never open a file chooser or the JSON dialog. Reusing the
+  // same server with a fresh tab/context gives the editor an empty project.
+  const authoring = await browser.newPage({ viewport: { width: 1512, height: 900 }, locale: "en-US" });
+  authoring.on("pageerror", err => errors.push(err.message));
+  authoring.on("console", msg => { if (msg.text().includes("Content Security Policy")) errors.push(msg.text()); });
+  authoring.setDefaultTimeout(10_000);
+  const baseUrl = `http://127.0.0.1:${server.port}/`;
+  const keyButtons = authoring.locator("#keyframes-list button");
+  const shotButtons = authoring.locator("#timeline-shot-strip button[data-shot-id]");
+  async function connectAuthoring() {
+    await authoring.locator("#connection-open").click();
+    await authoring.locator("#token").fill("fixture-token");
+    await authoring.getByRole("button", { name: "Connect / refresh" }).click();
+    await authoring.getByText("Server online", { exact: true }).waitFor();
+  }
+  await authoring.goto(baseUrl);
+  await connectAuthoring();
+  assert.equal(await keyButtons.count(), 0);
+  for (const [title, x, seconds] of [["Ridge", 100, 3], ["Valley", 200, 4]] as const) {
+    await authoring.locator("#timeline-new-shot").click();
+    await authoring.locator("#timeline-shot-name").fill(title);
+    await authoring.locator("#timeline-shot-name").press("Enter");
+    assert.equal(await keyButtons.count(), 0);
+    for (const [name, value] of [["Start", x], ["End", x + 2]] as const) {
+      for (const [field, coordinate] of [["x", value], ["y", 80], ["z", 0], ["yaw", 0], ["pitch", 0]] as const) {
+        await authoring.locator(`#${field}`).fill(String(coordinate));
+      }
+      await authoring.locator("#key-name").fill(name);
+      await authoring.locator("#path-add-current").click();
+    }
+    await authoring.locator("#path-duration").fill(String(seconds));
+    await authoring.locator("#path-duration").press("Tab");
+  }
+  await shotButtons.filter({ hasText: "Ridge" }).click();
+  await keyButtons.last().click();
+  assert.equal(await authoring.locator("#x").inputValue(), "102");
+  assert.equal(await authoring.locator("#path-duration").inputValue(), "3");
+  await authoring.locator("#x").fill("103");
+  await authoring.getByRole("button", { name: "Update key" }).click();
+  await authoring.locator("#timeline-undo").click();
+  await keyButtons.last().click();
+  assert.equal(await authoring.locator("#x").inputValue(), "102");
+
+  // Recovery is separate from same-session demo: refresh proves autosave.
+  await authoring.reload();
+  await connectAuthoring();
+  await shotButtons.filter({ hasText: "Valley" }).click();
+  await keyButtons.last().click();
+  assert.equal(await authoring.locator("#x").inputValue(), "202");
+  assert.equal(await authoring.locator("#path-duration").inputValue(), "4");
+  await authoring.getByRole("button", { name: "Connect viewer", exact: true }).click();
+  await authoring.locator("#viewer-url").fill(`http://127.0.0.1:${viewer.port}/viewer`);
+  await authoring.locator("#viewer-save").click();
+  await authoring.frameLocator("#viewer-frame").getByText("VIEWER FIXTURE · NOT LIVE").waitFor();
+  await capture(authoring, "livecam-editable-shots.png");
+  if (captureTest) {
+    const captures: string[] = [];
+    authoring.on("download", download => captures.push(download.suggestedFilename()));
+    const beforeRecord = commands.length;
+    await authoring.locator("#take-record").click();
+    await authoring.locator("#take-sequence").click();
+    await authoring.locator(".take-indicator").waitFor();
+    await authoring.locator("#take-gallery").waitFor();
+    const moves = commands.slice(beforeRecord).filter(entry => entry.route === "/v1/camera/path");
+    assert.equal(moves.length, 2, "both shots recorded in one run");
+    assert.deepEqual(moves.map(entry => (entry.body as { duration_ms: number }).duration_ms), [3000, 4000]);
+    await authoring.locator("#take-gallery").click();
+    const video = authoring.locator("#take-review");
+    await video.waitFor();
+    await authoring.waitForFunction(() => {
+      const el = document.querySelector<HTMLVideoElement>("#take-review");
+      return !!el && el.readyState >= 2 && el.videoWidth > 0;
+    });
+    assert.equal(captures.length, 0, "review must not require downloading a file");
+    await capture(authoring, "livecam-take-review.png");
+    await authoring.keyboard.press("Escape");
+    failNextShot = true;
+    const beforeFailure = commands.length;
+    await authoring.locator("#take-record").click();
+    await authoring.locator("#take-sequence").click();
+    await authoring.locator(".take-indicator").waitFor();
+    await authoring.locator("#take-gallery").click();
+    await authoring.locator("#take-partial").filter({ hasText: "Valley" }).waitFor();
+    await authoring.waitForFunction(() => {
+      const el = document.querySelector<HTMLVideoElement>("#take-review");
+      return !!el && el.readyState >= 2;
+    });
+    const attempted = commands.slice(beforeFailure).filter(entry => entry.route === "/v1/camera/path");
+    assert(rejectedShot && attempted.length === 2, "failed shot ends capture without automatic retry");
+    assert.equal(await authoring.locator("#take-list option").count(), 2, "partial retains the previous full take");
+    await capture(authoring, "livecam-take-partial.png");
+    await authoring.reload();
+    await authoring.locator("#take-gallery").click();
+    await authoring.locator("#take-partial").filter({ hasText: "Valley" }).waitFor();
+    assert.equal(await authoring.locator("#take-list option").count(), 2, "stored full and partial captures survive reload");
+    failNextShot = false;
+
+  }
+  await authoring.close();
 
   const before = await page.locator("#library-rail").boundingBox();
   await page.getByRole("button", { name: "Collapse Scene library" }).click();

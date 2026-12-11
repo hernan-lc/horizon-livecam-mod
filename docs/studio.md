@@ -53,41 +53,50 @@ and timeline. The narrow layout keeps the preview and timeline ahead of
 the lower panels. The **Editor guide** and task tours under **Help center**
 can point out the controls in place.
 
-## Assemble two or more shots
+## Edit the whole sequence in one session
 
-1. Open **Shots** beside the playback controls. Add a snapshot of the
-   path on the current timeline, or select multiple Project JSON files
-   in **Add project or sequence files**. For the lookout demo, add
-   `01-lookout.json` and `02-village-reveal.json` in that order.
-2. Use the up/down controls to order the shots. Use **Load shot into
-   timeline** to replace the current timeline draft with a shot's keys.
-   Save your current path first if you want to keep it. **Save shot list**
-   exports the ordered list, without a token or viewer URL.
-3. Click **Play sequence**. Studio cuts to the next shot as soon as the
-   server confirms the previous path finished at its endpoint. A failed
-   or interrupted path stops the sequence instead of skipping ahead.
-4. For a single video, start **Record preview** before playing the sequence
-   and stop when it finishes. This records a live capture, so it includes the
-   cut and any time spent waiting for the server/terrain.
+1. Choose **New shot** on the timeline. Give it a name, add at least two
+   camera keys and set its duration.
+2. Add the next shot from the same timeline. Select any shot to continue
+   editing its keys and duration in place, or undo a change. Studio saves
+   the project locally in this browser.
+3. Use **Shots** to reorder or remove shots, play the sequence, or save a
+   backup. The file picker is only for bringing in other projects. For
+   example, the [lookout demo](demo-lookout.md) provides two old-format
+   project files; it is not required to author a sequence.
 
-## Record and reset
+A failed or interrupted shot stops sequence playback. Studio checks the
+server's confirmed endpoint before continuing.
 
-1. With Minecraft visible in the embedded viewer, choose **Record preview**.
-2. Choose **Choose Studio tab** and share this Studio tab in the browser picker.
-   Studio records only the preview area and does not ask for audio or a microphone.
-3. Click **Play camera path**. When the move ends, click **Stop recording** in the
-   preview toolbar, then **Download video**.
+## Record and watch the sequence
 
-Use desktop Chrome on localhost (or HTTPS) with support for
-[Element Capture](https://developer.chrome.com/docs/web-platform/element-capture).
-The video is captured at the current preview size, kept locally until it
-is downloaded, and limited to 90 seconds per take. Download it before closing
-Studio or recording another take. The browser will normally save a WebM.
-Other browsers and separate-tab/native viewers can still be captured with OBS.
+1. Check the live embedded preview and open the capture control in the
+   preview toolbar. Choose **Record sequence**.
+2. Select this Studio tab in the desktop browser picker once. Studio
+   captures the preview area only, with no audio, and runs the shots
+   from the beginning.
+3. Open the saved takes from the preview toolbar and play the result in
+   Studio. Download it only if you want a copy outside the editor.
 
-For a reusable packet replay, record in the Horizon client with `studio record`.
-See the [production guide](cinematic-production.md#6-record-studio-record--mcpr-obs-or-mediarecorder)
-for replay, native MP4 export, and optional audio.
+The sequence stages the start of each shot before recording it and pauses
+capture between shots. Studio checks the camera pose and gives the viewer a
+short head start, but an external iframe does not confirm that its terrain
+is fully rendered. Watch difficult cuts in the preview first. If a shot
+fails or the capture is stopped, any usable footage is saved as a partial
+take with the affected shot identified.
+
+The preview recorder requires a browser with
+[Element Capture](https://developer.chrome.com/docs/web-platform/element-capture)
+(desktop Chrome on localhost or HTTPS). It records at the live preview
+size and is limited to 90 seconds per run, including preparation. Takes
+are kept in browser-local storage and can be removed by storage cleanup;
+download anything you need to keep. You can still use manual preview
+capture in the same dialog. For browsers without Element Capture and
+separate-tab/native previews, use OBS.
+
+Studio is not yet a native MP4 renderer. See
+[Studio export options](studio-export-options.md) for the tradeoffs
+between a browser capture and a native render from the Horizon replay.
 
 After a regular move, **Stop camera path** cancels the path. After a timelapse, use
 **Stop timelapse** specifically and verify that the server returned
