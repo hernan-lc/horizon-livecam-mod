@@ -21,6 +21,7 @@ import IconButton from "./IconButton.vue";
 import PanelSection from "./PanelSection.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 import FormField from "./ui/FormField.vue";
+import LavaPortalGuide from "./LavaPortalGuide.vue";
 import StatusPill from "./ui/StatusPill.vue";
 
 const { helpOpen, statusData, players, player, viewerUrl, viewerVisible, viewerFrameLoaded, viewerUrlInput, persistViewerUrlFromInput, viewerError } = useCockpitContext();
@@ -34,6 +35,7 @@ const settings = reactive(resolveAutoplaySettings({
 }));
 const cameraEdited = ref(Boolean(storedAtLoad?.cameraName));
 const feedback = ref<MessageKey | null>(null);
+const lavaOpen = ref(false);
 const fields = [
   { key: "viewerBase", id: "help-viewer-base", label: "help.viewerBase", type: "url" },
   { key: "serverAddress", id: "help-server-address", label: "help.serverAddress", type: "text" },
@@ -152,11 +154,16 @@ async function launchTour(tourId: GuideTourId): Promise<void> {
           </button>
         </div>
       </PanelSection>
+      <button id="help-lava-portal" type="button" class="workspace-button mb-2 w-full text-left"
+        @click="helpOpen = false; lavaOpen = true">{{ t("lava.title") }}</button>
       <PanelSection :title="t('help.trouble')" icon="help" section-id="help-trouble" default-collapsed>
         <PanelSection v-for="issue in issues" :key="issue.id" :section-id="`help-topic-${issue.id}`" :title="issue.title" default-collapsed>
           <p class="text-xs text-zinc-400">{{ issue.body }}</p>
         </PanelSection>
       </PanelSection>
     </div>
+  </WorkspaceDialog>
+  <WorkspaceDialog v-model="lavaOpen" :title="t('lava.title')" title-id="lava-guide-title">
+    <LavaPortalGuide v-if="lavaOpen" />
   </WorkspaceDialog>
 </template>
