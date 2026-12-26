@@ -3,7 +3,8 @@
 A camera-path editor for a **Horizon 26.3 dedicated server**. Pick poses
 from the world, arrange them as keyframes, and play them back on a
 spectator account. An external Horizon client renders the world; the
-server mod moves the camera but doesn't record or encode video.
+server mod moves the camera. The optional local Studio helper can
+[render 360° MP4 video for YouTube](docs/video-360.md) with Horizon and FFmpeg.
 
 [Install](docs/install.md) · [Make your first shot](docs/studio.md) ·
 [Fly the camera](docs/studio.md#fly-the-camera) · [Record a sequence](docs/studio.md#record-and-watch-the-sequence) · [HTTP API](docs/control-api.md)
@@ -55,6 +56,7 @@ https://github.com/user-attachments/assets/9db010f8-23ca-4de7-9f76-9d6bb8aa367c
 | Give a local agent camera-only access | [Scoped camera control](docs/camera-agent.md) |
 | Set time, weather or spectator mode | [Optional Minecraft operator controls](docs/minecraft-controls.md) |
 | Record and review a sequence | **Record sequence** in desktop Chrome, then open **Saved takes** inside Studio |
+| Record a 360° video | [**360° video**](docs/video-360.md) for a player view, paused replay or supported camera path. Preview by dragging, then download a 2:1 spherical MP4 |
 | Pilot the configured spectator from a local agent | [Scoped camera token and JSON CLI](docs/camera-agent.md) |
 | Watch or stream the shot | Horizon Web or the native client; capture the rendered view in OBS |
 | Save a replay for later | Horizon's client-side `studio record` to save an `.mcpr` packet replay |

@@ -5,6 +5,7 @@ import { useCockpitContext } from "../composables/useCockpit";
 import StudioIcon from "./ui/StudioIcon.vue";
 import IconButton from "./IconButton.vue";
 import CameraPilotPanel from "./CameraPilotPanel.vue";
+import ShotMap from "./ShotMap.vue";
 import TakeRecorder from "./TakeRecorder.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 
@@ -12,6 +13,7 @@ const cockpit = useCockpitContext();
 const { viewerUrlInput, viewerUrl, viewerVisible, viewerStatus, viewerError, viewerFrameLoaded, viewerFrameKey, statusData, player } = cockpit;
 const settingsOpen = ref(false);
 const viewport = ref<HTMLElement | null>(null);
+const showPlan = computed(() => !viewerUrl.value && cockpit.keyframes.value.length > 0);
 const showFrame = computed(() => Boolean(viewerVisible.value && viewerUrl.value));
 const fullscreen = ref(false);
 const fullscreenSupported = typeof document !== "undefined" && document.fullscreenEnabled;
@@ -68,13 +70,17 @@ function connectViewer(): void {
       <iframe v-if="showFrame" :key="viewerFrameKey" id="viewer-frame" :src="viewerUrl"
         :title="t('preview.frame')" allow="cross-origin-isolated" referrerpolicy="no-referrer"
         allowfullscreen @load="viewerFrameLoaded = true" />
-      <div v-else class="preview-placeholder">
+      <div v-else class="preview-placeholder" :class="{ 'with-plan': showPlan }">
         <div class="placeholder-corners" aria-hidden="true"><i/><i/><i/><i/></div>
-        <span class="preview-placeholder-icon">
-          <StudioIcon name="film" />
-        </span>
-        <h3>{{ viewerUrl ? t('preview.hidden') : t('preview.empty') }}</h3>
-        <p v-if="!viewerUrl">{{ t('preview.emptyNote') }}</p>
+        <template v-if="showPlan">
+          <h3>{{ t("preview.plan") }}</h3>
+          <ShotMap />
+        </template>
+        <template v-else>
+          <span class="preview-placeholder-icon"><StudioIcon name="film" /></span>
+          <h3>{{ viewerUrl ? t('preview.hidden') : t('preview.empty') }}</h3>
+          <p v-if="!viewerUrl">{{ t('preview.emptyNote') }}</p>
+        </template>
         <button type="button" class="workspace-button workspace-button-primary" @click="viewerUrl ? cockpit.toggleViewer() : (settingsOpen = true)">
           {{ viewerUrl ? t('preview.show') : t('preview.connect') }}
         </button>

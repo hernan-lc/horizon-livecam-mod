@@ -237,7 +237,7 @@ function onLaneKey(event: KeyboardEvent, lane: TimelineLane, index: number): voi
             @focus="startDurationEdit" @input="previewDuration" @blur="commitDuration" @keydown.enter.prevent="finishRename" />
           <span>{{ t('common.seconds') }}</span>
         </label>
-        <IconButton id="path-add-current" icon="plus" :label="t('timeline.add')" size="sm" :aria-label="t('timeline.addName')" :disabled="editingLocked || count >= MAX_PATH_POINTS" @click="cockpit.addCurrentPoseAsKeyframe" />
+        <IconButton id="path-add-current" icon="diamond" variant="primary" :label="t('timeline.add')" size="sm" :aria-label="t('timeline.addName')" :disabled="editingLocked || count >= MAX_PATH_POINTS" @click="cockpit.addCurrentPoseAsKeyframe" />
         <IconButton :icon="zoomed ? 'zoomOut' : 'zoomIn'" size="sm" variant="ghost"
           :aria-label="t(zoomed ? 'timeline.fit' : 'timeline.detail')" :aria-pressed="zoomed" @click="zoomed = !zoomed" />
         <div class="timeline-edit-actions" role="group" :aria-label="t('timeline.keyActions')">
