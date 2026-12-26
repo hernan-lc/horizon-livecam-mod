@@ -69,6 +69,28 @@ no warm-up gap in either track. The tone is a test fixture, not game audio.
 
 ## Browser recording validation
 
+### Native 360° smoke test
+
+After building Studio, start a disposable native client with a control
+socket, a renderer and an open world. Leave port 8766 free. The test
+starts a local worker, drives the visible Studio controls in Chromium,
+downloads the result and checks the decoded video and its projection.
+
+```sh
+bun run tools/check_spherical_studio.ts --socket /path/to/horizon.sock --width 4096
+```
+
+Add `--viewer` to exercise WebGL 2 and H.264 playback. With a paused
+replay, add `--replay --seconds 4` to sample the next four seconds.
+Alternatively, with a [camera-compatible client](video-360.md#camera-support),
+use `--project-from X,Y,Z` with numeric player coordinates in loaded
+terrain. That creates a one-second path via the inspector and timeline.
+The CLI accepts only one source per test. Results stay in `recordings/360/`.
+The regular Bun tests use synthetic PNGs and a simulated native control
+surface. They never launch the game.
+
+### Packet recording
+
 This separate harness needs the running dedicated server with LiveCam,
 the Horizon Web checkout (built `web/dist` and
 `target/debug/horizon-web-relay`), and prepared resources. It starts a

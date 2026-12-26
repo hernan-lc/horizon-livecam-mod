@@ -21,7 +21,7 @@ watch(open, sync, { flush: "post" });
   <dialog ref="dialog" class="workspace-dialog" :aria-labelledby="props.titleId" @close="open = false">
     <header class="flex items-center justify-between gap-2 border-b border-zinc-800 px-4 py-2.5">
       <h2 :id="props.titleId" class="text-sm font-semibold">{{ props.title }}</h2>
-      <IconButton icon="x" size="sm" variant="ghost" :aria-label="t('common.close')" @click="open = false" />
+      <IconButton icon="x" :show-on-focus="false" size="sm" variant="ghost" :aria-label="t('common.close')" @click="open = false" />
     </header>
     <div class="min-w-0 p-4"><slot /></div>
   </dialog>

@@ -14,10 +14,11 @@ const props = withDefaults(
     ariaLabel?: string;
     variant?: "primary" | "danger" | "subtle" | "ghost";
     size?: "sm" | "md";
+    showOnFocus?: boolean;
     tooltipSide?: "top" | "bottom";
     disabled?: boolean;
   }>(),
-  { variant: "subtle", size: "md", tooltipSide: "top", disabled: false },
+  { showOnFocus: true, variant: "subtle", size: "md", tooltipSide: "top", disabled: false },
 );
 
 const buttonRef = ref<HTMLButtonElement | null>(null);
@@ -77,7 +78,7 @@ const sizeClass = computed(() =>
     ]"
     @mouseenter="showTooltip"
     @mouseleave="hideTooltip"
-    @focus="showTooltip"
+    @focus="showOnFocus && showTooltip()"
     @blur="hideTooltip"
   >
     <StudioIcon :name="icon" class="h-4 w-4 shrink-0" />

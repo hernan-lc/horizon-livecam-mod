@@ -49,8 +49,10 @@ function bookmarkActions(bookmark: Bookmark): SceneAction[] {
 
 <template>
   <PanelSection :title="t('library.players')" icon="user" section-id="players">
+    <template #actions>
+      <IconButton id="players" icon="refresh" size="sm" variant="ghost" :aria-label="t('library.refresh')" @click="cockpit.refreshPlayers" />
+    </template>
     <ActionGroup compact :label="t('library.refreshControls')">
-      <IconButton id="players" icon="refresh" size="sm" :aria-label="t('library.refresh')" @click="cockpit.refreshPlayers" />
       <FormSwitch id="auto-refresh" v-model="autoRefresh" :label="t('library.autoRefresh')" />
       <label v-if="autoRefresh" class="inline-flex items-center gap-1 text-xs text-zinc-400">
         {{ t('library.every') }}
@@ -73,7 +75,7 @@ function bookmarkActions(bookmark: Bookmark): SceneAction[] {
     <FormField :label="t('library.bookmarkName')" for-id="bookmark-name" class="mb-2">
       <input id="bookmark-name" v-model="bookmarkName" type="text" :placeholder="t('library.bookmarkExample')" class="workspace-input w-full" />
     </FormField>
-    <IconButton id="bookmark-save" icon="save" variant="primary" :label="t('library.savePose')" @click="cockpit.saveCurrentPoseAsBookmark" />
+    <IconButton id="bookmark-save" class="w-full" icon="save" size="sm" :label="t('library.savePose')" @click="cockpit.saveCurrentPoseAsBookmark" />
     <ul id="bookmarks-list" class="mt-2.5 space-y-1.5" :aria-label="t('library.savedList')">
       <li v-if="!bookmarks.length">
         <EmptyState compact icon="bookmark" :title="t('library.noBookmarks')" :description="t('library.noBookmarksHint')" />

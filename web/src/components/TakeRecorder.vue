@@ -249,7 +249,7 @@ function openIncompleteShot(): void {
       variant="ghost" size="sm" class="max-[419px]:hidden" :aria-label="t('record.gallery')" :title="t('record.gallery')" @click="showGallery" />
     <IconButton id="take-record" :icon="canStop ? 'stop' : 'record'" size="sm"
       :variant="canStop ? 'danger' : 'ghost'" :disabled="busy && !canStop"
-      :aria-label="recordLabel" :title="recordLabel"
+      :label="!busy ? t('record.short') : undefined" :aria-label="recordLabel" :title="recordLabel"
       @click="canStop ? abort('stopped') : (open = true)" />
   </div>
   <div v-if="jobStatus" id="take-current-status" class="sr-only" role="status">

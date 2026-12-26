@@ -37,16 +37,16 @@ function toggle(): void {
 
 <template>
   <section class="border-b border-zinc-800 px-4 py-2.5 last:border-b-0">
-    <div class="mb-2 flex items-center justify-between gap-2">
+    <div class="flex items-center justify-between gap-2" :class="{ 'mb-2': !collapsed }">
       <h2
-        class="flex min-w-0 items-center gap-1.5 text-[11px] font-semibold tracking-widest text-zinc-400 uppercase"
+        class="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] font-semibold text-zinc-300"
         :title="hint"
       >
         <button
           v-if="collapsible"
           type="button"
           :id="`section-${sectionId}-toggle`"
-          class="flex min-w-0 cursor-pointer items-center gap-1.5 uppercase focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 hover:text-zinc-200"
+          class="flex min-w-0 min-h-6 w-full max-sm:min-h-10 cursor-pointer items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 hover:text-zinc-200"
           :aria-expanded="!collapsed"
           :aria-controls="bodyId"
           :aria-label="t(collapsed ? 'common.expand' : 'common.collapse', { title })"
