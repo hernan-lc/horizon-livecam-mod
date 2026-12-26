@@ -93,8 +93,13 @@ view-only camera. Studio checks the reported eye and yaw on every path
 frame and stops if they differ from the requested pose. This prevents
 saving a stationary player view in place of a moving shot.
 
-For a project path, use a client with the fix for
-[Horizon #29005](https://github.com/horizon-rust/horizon/issues/29005).
+For a project path, use a client that includes
+[Horizon PR #29013](https://github.com/horizon-rust/horizon/pull/29013).
+We tested the patched 26.4.1 client in a local world by creating a
+two-key shot in Studio, rendering 24 frames at 2048 × 1024, playing
+the result in the interactive viewer and decoding the downloaded MP4.
+The control camera switched off at the end of the render.
+
 For developers on 26.3, the [backport](patches/panorama-26.3.patch)
 targets exactly 7ec3f5b. Apply it in a clean checkout of that revision
 and build the client following Horizon's build instructions. The patch
