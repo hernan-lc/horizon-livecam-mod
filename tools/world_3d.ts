@@ -3,13 +3,16 @@ import { mkdir, realpath, stat } from "node:fs/promises";
 import JSZip from "jszip";
 import { optBool, optInt, optString, parseArgv, requiredString, UsageError } from "./args";
 import { movieEndpoint } from "./world_exports";
+import { worldImport } from "./world_import";
+import { pagesEndpoint, type GitHub } from "./world_pages";
 import { relativePath, type CameraPath } from "./world_path";
 import { buildMaterials } from "./world_materials";
 import { readVolume } from "./world_region";
 import { meshVolume } from "./world_mesh";
 import { cameraOverride, type WorldScene, type Point, type View } from "./world_scene";
 
-const help = `bun run studio:3d --world DIR --center X,Y,Z [--radius 64] [--height 64]
+const help = `bun run studio:3d [--open] (choose a world in the editor)
+bun run studio:3d --world DIR --center X,Y,Z [--radius 64] [--height 64]
   [--config scene.json] [--textures LOCAL_RESOURCE_DIR] [--replacements OWN_PNG_DIR]
   [--out recordings/3d/site.zip] [--port 0] [--build-only]
 See docs/web-3d.md for camera settings. Local game textures stay out of the ZIP.`;
@@ -159,21 +162,22 @@ const mime = {
   "scene.json":"application/json", "surface.gz":"application/gzip", "palette.gz":"application/gzip",
 };
 
-export function serve(web: Site, preview: Site | undefined, port = 0, box?: Bounds, folder="recordings/3d") {
-  const movies=movieEndpoint(folder);
-  // Private, per-session cache. An archive contains only the selected relative route.
+function project(web?: Site, preview?: Site, box?: Bounds) {
+  const sites = new Map<string,ReturnType<typeof entries>>();
+  if (web) sites.set("web",entries(web));
+  if (preview) sites.set("local",entries(preview));
   const paths=new Map<string,{path:CameraPath;credits?:Credits}>();
-  function resolveScene(scene: WorldScene, params: URLSearchParams) {
-    if (params.get("still")==="1") return {...scene,path:undefined};
-    const key=params.get("path");
-    if (!key) return scene;
-    const item=paths.get(key);
-    return item ? {...scene,...item.credits,path:item.path} : undefined;
-  }
-  const base="/"+crypto.randomUUID()+"/";
+  return {web,preview,box,sites,paths};
+}
+
+export function serve(initial?: Site, local?: Site, port = 0, boundsAtStart?: Bounds, folder="recordings/3d", api?:GitHub) {
+  const movies=movieEndpoint(folder);
+  const publish=pagesEndpoint(api);
+  const uploads=worldImport();
+  const root="/"+crypto.randomUUID()+"/";
+  const projects=new Map([[root,project(initial,local,boundsAtStart)]]);
+  let building=false;
   const dist=join(import.meta.dir,"../web/dist");
-  const sites = new Map([["web", entries(web)]]);
-  if (preview) sites.set("local", entries(preview));
   const server=Bun.serve({
     hostname:"127.0.0.1", port, maxRequestBodySize:120_000_000,
     async fetch(req, server) {
@@ -187,15 +191,65 @@ export function serve(web: Site, preview: Site | undefined, port = 0, box?: Boun
         "Content-Security-Policy":"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'",
       });
       const missing=()=>new Response("Not found",{status:404,headers});
-      if (!url.pathname.startsWith(base)) return missing();
+      const base=url.pathname.slice(0,url.pathname.indexOf("/",1)+1);
+      const session=projects.get(base);
+      if (!session) return missing();
+      const {web,preview,box,paths,sites}=session;
+      function resolveScene(scene: WorldScene, params: URLSearchParams) {
+        if (params.get("still")==="1") return {...scene,path:undefined};
+        const key=params.get("path");
+        if (!key) return scene;
+        const item=paths.get(key);
+        return item ? {...scene,...item.credits,path:item.path} : undefined;
+      }
       const path=url.pathname.slice(base.length);
-      // Only the local audio render accepts a larger payload (ten minutes of PCM).
-      if (req.method==="POST" && !(path==="movie" && req.headers.get("content-type")==="application/octet-stream")) {
+      const binary=req.headers.get("content-type")==="application/octet-stream" &&
+        (path==="movie" || /^import\/[\w-]+\/r\.-?\d+\.-?\d+\.mca$/.test(path));
+      if (req.method==="POST" && !binary) {
         const size=req.headers.get("content-length");
         if (size===null && req.body) return new Response("Length required",{status:411,headers});
         if (Number(size)>4*1024*1024) return new Response("Too large",{status:413,headers});
       }
-      if (path==="movie" || path.startsWith("movie/")) {
+      const secure=(res:Response)=>{
+        headers.forEach((value,key)=>res.headers.set(key,value));
+        return res;
+      };
+      if (path==="import" || path.startsWith("import/")) {
+        server.timeout(req,180);
+        if (req.method!=="GET" && req.headers.get("origin")!==url.origin) return new Response("Forbidden",{status:403,headers});
+        const build=/^import\/([\w-]+)\/build$/.exec(path);
+        if (!build) return secure(await uploads.handle(req,path));
+        if (req.method!=="POST" || req.headers.get("content-type")!=="application/json") return missing();
+        if (building) return Response.json({error:"Hay otra escena en construcción."},{status:409,headers});
+        building=true;
+        try {
+          const dir=uploads.directory(build[1]);
+          if (!dir) throw Error("La sesión caducó. Abre la carpeta de nuevo.");
+          const {x,y,z,radius,height,title}=await req.json() as {x:number;y:number;z:number;radius:number;height:number;title:string};
+          if (![x,y,z].every(Number.isSafeInteger) || y< -2048 || y>2048) throw Error("Coordenadas inválidas.");
+          const crop=bounds([x,y,z].join(","),radius,height);
+          const camera={name:"Centro",target:[x,y,z],distance:Math.min(radius*.68,height*.73),yaw:32,pitch:26,fov:58};
+          const data=await buildSite(dir,crop,{title,views:[camera]});
+          const id="/"+crypto.randomUUID()+"/";
+          // Keep the launch scene and the last four crops independent, including their paths.
+          if (projects.size>=5) projects.delete([...projects.keys()][1]);
+          projects.set(id,project(data.web,undefined,crop));
+          return Response.json({base:id},{headers});
+        } catch (reason) {
+          const message=(reason as Error).message;
+          return Response.json({error:message.includes("/") ? "No se pudo leer esta región." : message},{status:400,headers});
+        } finally { building=false; }
+      }
+      if (path.startsWith("pages/") && web) {
+        server.timeout(req,240);
+        return secure(await publish(req,path.slice(6),(id,credits)=>{
+          const resolved=resolveScene(web.scene,new URLSearchParams({path:id}));
+          if (!resolved) return;
+          const scene={...resolved,...projectCredits(credits)};
+          return {scene,files:entries({...web,scene})};
+        }));
+      }
+      if (web && (path==="movie" || path.startsWith("movie/"))) {
         const viewer=new URL(base+"web/",server.url);
         return movies(req,headers,path,viewer,id=>(id ? paths.get(id)?.path : web.scene.path)?.frames.at(-1)?.t);
       }
@@ -218,7 +272,7 @@ export function serve(web: Site, preview: Site | undefined, port = 0, box?: Boun
         return Response.json({id},{headers});
       }
       if (req.method!=="GET") return missing();
-      if (path==="web.zip") {
+      if (path==="web.zip" && web) {
         const scene=resolveScene(web.scene,url.searchParams);
         if (!scene) return missing();
         headers.set("Content-Type","application/zip");
@@ -228,7 +282,8 @@ export function serve(web: Site, preview: Site | undefined, port = 0, box?: Boun
       if (path==="studio/") {
         const page=Bun.file(join(dist,"index.html"));
         if (!await page.exists()) return new Response("Run bun run build:web first",{status:503});
-        const meta='<meta name="livecam-world" content="'+base+'" data-local="'+(preview?"1":"0")+'" data-path="'+(web.scene.path?"1":"0")+'">';
+        const meta='<meta name="livecam-world" content="'+base+'" data-local="'+(preview?"1":"0")+'" data-path="'+(web?.scene.path?"1":"0")+
+          '" data-empty="'+(!web?"1":"0")+'" data-fresh="'+(base!==root?"1":"0")+'">';
         headers.set("Content-Type",mime["index.html"]);
         return new Response((await page.text()).replace("</head>",meta+"</head>").replaceAll('"/assets/', '"'+base+'assets/'),{headers});
       }
@@ -240,21 +295,38 @@ export function serve(web: Site, preview: Site | undefined, port = 0, box?: Boun
       const name=(file||"index.html") as keyof typeof mime;
       if (!site || file===undefined || extra.length || !Object.hasOwn(mime,name)) return missing();
       headers.set("Content-Type",mime[name]);
-      if (name==="scene.json") {
+      if (name==="scene.json" && web) {
         const scene=resolveScene(mode==="local" ? preview!.scene : web.scene,url.searchParams);
         return scene ? Response.json(scene,{headers}) : missing();
       }
       return new Response(site[name],{headers});
     },
   });
-  return {server,base:new URL(base,server.url).href};
+  return {server,base:new URL(root,server.url).href,close:async()=>{server.stop(true);await uploads.close();}};
 }
 
 async function main() {
-  const args = parseArgv(Bun.argv.slice(2), ["build-only"]);
+  const args = parseArgv(Bun.argv.slice(2), ["build-only","open"]);
   if (args.help) return console.log(help);
-  const keys = ["world","center","radius","height","config","textures","out","port","build-only","replacements"];
+  const keys = ["world","center","radius","height","config","textures","out","port","build-only","replacements","open"];
   if (args.positionals.length || [...args.options.keys()].some(k=>!keys.includes(k))) throw new UsageError(help);
+  if ([...args.options.keys()].every(key=>key==="port" || key==="open")) {
+    if (!await Bun.file(join(import.meta.dir,"../web/dist/index.html")).exists())
+      throw Error("Run bun run build:web first");
+    const studio=serve(undefined,undefined,optInt(args,"port")??0);
+    const url=studio.base+"studio/";
+    console.log("Studio: "+url);
+    if (optBool(args,"open")) {
+      const opener=process.platform==="darwin" ? ["open"] : process.platform==="win32" ?
+        ["rundll32.exe","url.dll,FileProtocolHandler"] : ["xdg-open"];
+      if (Bun.which(opener[0])) Bun.spawn([...opener,url],{stdout:"ignore",stderr:"ignore"}).unref();
+    }
+    const exit=()=>void studio.close().finally(()=>process.exit(0));
+    process.once("SIGINT",exit);
+    process.once("SIGTERM",exit);
+    return;
+  }
+  if (args.options.has("open")) throw new UsageError("--open starts the interactive world picker without --world");
   const box=bounds(requiredString(args,"center"),optInt(args,"radius")??64,optInt(args,"height")??64);
   const config=optString(args,"config");
   const cfg=config ? await Bun.file(config).json() : {};
@@ -270,7 +342,10 @@ async function main() {
   console.log("Web ZIP: "+out+" ("+archive.length+" bytes)");
   if (!web.scene.publisher || !web.scene.contact) console.warn("Set publisher and contact in --config before sharing.");
   if (optBool(args,"build-only")) return;
-  const {base}=serve(web,preview,optInt(args,"port")??0,box,dirname(out));
+  const {base,close}=serve(web,preview,optInt(args,"port")??0,box,dirname(out));
+  const exit=()=>void close().finally(()=>process.exit(0));
+  process.once("SIGINT",exit);
+  process.once("SIGTERM",exit);
   console.log("Studio: "+base+"studio/");
   if (preview) console.log("Local:  "+base+"local/");
   console.log("Web:    "+base+"web/");

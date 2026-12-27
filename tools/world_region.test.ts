@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync, gzipSync } from "node:zlib";
-import { readVolume } from "./world_region";
+import { readRegionMap, readVolume, validateRegion } from "./world_region";
 
 const joinBytes = (...parts: Buffer[]) => Buffer.concat(parts);
 const bytes = (...parts: number[]) => Buffer.from(parts);
@@ -12,12 +12,14 @@ const string = (text: string) => joinBytes(bytes(0, text.length), Buffer.from(te
 const tag = (type: number, key: string, value: Buffer) => joinBytes(bytes(type), string(key), value);
 const compound = (...tags: Buffer[]) => joinBytes(...tags, bytes(0));
 const list = (type: number, entries: Buffer[]) => joinBytes(bytes(type), int(entries.length), ...entries);
-function chunk(y: number, names: Buffer, data?: Buffer) {
+function section(y: number, names: Buffer, data?: Buffer) {
   const states = compound(tag(9, "palette", names), data ? tag(12, "data", joinBytes(int(data.length / 8), data)) : bytes());
-  const section = compound(tag(10, "block_states", states), tag(1, "Y", bytes(y)));
+  return compound(tag(10, "block_states", states), tag(1, "Y", bytes(y)));
+}
+function chunk(y: number, names: Buffer, data?: Buffer, ...others: Buffer[]) {
   return tag(10, "", compound(
     tag(9, "block_entities", list(10, [compound(tag(8, "id", string("not_a_block")))])),
-    tag(9, "sections", list(10, [section])),
+    tag(9, "sections", list(10, [section(y, names, data), ...others])),
   ));
 }
 
@@ -96,4 +98,42 @@ test("bounds are finite positive integral sizes and truncated regions fail", asy
   for (const sx of [Infinity, NaN, 0, -1, 2.5, 1e9])
     await expect(readVolume(world, { ...bounds, sx })).rejects.toThrow(/bounds/);
   await expect(readVolume(world, bounds)).rejects.toThrow(/Truncated/);
+});
+
+test("map uses the highest visible block per column across unordered sections and signed chunks", async () => {
+  const packed = Buffer.alloc(2048);
+  const offset = (5 * 16 + 3) * 8;
+  packed.writeBigUInt64BE(1n << (2n * 4n), offset); // local x=2, y=5, z=3
+  packed.writeBigUInt64BE(2n << (2n * 4n), offset + 16 * 8); // hidden light above water
+  save(chunk(-2, list(8, [string("red_wool")]), undefined,
+    section(2, list(8, [string("void_air")])),
+    section(1, list(8, [string("air"), string("water"), string("light")]), packed),
+  ), -1, -2, 1);
+  const path = join(region, "r.-1.-1.mca");
+  await validateRegion(path);
+  const tile = await readRegionMap(path);
+  expect(tile.length).toBe(512 * 512 * 6);
+  const heights = new DataView(tile.buffer, 512 * 512 * 4);
+  const pixel = (31 * 16 + 2) + (30 * 16 + 3) * 512;
+  expect(heights.getInt16(pixel * 2, true)).toBe(21);
+  expect(heights.getInt16((pixel + 1) * 2, true)).toBe(-17);
+  expect(heights.getInt16(0, true)).toBe(-32768);
+  expect(tile[3]).toBe(0);
+  expect(tile[pixel * 4 + 3]).toBe(255);
+  expect(tile[pixel * 4 + 2]).toBeGreaterThan(tile[pixel * 4]);
+  expect(tile[(pixel + 1) * 4]).toBeGreaterThan(tile[(pixel + 1) * 4 + 2]);
+});
+
+test("map rejects malformed data and region tables cannot overlap or reference missing sectors", async () => {
+  const path = join(region, "r.0.0.mca");
+  save(chunk(0, list(8, [string("air"), string("stone")]), Buffer.alloc(8)));
+  await expect(readRegionMap(path)).rejects.toThrow(/packed block/);
+  const record = Buffer.alloc(3 * 4096);
+  record.writeUInt32BE(3 * 256 + 1, 0);
+  writeFileSync(path, record);
+  await expect(validateRegion(path)).rejects.toThrow(/Truncated/);
+  record.writeUInt32BE(2 * 256 + 1, 0);
+  record.writeUInt32BE(2 * 256 + 1, 4);
+  writeFileSync(path, record);
+  await expect(validateRegion(path)).rejects.toThrow(/Overlapping/);
 });

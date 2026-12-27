@@ -2,9 +2,33 @@
 /** Shared between the interactive viewer, visual editor and offline movie. */
 import type { WorldScene } from "./world_scene";
 import type { Atmosphere } from "./world_path";
-import { setupAtmosphere, skyFragment, surfaceFragment } from "./world_atmosphere";
+import { setupAtmosphere, skyFragment, sunDirection, surfaceFragment } from "./world_atmosphere";
 
 type Vec = [number, number, number];
+
+/** A camera-independent projection onto the light's right, up and depth axes.
+ * Bound all eight corners of the scene, including a border for filtered taps.
+ * The result maps directly to texture coordinates in [0,1]. */
+export function shadowCamera(size: Vec, sun: Vec, width: number, height: number) {
+  const [x,y,z] = sun;
+  const h = Math.hypot(x,z);
+  const axes = [[z/h,0,-x/h],[-x*y/h,h,-z*y/h],[-x,-y,-z]];
+  const span = axes.map(row=>row.reduce((sum,c,i)=>sum+Math.abs(c)*size[i],2));
+  const matrix = new Float32Array(16);
+  matrix[15]=1;
+  for (let row=0;row<3;row++) {
+    matrix[12+row]=.5;
+    for (let i=0;i<3;i++) {
+      const c=axes[row][i]/span[row];
+      matrix[i*4+row]=c;
+      matrix[12+row]-=.5*size[i]*c;
+    }
+  }
+  // Maximum height change across the PCF footprint along each voxel axis.
+  const bias = size.map((_,i)=>.002+1.5*(Math.abs(axes[0][i])*span[0]/width+
+                                        Math.abs(axes[1][i])*span[1]/height));
+  return { matrix, bias };
+}
 
 export async function bytes(path: string, expected: number) {
   const res = await fetch(path, { mode: "same-origin", credentials: "omit" });
@@ -29,28 +53,19 @@ void main() {
   screen=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);
   gl_Position=vec4(screen,1.,1.);
 }`;
-const surfaceVertex = `#version 300 es
+// Both passes use exactly the same vertex order, crossed foliage and atlas UVs.
+const quadVertex = `#version 300 es
 precision highp float;
 layout(location=0) in uvec3 lo;
 layout(location=1) in uvec3 hi;
 layout(location=2) in uvec4 info;
-uniform vec3 eye;
-uniform mat3 axes;
-uniform vec2 lens;
-uniform vec2 shift;
 out vec3 tex;
-out vec3 world;
-out float light;
-flat out vec3 faceNormal;
-flat out int material;
-void main() {
+vec2 st;
+vec3 quad() {
   vec3 a=vec3(lo)/16., b=vec3(hi)/16.;
   uint face=info.x;
   int axis=int(face/2u);
-  faceNormal=vec3(0.);
-  if(axis<3) faceNormal[axis]=(face&1u)==0u?1.:-1.;
-  material=int(info.z&255u);
-  vec2 st=vec2(gl_VertexID&1,gl_VertexID>>1);
+  st=vec2(gl_VertexID&1,gl_VertexID>>1);
   uint occlusion=info.z>>8u;
   if((occlusion&3u)+((occlusion>>6u)&3u)>((occlusion>>2u)&3u)+((occlusion>>4u)&3u)) st.x=1.-st.x;
   vec3 p;
@@ -63,6 +78,43 @@ void main() {
   if(face==1u || face==4u) uv.x=-uv.x;
   if(axis==3) uv=vec2(st.x,1.-st.y);
   tex=vec3(uv,float(info.y));
+  return p;
+}`;
+const casterVertex = quadVertex+`
+uniform mat4 lightSpace;
+uniform vec3 sun;
+void main() {
+  vec3 p=quad();
+  uint face=info.x;
+  gl_Position=vec4(2.*(lightSpace*vec4(p,1.)).xyz-1.,1.);
+  if ((info.z&255u)==0u && face<6u && sun[int(face/2u)]*((face&1u)==0u?1.:-1.)<=0.)
+    gl_Position=vec4(3.,3.,3.,1.);
+}`;
+const casterFragment = `#version 300 es
+precision highp float;
+uniform highp sampler2DArray atlas;
+in vec3 tex;
+void main() {
+  if (textureLod(atlas,tex,0.).a<.44) discard;
+}`;
+const surfaceVertex = quadVertex+`
+uniform vec3 eye;
+uniform mat3 axes;
+uniform vec2 lens;
+uniform vec2 shift;
+out vec3 world;
+out float light;
+flat out vec3 faceNormal;
+flat out int material;
+void main() {
+  vec3 p=quad();
+  uint face=info.x;
+  int axis=int(face/2u);
+  faceNormal=vec3(0.);
+  if(axis<3) faceNormal[axis]=(face&1u)==0u?1.:-1.;
+  else faceNormal=vec3(.70710678,0.,face==6u?-.70710678:.70710678);
+  material=int(info.z&255u);
+  uint occlusion=info.z>>8u;
   float ao=float((occlusion >> (2u*uint(st.x+2.*st.y)))&3u);
   light=(float(info.w)/255.)*(1.-.09*ao);
   world=p;
@@ -86,7 +138,9 @@ export function renderer(gl: WebGL2RenderingContext, scene: WorldScene, quads: U
     }
     gl.linkProgram(p);
     if (!gl.getProgramParameter(p,gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p) ?? "link");
-    return { p, cloudTime:gl.getUniformLocation(p,"cloudTime"), phase:gl.getUniformLocation(p,"phase"), shift:gl.getUniformLocation(p,"shift"), axes:gl.getUniformLocation(p,"axes"), lens:gl.getUniformLocation(p,"lens") };
+    const uniform = (name:string)=>gl.getUniformLocation(p,name);
+    return { p, cloudTime:uniform("cloudTime"), phase:uniform("phase"), shift:uniform("shift"),
+      axes:uniform("axes"), lens:uniform("lens"), sun:uniform("sun"), lightSpace:uniform("lightSpace") };
   }
   const sky = program(skyVertex,skyFragment);
   const world = program(surfaceVertex,surfaceFragment);
@@ -116,16 +170,73 @@ export function renderer(gl: WebGL2RenderingContext, scene: WorldScene, quads: U
   }
   const solidVAO=bind(0), waterVAO=scene.water?bind(opaque):null;
   gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+
+  // Texture units: 0 materials, 1 weather, 2 panoramic cube, 3 sun depth.
+  // Aim for a texel per texture pixel, with a smaller allocation on touch devices.
+  const caster=program(casterVertex,casterFragment);
+  const diagonal=Math.hypot(scene.size[0],scene.size[2]);
+  const mobile=globalThis.matchMedia?.("(pointer: coarse)").matches;
+  const limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  const width=Math.min(limit,mobile?1792:3584,Math.ceil((diagonal+2)*16));
+  const height=Math.min(limit,mobile?1280:2560,Math.ceil((scene.size[1]+diagonal*.58+2)*16));
+  const shadow=gl.createFramebuffer();
+  const map=gl.createTexture();
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_2D,map);
+  gl.texStorage2D(gl.TEXTURE_2D,1,gl.DEPTH_COMPONENT24,width,height);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_COMPARE_FUNC,gl.LEQUAL);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,shadow);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,map,0);
+  gl.drawBuffers([gl.NONE]);
+  gl.readBuffer(gl.NONE);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE) throw Error("shadow map");
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  gl.uniform1i(gl.getUniformLocation(world.p,"shadowMap"),3);
+  const bias=gl.getUniformLocation(world.p,"normalBias");
+  let phase=NaN;
+  // A still sun allows orbit, zoom and wind changes to reuse the depth map.
+  // A spherical frame also shares this pass between its six camera directions.
+  function illuminate(time:number, skyState?:Atmosphere) {
+    const next=skyState ? skyState.start+(skyState.end-skyState.start)*time : time;
+    if (next===phase) return;
+    phase=next;
+    const sun=sunDirection(phase);
+    const light=shadowCamera(scene.size,sun,width,height);
+    gl.useProgram(sky.p);
+    gl.uniform3fv(sky.sun,sun);
+    gl.useProgram(world.p);
+    gl.uniform3fv(world.sun,sun);
+    gl.uniformMatrix4fv(world.lightSpace,false,light.matrix);
+    gl.uniform3fv(bias,light.bias);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,shadow);
+    gl.viewport(0,0,width,height);
+    gl.enable(gl.DEPTH_TEST);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(caster.p);
+    gl.uniform3fv(caster.sun,sun);
+    gl.uniformMatrix4fv(caster.lightSpace,false,light.matrix);
+    gl.bindVertexArray(solidVAO);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,opaque);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  }
   function draw(eye:Vec, axes:number[], lx:number, ly:number, panX:number, panY:number, time:number, skyState?:Atmosphere) {
-    function use({p,phase,cloudTime,shift,axes:location,lens}:typeof sky) {
+    function use({p,phase:clock,cloudTime,shift,axes:location,lens}:typeof sky) {
       gl.useProgram(p);
-      gl.uniform1f(phase,skyState ? skyState.start+(skyState.end-skyState.start)*time : time);
+      gl.uniform1f(clock,phase);
       gl.uniform1f(cloudTime,time*(skyState?.wind??1));
       gl.uniformMatrix3fv(location,false,axes);
       gl.uniform2f(lens,lx,ly);
       gl.uniform2f(shift,panX,panY);
     }
-    if (!spherical) gl.viewport(0,0,canvas.width,canvas.height);
+    if (!spherical) {
+      illuminate(time,skyState);
+      gl.viewport(0,0,canvas.width,canvas.height);
+    }
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     use(world);
@@ -177,6 +288,7 @@ void main() {
   // Right, up and forward basis of each OpenGL cube face in camera space.
   const faces=[[-3,-2,1],[3,-2,-1],[1,3,2],[1,-3,-2],[1,-2,3],[-1,-2,-3]];
   return (eye:Vec, axes:number[], _lx:number, _ly:number, _x:number, _y:number, time:number,skyState?:Atmosphere)=>{
+    illuminate(time,skyState);
     gl.viewport(0,0,side,side);
     gl.bindFramebuffer(gl.FRAMEBUFFER,offscreen);
     for (let i=0;i<6;i++) {

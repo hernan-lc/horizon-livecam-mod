@@ -12,9 +12,13 @@ import StudioIcon from "./ui/StudioIcon.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 import WorldExport from "./WorldExport.vue";
 import FlightDesigner from "./FlightDesigner.vue";
+import WorldImport from "./WorldImport.vue";
+import WorldPublish from "./WorldPublish.vue";
 
-const { world: { base, open, hasLocal, hasDemo }, sequence: { selected } } = useCockpitContext();
-const designing = ref(false);
+const { world: { base, open, hasLocal, hasDemo, empty, fresh }, sequence: { selected } } = useCockpitContext();
+const designing = ref(fresh);
+const importing = ref(empty);
+const publishing = ref(false);
 const mode = ref<"local" | "web">(hasLocal ? "local" : "web");
 const frame = ref<HTMLIFrameElement>();
 const view = shallowRef<CameraView>();
@@ -107,6 +111,8 @@ watch(open, visible => {
   if (visible) source.value = viewer.value;
   else {
     designing.value = false;
+    importing.value = empty;
+    publishing.value = false;
     cancel();
   }
 });
@@ -126,8 +132,9 @@ onBeforeUnmount(() => {
   <template v-if="base">
     <IconButton id="world-open" icon="layers" size="sm" :label="t('world.title')"
       aria-haspopup="dialog" @click="show(mode)" />
-    <WorkspaceDialog v-model="open" class="world-panel" :class="{ designing }" :title="t('world.title')" title-id="world-title">
-      <FlightDesigner v-if="designing" :base="base" :mode="mode" :path-id="active?.id" :still="still" :view="view"
+    <WorkspaceDialog v-model="open" class="world-panel" :class="{ designing:designing || importing }" :title="t('world.title')" title-id="world-title">
+      <WorldImport v-if="open && importing" :base="base" @close="empty ? open=false : importing=false" />
+      <FlightDesigner v-else-if="designing" :base="base" :mode="mode" :path-id="active?.id" :still="still" :view="view"
         @close="previewDesign()" @apply="previewDesign" />
       <div v-else class="scene-toolbar">
         <div v-if="hasLocal" role="group" :aria-label="t('world.materials')" class="scene-materials">
@@ -140,6 +147,14 @@ onBeforeUnmount(() => {
         </div>
         <span v-else class="scene-web">{{ t("world.web") }}</span>
         <div class="scene-tools">
+          <button id="world-import" type="button" :aria-label="t('crop.open')" :title="t('crop.open')" @click="importing=true">
+            <StudioIcon name="upload"/><span>{{ t("crop.open") }}</span>
+          </button>
+          <button v-if="hasPath" id="world-publish" type="button" :aria-label="t('pages.title')" :title="t('pages.title')" @click="publishing=true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 18H6a5 5 0 0 1-.8-9.94A7 7 0 0 1 18.8 9.2 4.5 4.5 0 0 1 18 18h-1M12 21V10m-4 4 4-4 4 4"/>
+            </svg><span>{{ t("pages.short") }}</span>
+          </button>
           <button v-if="active || still" id="world-original" type="button"
             :aria-label="t('world.original')" :title="t('world.original')" :disabled="!!pending" @click="changeScene(false)">
             <StudioIcon name="undo" /><span>{{ t('world.original') }}</span>
@@ -164,9 +179,10 @@ onBeforeUnmount(() => {
           <p>{{ t(hasPath ? "world.movieMaterials" : "world.materialNote") }}</p>
         </aside>
       </div>
-      <iframe v-if="open && !designing" id="world-viewer" :key="source" ref="frame" class="world-frame"
+      <WorldPublish v-if="publishing" :base="base" :path-id="active?.id" @close="publishing=false"/>
+      <iframe v-if="open && !designing && !importing" id="world-viewer" :key="source" ref="frame" class="world-frame"
         :title="t('world.title')" :src="source" referrerpolicy="no-referrer" allowfullscreen />
-      <div v-show="!designing" class="scene-controls" :class="{ 'with-shot': !!frames }">
+      <div v-show="!designing && !importing" class="scene-controls" :class="{ 'with-shot': !!frames }">
         <div class="world-track">
           <button id="world-design" type="button" :disabled="!!pending" @click="designing = true">
             <StudioIcon name="edit" />{{ t('world.design') }}
@@ -266,6 +282,7 @@ onBeforeUnmount(() => {
 .scene-tools :is(button:enabled, a):hover, #world-edit:hover { color: var(--scene-ink); background: var(--scene-raised); }
 .scene-tools svg, .world-track svg { width: 17px; height: 17px; flex-shrink: 0; }
 .scene-tools button:has(span) { padding-inline: 10px; }
+#world-publish { color:var(--scene-accent); }
 #scene-help {
   position: fixed;
   margin: 0;
@@ -351,6 +368,7 @@ onBeforeUnmount(() => {
   #world-use-path { justify-self: end; }
 }
 @media (max-width: 470px) {
+  #world-external { display:none; }
   .world-panel :deep(#world-title) { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; margin: 0; }
   .scene-toolbar { padding-left: 8px; }
   .scene-tools :is(button, a) { min-width: 34px; }
@@ -358,6 +376,10 @@ onBeforeUnmount(() => {
   #world-design { padding-inline: 10px; }
   .scene-controls.with-shot #world-edit { flex: 1 1 40%; justify-content: start; }
   .scene-smooth { min-height: 40px; }
+}
+@media (max-width: 370px) {
+  #world-help { display:none; }
+  .scene-tools :is(button, a) { min-width:30px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .world-panel :is(button, a), .scene-smooth input::before { transition: none; }

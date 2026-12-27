@@ -8,9 +8,9 @@ const help = "bun run studio:demo [--port 0]\nRun bun run build:web first. Downl
 const source = "https://nglmercer.github.io/horizon-livecam-mod/";
 // Pins cover the bytes as published, before JSON parsing or gzip inflation.
 const files = {
-  "scene.json": { length: 1373, sha256: "173bd8ca764adfc2344b2d3219d4c69a05b3d8ada2c821c51c6a1d73c115d31d" },
-  "surface.gz": { length: 420328, sha256: "f09e83ff8bd067e7b5c1ac5cd42f39b63bbbc13b61836317751332f930ed6ae8" },
-  "palette.gz": { length: 21922, sha256: "6df9a48603dbe61ed5f5338bdb24841b768a05c62df896fab17f3ab11866cfba" },
+  "scene.json": { length: 1373, sha256: "4d2fff941fc2c8f820195583e6f19129c814fdbe5b94b3d9484b5bc9bfa8c355" },
+  "surface.gz": { length: 417716, sha256: "2460ada1a07e9b14d813cf56f5e0611677c466b97a178eb82c8b4e874ab998e3" },
+  "palette.gz": { length: 26345, sha256: "ed923b00f3765c6d3351f4c6d52711ad0fe5b7025e8cb76e4c3335f276120280" },
 };
 
 export async function verifiedBytes(name: string, response: Response, pin: { length: number; sha256: string }) {
@@ -81,7 +81,10 @@ async function main() {
   const [sx, sy, sz] = web.scene.size;
   const folder = join(import.meta.dir, "../recordings/3d");
   await mkdir(folder, { recursive: true });
-  const { base } = serve(web, undefined, port, { x: 0, y: 0, z: 0, sx, sy, sz }, folder);
+  const { base, close } = serve(web, undefined, port, { x: 0, y: 0, z: 0, sx, sy, sz }, folder);
+  const exit=()=>void close().finally(()=>process.exit(0));
+  process.once("SIGINT",exit);
+  process.once("SIGTERM",exit);
   console.log("Studio: " + base + "studio/");
   console.log("Web:    " + base + "web/");
   console.log("Set your publisher and public contact in the flight editor before sharing.");

@@ -147,3 +147,43 @@ test("leaf clusters keep species-specific silhouettes and mostly opaque canopies
     expect(holes).toBeLessThan(32);
   }
 });
+
+test("building finishes and timber variants have distinct opaque tiles independent of palette order", async () => {
+  const names = ["oak_planks", "cherry_planks", "mangrove_planks", "stripped_oak_log", "oak_log",
+    "bookshelf", "bricks", "stone_bricks", "mossy_stone_bricks", "deepslate_tiles", "cobblestone",
+    "deepslate", "diamond_ore", "deepslate_diamond_ore", "red_sandstone", "oxidized_cut_copper",
+    "blue_concrete", "blue_concrete_powder", "blue_terracotta", "blue_glazed_terracotta"];
+  const { rgba } = await buildMaterials(names);
+  const reversed = (await buildMaterials([...names].reverse())).rgba;
+  const unique = new Set<string>();
+  for (let i = 0; i < names.length; i++) {
+    const tile = rgba.subarray(i * 1024, (i+1) * 1024);
+    const offset = (names.length-1-i)*1024;
+    expect(tile).toEqual(reversed.subarray(offset, offset+1024));
+    expect(tile.every((v, j) => j % 4 !== 3 || v === 255)).toBe(true);
+    unique.add(Buffer.from(tile).toString("base64"));
+  }
+  expect(unique.size).toBe(names.length);
+});
+
+test("cutout plants and panes leave holes with crisp alpha and paired stems meet at block edges", async () => {
+  const names = ["tall_grass_top", "tall_grass_bottom", "tall_seagrass_top", "tall_seagrass_bottom",
+    "vine", "fern", "oak_sapling", "red_tulip", "red_mushroom", "sugar_cane", "iron_bars", "cyan_stained_glass"];
+  const { rgba } = await buildMaterials(names);
+  const alpha = rgba.filter((_, i) => i % 4 === 3);
+  for (let i = 0; i < names.length; i++)
+    expect(new Set(alpha.subarray(i * 256, (i+1) * 256))).toEqual(new Set([0, 255]));
+  for (const i of [256, 768]) expect(alpha.slice(i-16, i)).toEqual(alpha.slice(i, i+16));
+});
+
+test("grass top and side meet in a green fringe over warm dirt, with visible relief on bark", async () => {
+  const { rgba } = await buildMaterials(["grass_block_top", "grass_block_side", "oak_log"]);
+  const green = (i: number) => rgba[i+1] > rgba[i];
+  for (let x = 0; x < 16; x++) {
+    expect(green(x*4)).toBe(true);
+    expect(green(1024+x*4)).toBe(true);
+    expect(green(1024+(15*16+x)*4)).toBe(false);
+  }
+  const reds = rgba.subarray(2048).filter((_, i) => i % 4 === 0);
+  expect(Math.max(...reds)-Math.min(...reds)).toBeGreaterThan(60);
+});

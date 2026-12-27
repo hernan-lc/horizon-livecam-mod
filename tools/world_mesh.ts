@@ -1,7 +1,7 @@
 /** Bake a static exterior surface. No world coordinates or complete block array leave this module. */
 type Volume = { blocks: Uint16Array; palette: string[] };
 type Size = { sx: number; sy: number; sz: number };
-enum Kind { Outside, Solid, Air, Leaf, Water, Plant, Fence, Lantern, Decal }
+enum Kind { Outside, Solid, Air, Leaf, Glass, Water, Plant, Fence, Lantern, Decal, Pane, Cover, Wall }
 const submerged = /^(kelp|kelp_plant|seagrass|tall_seagrass)$/;
 const paired = /^(tall_grass|tall_seagrass|large_fern|peony|rose_bush|sunflower|lilac)$/;
 const plants = /^(grass|short_grass|fern|bush|firefly_bush|dead_bush|sugar_cane|poppy|dandelion|cornflower|allium|blue_orchid|azure_bluet|oxeye_daisy|lily_of_the_valley|wither_rose|torchflower|red_mushroom|brown_mushroom)$|_(tulip|sapling)$/;
@@ -9,7 +9,11 @@ const plants = /^(grass|short_grass|fern|bush|firefly_bush|dead_bush|sugar_cane|
 function kind(name: string) {
   if (/^(air|cave_air|void_air|barrier|light|structure_void)$/.test(name)) return Kind.Air;
   if (name === "water" || name === "bubble_column" || submerged.test(name)) return Kind.Water;
-  if (name.endsWith("_leaves") || name === "glass" || name.endsWith("_stained_glass")) return Kind.Leaf;
+  if (name.endsWith("_leaves")) return Kind.Leaf;
+  if (name === "glass" || name.endsWith("_stained_glass") || name === "tinted_glass") return Kind.Glass;
+  if (name === "glass_pane" || name.endsWith("_stained_glass_pane") || name === "iron_bars") return Kind.Pane;
+  if (name === "snow" || name.endsWith("_carpet")) return Kind.Cover;
+  if (name.endsWith("_wall")) return Kind.Wall;
   if (name.endsWith("_fence")) return Kind.Fence;
   if (name === "lantern" || name === "soul_lantern") return Kind.Lantern;
   if (/^(leaf_litter|vine|glow_lichen|lily_pad)$/.test(name)) return Kind.Decal;
@@ -19,9 +23,24 @@ function kind(name: string) {
 
 function faceTexture(name: string, axis: number) {
   const up = axis === 2, down = axis === 3;
+  // Region imports only retain block names. Reuse the underlying material
+  // for shaped blocks even when facing and half are not available.
+  if (/_(stairs|slab|wall|fence)$/.test(name)) {
+    name = name.replace(/_(stairs|slab|wall|fence)$/, "");
+    if (/^(oak|dark_oak|pale_oak|birch|spruce|jungle|cherry|acacia|bamboo|mangrove|crimson|warped)$/.test(name))
+      return name + "_planks";
+    if (/(^|_)(brick|tile)$/.test(name)) name += "s";
+    if (name === "quartz") name = "quartz_block";
+  }
   if (name === "grass_block" || name === "podzol" || name === "mycelium" || name === "dirt_path")
     return down ? "dirt" : name + (up ? "_top" : "_side");
-  if (name.endsWith("_log") && (up || down)) return name + "_top";
+  if (/_log$|^(stripped_)?(crimson|warped)_stem$/.test(name) && (up || down)) return name + "_top";
+  if (name.endsWith("_wood")) return name.replace(/_wood$/, "_log");
+  if (name === "bookshelf" && (up || down)) return "oak_planks";
+  if (name === "snow_block") return "snow";
+  if (name === "hay_block") return up || down ? "hay_block_top" : "hay_block_side";
+  if (name === "cactus" || name === "quartz_block")
+    return name + (up ? "_top" : down ? "_bottom" : "_side");
   if ((name === "sandstone" || name === "red_sandstone") && (up || down))
     return name + (up ? "_top" : "_bottom");
   if (name === "bee_nest") return name + (up ? "_top" : down ? "_bottom" : axis === 4 ? "_front" : "_side");
@@ -61,8 +80,9 @@ function merge(mask: Float64Array, w: number, h: number,
 
 const normals = [174, 224, 255, 139, 211, 187]; // +X, -X, +Y, -Y, +Z, -Z
 function lit(face: number, light: number) {
-  // A few shadow bands keep flat sheets mergeable.
-  return Math.round(normals[face] * (.60 + .10 * Math.round(light / 64)));
+  // Coarse, gentle ambient skylight keeps surfaces mergeable. The moving
+  // sun and its directional shadows are evaluated by the renderer.
+  return Math.round(normals[face] * (.8 + .025 * Math.round(light / 32)));
 }
 
 /** Each quad is minXYZ/maxXYZ in 16ths, axis, texture, packed flags and daylight (0..255).
@@ -79,9 +99,8 @@ export function meshVolume({ blocks, palette }: Volume, { sx, sy, sz }: Size) {
   const types = palette.map(kind);
   const cells = new Uint8Array(Y * (sy+2)), ids = new Uint16Array(cells.length);
   const visible = new Uint8Array(cells.length), occluder = new Uint8Array(cells.length);
-  const sun = new Uint8Array(cells.length), depth = new Uint8Array(sx*sz);
+  const sky = new Uint8Array(cells.length), depth = new Uint8Array(sx*sz);
   for (let y = sy - 1; y >= 0; y--) {
-    const ray = Y - (y & 1) + (y % 4 === 0 ? Z : 0);
     for (let z = 0; z < sz; z++) for (let x = 0; x < sx; x++) {
       const p = start + x + y*Y + z*Z;
       const id = blocks[x + sx*(z + sz*y)];
@@ -94,9 +113,11 @@ export function meshVolume({ blocks, palette }: Volume, { sx, sy, sz }: Size) {
       cells[p] = depth[column] === 5 ? Kind.Solid : type;
       ids[p] = id;
       occluder[p] = +(type === Kind.Solid || type === Kind.Leaf);
-      const light = cells[p+ray] ? sun[p+ray] : 255;
-      sun[p] = type === Kind.Solid ? 0 : type === Kind.Leaf ? light * .56 :
-        type === Kind.Water ? light * .87 : light;
+      const light = y === sy - 1 ? 255 : sky[p+Y];
+      // A local contact shadow must not follow a flying object all the way
+      // to the ground. Restore open skylight within nine clear blocks.
+      sky[p] = type === Kind.Solid ? 0 : type === Kind.Leaf ? light * .68 :
+        type === Kind.Water ? light * .87 : Math.min(255, light + 29);
     }
   }
   // Flood from the sky. A sealed void must not contribute geometry or texture names.
@@ -111,7 +132,7 @@ export function meshVolume({ blocks, palette }: Volume, { sx, sy, sz }: Size) {
   for (let z = 0; z < sz; z++) for (let x = 0; x < sx; x++) {
     const top = start + x + (sy-1)*Y + z*Z;
     visible[top+Y] = 1;
-    sun[top+Y] = 255;
+    sky[top+Y] = 255;
     visit(top);
   }
   for (let i = 0; i < end; i++) {
@@ -139,8 +160,9 @@ export function meshVolume({ blocks, palette }: Volume, { sx, sy, sz }: Size) {
       for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
         const p = origin + i*du + j*dv;
         const type = cells[p], q = p + offsets[axis];
-        if (!visible[q] || (type !== Kind.Solid && type !== Kind.Leaf && type !== Kind.Water)) continue;
-        if (type !== Kind.Solid && (type === cells[q] || cells[q] === Kind.Leaf)) continue;
+        if (!visible[q] || (type !== Kind.Solid && type !== Kind.Leaf && type !== Kind.Glass && type !== Kind.Water)) continue;
+        if (type !== Kind.Solid && (type === cells[q] || cells[q] === Kind.Leaf ||
+            (type === Kind.Water && cells[q] === Kind.Glass))) continue;
         const id = ids[p], water = types[id] === Kind.Water;
         const tex = byId[id] ??= texture(water ? "water_still" : faceTexture(palette[id], axis));
         if (water && type === Kind.Solid) {
@@ -148,10 +170,10 @@ export function meshVolume({ blocks, palette }: Volume, { sx, sy, sz }: Size) {
           continue;
         }
         const wet = type === Kind.Water;
-        const flags = wet ? 2 : (type === Kind.Leaf ? 1 : 0) | (occlusion(occluder, q, du, dv) << 8);
+        const flags = wet ? 2 : (type === Kind.Leaf || type === Kind.Glass ? 1 : 0) | (occlusion(occluder, q, du, dv) << 8);
         const lowered = wet && cells[p+Y] !== Kind.Water && axis !== 3;
         // The 41-bit key is an exact integer. A positive shade distinguishes it from air.
-        mask[j*w+i] = lit(axis, sun[q]) + flags * 256 + tex * 2**24 + Number(lowered) * 2**40;
+        mask[j*w+i] = lit(axis, sky[q]) + flags * 256 + tex * 2**24 + Number(lowered) * 2**40;
       }
       merge(mask, w, h, (key, x, y, width, height) => {
         const lo = [0,0,0], hi = [0,0,0];
@@ -172,7 +194,7 @@ export function meshVolume({ blocks, palette }: Volume, { sx, sy, sz }: Size) {
     const p = queue[i], type = cells[p], name = palette[ids[p]];
     if (type < Kind.Plant && (type !== Kind.Water || !submerged.test(name))) continue;
     const x = ((p % Z)-1)*16, y = (Math.floor(p/Y)-1)*16, z = (Math.floor((p % Y)/Z)-1)*16;
-    const light = sun[p];
+    const light = sky[p];
     const solid = (q: number) => cells[q] === Kind.Solid || cells[q] === Kind.Fence;
     function box(a: number, b: number, c: number, w: number, h: number, l: number,
       tex: number, omit = 0, shade?: number) {
@@ -184,8 +206,35 @@ export function meshVolume({ blocks, palette }: Volume, { sx, sy, sz }: Size) {
         quads.push(...lo, ...hi, face, tex, 0, shade ?? lit(face, light));
       }
     }
-    if (type === Kind.Fence) {
-      const tex = texture(name.replace(/_fence$/, "_planks"));
+    if (type === Kind.Cover) {
+      const base = name.endsWith("moss_carpet") ? name.replace(/_carpet$/, "_block") : name.replace(/_carpet$/, "_wool");
+      const height = name === "snow" ? 2 : 1;
+      let omit = 0;
+      for (const face of [0,1,3,4,5]) {
+        const q = p+offsets[face];
+        if (cells[q] === Kind.Solid || (face !== 3 && cells[q] === Kind.Cover && ids[q] === ids[p])) omit |= 1 << face;
+      }
+      box(0,0,0,16,height,16,texture(base),omit);
+    } else if (type === Kind.Pane) {
+      // Two-sided cutouts, joined at the block centre. A lone pane is a cross.
+      const tex = texture(name.replace(/_pane$/, ""));
+      const connects = (q: number) => cells[q] === Kind.Solid || cells[q] === Kind.Pane || cells[q] === Kind.Glass;
+      const left = connects(p-1), right = connects(p+1), back = connects(p-Z), front = connects(p+Z);
+      const isolated = !left && !right && !back && !front;
+      if (left || right || isolated) quads.push(x+(right && !left ? 8 : 0), y, z+8,
+        x+(left && !right ? 8 : 16), y+16, z+8, 4, tex, 1, lit(4, light));
+      if (back || front || isolated) quads.push(x+8, y, z+(front && !back ? 8 : 0),
+        x+8, y+16, z+(back && !front ? 8 : 16), 0, tex, 1, lit(0, light));
+    } else if (type === Kind.Wall) {
+      const tex = texture(faceTexture(name, 0));
+      const connects = (q: number) => cells[q] === Kind.Solid || cells[q] === Kind.Wall;
+      box(4,0,4,8,16,8,tex,(connects(p+Y) ? 4 : 0) | (connects(p-Y) ? 8 : 0));
+      if (connects(p-1)) box(0,0,5,4,13,6,tex,3);
+      if (connects(p+1)) box(12,0,5,4,13,6,tex,3);
+      if (connects(p-Z)) box(5,0,0,6,13,4,tex,48);
+      if (connects(p+Z)) box(5,0,12,6,13,4,tex,48);
+    } else if (type === Kind.Fence) {
+      const tex = texture(faceTexture(name, 0));
       box(6, 0, 6, 4, 16, 4, tex, (solid(p+Y) ? 4 : 0) | (solid(p-Y) ? 8 : 0));
       for (const h of [6,12]) {
         // The ends meet a post, a solid neighbour, or a continuation of the same rail.

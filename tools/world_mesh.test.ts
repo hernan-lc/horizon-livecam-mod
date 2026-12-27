@@ -57,17 +57,64 @@ test("corner occlusion follows low X, low Z first on horizontal faces", () => {
   expect(top.ao).toBe(1 | (1 << 2) | (1 << 4) | (3 << 6));
 });
 
-test("foliage passes partial sunlight and solid roofs cast a darker shadow", () => {
+test("soft vertical skylight passes through leaves and glass with no baked directional shadow", () => {
   const world = scene(8, 5, 8);
   world.set(3, 0, 3, "dirt");
   const light = () => world.mesh().find(f => f.axis === 2 && f.name === "dirt")!.shade;
   const open = light();
-  world.set(2, 3, 3, "oak_leaves");
+  world.set(2, 3, 3, "stone");
+  expect(light()).toBe(open);
+  world.set(3, 3, 3, "glass");
+  expect(light()).toBe(open);
+  world.set(3, 3, 3, "oak_leaves");
   const leaves = light();
   expect(world.mesh().find(f => f.name === "oak_leaves")?.material).toBe(1);
-  world.set(2, 3, 3, "yellow_wool");
+  world.set(3, 3, 3, "yellow_wool");
   expect(light()).toBeLessThan(leaves);
+  expect(light()).toBeGreaterThan(open * .75);
   expect(leaves).toBeLessThan(open);
+});
+
+test("local contact shade fades out below high silhouettes", () => {
+  const world = scene(5, 14, 5);
+  world.set(2, 0, 2, "grass_block");
+  const light = () => world.mesh().find(f => f.name === "grass_block_top")!.shade;
+  const open = light();
+  world.set(2, 12, 2, "red_wool");
+  expect(light()).toBe(open);
+  world.set(2, 6, 2, "red_wool");
+  const middle = light();
+  expect(middle).toBeLessThan(open);
+  world.set(2, 2, 2, "red_wool");
+  expect(light()).toBeLessThan(middle);
+});
+
+test("snow and carpets sit on the floor, with one layer of material visible at their edges", () => {
+  const world = scene(5, 4, 5);
+  world.layer(0, "stone");
+  world.set(1, 1, 1, "snow");
+  world.set(2, 1, 1, "red_carpet");
+  world.set(3, 1, 1, "red_carpet");
+  const faces = world.mesh().filter(f => f.name !== "stone");
+  expect(faces.filter(f => f.axis === 2).map(f => f.y).sort()).toEqual([17,17,18]);
+  expect(faces.some(f => f.axis === 3)).toBe(false);
+  expect(faces.filter(f => f.name === "red_wool" && f.axis <= 1).map(f => f.x)).toEqual([32,64]);
+});
+
+test("connected panes use two-sided partial rectangles and walls reuse shaped building materials", () => {
+  const world = scene(6, 4, 5);
+  world.set(1, 1, 1, "cyan_stained_glass_pane");
+  world.set(2, 1, 1, "cyan_stained_glass_pane");
+  world.set(3, 1, 1, "oak_stairs");
+  world.set(2, 1, 3, "stone_brick_wall");
+  world.set(3, 1, 3, "stone_brick_wall");
+  const faces = world.mesh();
+  const panes = faces.filter(f => f.material === 1);
+  expect(panes.map(f => [f.name, f.x, f.X, f.z, f.Z])).toEqual([
+    ["cyan_stained_glass", 24, 32, 24, 24], ["cyan_stained_glass", 32, 48, 24, 24],
+  ]);
+  expect(faces.some(f => f.name === "oak_planks")).toBe(true);
+  expect(faces.some(f => f.name === "stone_bricks" && f.Y-f.y === 13)).toBe(true);
 });
 
 test("shallow water exposes the bed while deep water omits buried geometry", () => {

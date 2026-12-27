@@ -58,7 +58,8 @@ export function useCockpit() {
   // Both the header and the preview stage open this same local scene.
   const meta = typeof document !== "undefined" ? document.querySelector<HTMLMetaElement>('meta[name="livecam-world"]') : null;
   const base = worldBase(meta?.content);
-  const world = { base, open: ref(!!base), hasLocal: meta?.dataset.local === "1", hasDemo: meta?.dataset.path === "1" };
+  const world = { base, open: ref(!!base), hasLocal: meta?.dataset.local === "1", hasDemo: meta?.dataset.path === "1",
+    empty: meta?.dataset.empty === "1", fresh: meta?.dataset.fresh === "1" };
   const viewerUrlInput = ref("");
   const viewerUrl = ref(L.loadViewerUrl(storage));
   // Preview-first: a saved viewer URL is shown immediately on load;

@@ -18,7 +18,8 @@ const emit = defineEmits<{
 }>();
 
 const svg = ref<SVGSVGElement>();
-const full = ref(false);
+// Start a two-point flight with the whole crop in reach, including distant landmarks.
+const full = ref(props.frames.length===2);
 const span = 230;
 const limit = (n: number, max: number) => Math.max(0, Math.min(max, n));
 const coordinate = (n: number, size: number) => limit(Math.round(n * 100) / 100, size - .01);

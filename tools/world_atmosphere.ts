@@ -1,5 +1,15 @@
 /// <reference lib="dom" />
 
+/** Sun path shared by the sky, the light's orthographic camera and all materials. */
+export function sunDirection(phase: number): [number,number,number] {
+  const t = Math.max(0, Math.min(1, (phase-.205)/.795));
+  const z = -2 + 2.723*t*t*(3-2*t);
+  const y = .69 - .614*phase;
+  const horizontal = 1 / Math.hypot(1, y);
+  const x = horizontal / Math.hypot(1, z);
+  return [x, y*horizontal, z*x];
+}
+
 /**
  * Two periodic fields drive voxel heights, the shadows cast by the clouds
  * and water ripples. Build once and sample the field on a coarse grid.
@@ -59,12 +69,7 @@ const atmosphere = `
 uniform float phase;
 uniform float cloudTime;
 uniform sampler2D weather;
-
-// The atmosphere, reflected sky and sunlit faces share one lighting state.
-vec3 sunDirection() {
-  vec2 bearing=normalize(vec2(1.,mix(-2.,.723,smoothstep(.205,1.,phase))));
-  return normalize(vec3(bearing.x,.69-.614*phase,bearing.y));
-}
+uniform vec3 sun;
 vec2 wind() { return vec2(7.,14.)+vec2(19.5,-5.)*cloudTime; }
 const float grid=36.;
 const float height=5.6;
@@ -159,7 +164,6 @@ ${atmosphere}
 
 void main() {
   vec3 d=normalize(axes*vec3(screen*lens+shift,1.));
-  vec3 sun=sunDirection();
   float mu=dot(d,sun);
   float warm=goldenHour();
   vec3 rgb=clearSky(d.y,mu,warm);
@@ -184,6 +188,9 @@ void main() {
 export const surfaceFragment = `#version 300 es
 precision highp float;
 uniform highp sampler2DArray atlas;
+uniform highp sampler2DShadow shadowMap;
+uniform mat4 lightSpace;
+uniform vec3 normalBias;
 uniform vec3 eye;
 uniform vec2 extent;
 in vec3 tex;
@@ -193,30 +200,49 @@ flat in int material;
 flat in vec3 faceNormal;
 out vec4 color;
 ${atmosphere}
+
+// Four hardware-filtered depth comparisons cover a three-texel footprint.
+// Bias along the actual receiver normal so grazing sunlight stays stable.
+float sunlight(vec3 normal) {
+  vec3 receiver=world+normal*dot(abs(normal),normalBias);
+  vec3 p=(lightSpace*vec4(receiver,1.)).xyz;
+  p.z-=.000015;
+  vec2 d=.5/vec2(textureSize(shadowMap,0));
+  return .25*(texture(shadowMap,vec3(p.xy+d,p.z)) +
+              texture(shadowMap,vec3(p.xy-d,p.z)) +
+              texture(shadowMap,vec3(p.xy+vec2(-d.x,d.y),p.z)) +
+              texture(shadowMap,vec3(p.xy+vec2(d.x,-d.y),p.z)));
+}
 void main(){
   vec4 px=texture(atlas,tex);
   if (material!=2 && px.a<.44) discard;
   vec3 delta=world-eye;
   float dist=length(delta);
   vec3 ray=delta/max(.01,dist);
-  vec3 sun=sunDirection();
   float warm=goldenHour();
   float mu=dot(ray,sun);
 
   // Project the same weather system onto the terrain, independent of the
   // viewer's orientation. A low mip level softens the moving penumbra.
   vec2 coord=((world.xz-extent*.5)*.106+wind()+sun.xz*(height/max(.3,sun.y)))/grid;
-  float shadow=smoothstep(.436,.60,textureLod(weather,coord,2.6).r);
-  float facing=max(0.,dot(faceNormal,sun));
+  float cloudShade=smoothstep(.436,.60,textureLod(weather,coord,2.6).r);
+  vec3 normal=faceNormal;
+  if (material==3 && dot(normal,sun)<0.) normal=-normal;
+  float facing=max(0.,dot(normal,sun));
+  // Fade through grazing incidence when the sun crosses a vertical wall.
+  float direct=facing>.001?sunlight(normal)*smoothstep(.001,normal.y>.99?.075:.17,facing):0.;
+  float diffuse=material==3?.38:facing;
   vec3 ambient=mix(vec3(.18,.21,.34),vec3(.24,.19,.332),warm);
   vec3 fill=mix(vec3(1.018,1.025,1.036),vec3(1.04,.837,.79),warm);
   vec3 lighting=mix(ambient,fill,light);
-  lighting+=vec3(1.,.77,.411)*(.21+.39*warm)*facing*light;
-  lighting*=1.-vec3(.188,.166,.102)*shadow;
+  vec3 shade=mix(vec3(.68,.755,.89),vec3(.695,.714,.89),warm);
+  lighting*=mix(shade,vec3(1.),direct);
+  lighting+=vec3(1.,.77,.411)*(.21+.39*warm)*diffuse*light*direct;
+  lighting*=1.-vec3(.188,.166,.102)*cloudShade*mix(.28,1.,direct);
   lighting*=mix(.90,1.035,smoothstep(.36,.95,light));
   vec3 rgb=px.rgb*lighting;
   float grazing=1.-abs(dot(faceNormal,ray));
-  rgb+=sunColor(warm)*grazing*grazing*.14*facing*light;
+  rgb+=sunColor(warm)*grazing*grazing*.14*facing*light*direct;
 
   if (material==2) {
     vec2 waves=texture(weather,world.xz*vec2(.18,.052)+wind()*.055).rg-.5;
@@ -231,7 +257,7 @@ void main(){
     }
     rgb=mix(rgb,sky,.235+.55*fresnel*fresnel);
     rgb+=vec3(.015,.08,.069)*(1.-fresnel);
-    rgb+=sunColor(warm)*smoothstep(.9925,.9999,alignment)*1.45;
+    rgb+=sunColor(warm)*smoothstep(.9925,.9999,alignment)*1.45*direct;
   }
   vec2 edge=abs(world.xz/extent*2.-1.);
   float fade=smoothstep(.72,.997,max(edge.x,edge.y));

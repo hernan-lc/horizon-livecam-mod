@@ -14,15 +14,39 @@ server mod moves the camera. The optional local Studio helper can
 **[Open the 20-second flight](https://nglmercer.github.io/horizon-livecam-mod/)** · [Build and edit your own flight](docs/web-3d.md)
 
 Look around as the camera passes the balloons. Drag to turn, scroll or pinch
-to zoom, and scrub the timeline to see clouds and shadows move toward sunset.
+to zoom, and scrub the timeline to watch the clouds and the balloons' shadows
+move across the landscape as the sun sets.
 The browser draws the scene in WebGL 2 using a compact mesh and original
 materials. Visitors need no game installation or account.
 
-To edit this demo without a saved world, run `bun install --frozen-lockfile`,
-`bun run build:web` and `bun run studio:demo`. Open the printed Studio URL,
-then **Escena 3D → Editar vuelo**. Move keys on the overhead
-map, aim in the preview and adjust the light and wind. Choose **Aplicar vuelo**
-to try the result, then export an interactive web ZIP or a flat or 360° MP4.
+### Make a flight from a saved world
+
+The local 3D editor works offline after setup, without a running game or Horizon server.
+
+```sh
+bun install --frozen-lockfile
+bun run build:web
+bun run studio:3d
+```
+
+Open the printed Studio URL. After setup you can also launch the picker
+with [LiveCam-Studio.sh](LiveCam-Studio.sh) on Linux or macOS, or run
+`bun run studio:3d --open` to open the local URL in your browser.
+Choose a modern Java Edition or Horizon world
+folder or select its overworld `.mca` files. If a scene is already open,
+choose **Escena 3D → Abrir mundo**. Drag the square on the map, resize it by
+its corners and use the wheel to zoom. Choose **Crear recorrido** to start
+with two editable camera points.
+
+To edit Entre globos without a saved world, run `bun run studio:demo` after
+setup. This downloads the verified scene data. Choose **Editar vuelo**.
+
+Move points on the overhead map, aim in the preview and adjust the light
+and wind. Choose **Aplicar vuelo** to try the result. Export **ZIP web**
+or a flat or 360° MP4. To share the interactive flight directly, use
+**Publicar → Revisar publicación** and confirm the destination in
+[GitHub Pages](docs/web-3d.md#publish-from-studio). Only the public
+viewer files go to Pages. The saved world and soundtrack stay local.
 
 ## Demo: The Lookout
 

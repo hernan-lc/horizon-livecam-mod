@@ -2,6 +2,7 @@
 import { open, readdir, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { gunzipSync, inflateSync } from "node:zlib";
+import { buildMaterials } from "./world_materials";
 
 type Bounds = { x: number; y: number; z: number; sx: number; sy: number; sz: number };
 type Section = { y?: number; names?: string[]; indices?: Buffer };
@@ -124,6 +125,59 @@ async function read(file: FileHandle, offset: number, size: number) {
   return out;
 }
 
+function locationOf(location: number) {
+  const sector = location >>> 8, count = location & 255;
+  if (sector < 2 || count === 0) throw Error("Invalid Anvil location");
+  return { sector, count };
+}
+
+/** Check the sector table before making an uploaded region available to the builder. */
+export async function validateRegion(path: string) {
+  const file = await open(path, "r");
+  try {
+    const size = (await file.stat()).size;
+    if (size < 2 * SECTOR || size % SECTOR) throw Error("Invalid Anvil region size");
+    const header = await read(file, 0, SECTOR);
+    const used = new Uint8Array(size / SECTOR);
+    for (let i = 0; i < 1024; i++) {
+      const value = header.readUInt32BE(i * 4);
+      if (!value) continue;
+      const { sector, count } = locationOf(value);
+      if (sector + count > used.length) throw Error("Truncated Anvil region");
+      for (let j = sector; j < sector + count; j++) {
+        if (used[j]) throw Error("Overlapping Anvil sectors");
+        used[j] = 1;
+      }
+    }
+  } finally { await file.close(); }
+}
+
+async function readChunk(file: FileHandle, location: number) {
+  const { sector, count } = locationOf(location);
+  return decode(await read(file, sector * SECTOR, count * SECTOR));
+}
+
+// Since 1.16, values never straddle two longs. Each long starts at its
+// least significant bit, with padding above the last whole index.
+function paletteIndex(size: number, indices?: Buffer) {
+  if (size === 1) return () => 0;
+  const bits = Math.max(4, Math.ceil(Math.log2(size)));
+  const perWord = Math.floor(64 / bits), mask = (1 << bits) - 1;
+  if (!indices || indices.length !== 8 * Math.ceil(4096 / perWord)) throw Error("Invalid packed block states");
+  return (i: number) => {
+    const offset = Math.floor(i / perWord) * 8, shift = (i % perWord) * bits;
+    let id: number;
+    if (shift >= 32) id = indices.readUInt32BE(offset) >>> (shift - 32);
+    else {
+      id = indices.readUInt32BE(offset + 4) >>> shift;
+      if (shift + bits > 32) id |= indices.readUInt32BE(offset) << (32 - shift);
+    }
+    id &= mask;
+    if (id >= size) throw Error("Invalid block palette index");
+    return id;
+  };
+}
+
 async function regionDirectory(path: string) {
   for (const dir of [join(path, "dimensions/minecraft/overworld/region"), join(path, "region"), path]) {
     try {
@@ -158,28 +212,12 @@ export async function readVolume(worldPath: string, bounds: Bounds): Promise<{ b
     if (section.y === undefined || !names) return;
     const by = section.y * 16;
     if (by >= y + sy || by + 16 <= y || (names.length === 1 && names[0] === "air")) return;
-    // Since 1.16, values never straddle two longs. Each long starts at its
-    // least significant bit, with padding above the last whole index.
-    const bits = Math.max(4, Math.ceil(Math.log2(names.length)));
-    const perWord = Math.floor(64 / bits), mask = (1 << bits) - 1;
-    if (names.length > 1 && indices?.length !== 8 * Math.ceil(4096 / perWord))
-      throw Error("Invalid packed block states");
+    const index = paletteIndex(names.length, indices);
     const lookup: number[] = [];
     for (let wy = Math.max(y, by); wy < Math.min(y + sy, by + 16); wy++) {
       for (let wz = Math.max(z, bz); wz < Math.min(z + sz, bz + 16); wz++) {
         for (let wx = Math.max(x, bx); wx < Math.min(x + sx, bx + 16); wx++) {
-          let id = 0;
-          if (indices && names.length > 1) {
-            const i = (wy - by) * 256 + (wz - bz) * 16 + wx - bx;
-            const offset = Math.floor(i / perWord) * 8, shift = (i % perWord) * bits;
-            if (shift >= 32) id = indices.readUInt32BE(offset) >>> (shift - 32);
-            else {
-              id = indices.readUInt32BE(offset + 4) >>> shift;
-              if (shift + bits > 32) id |= indices.readUInt32BE(offset) << (32 - shift);
-            }
-            id &= mask;
-            if (id >= names.length) throw Error("Invalid block palette index");
-          }
+          const id = index((wy - by) * 256 + (wz - bz) * 16 + wx - bx);
           blocks[wx - x + sx * (wz - z + sz * (wy - y))] = lookup[id] ??= intern(names[id]);
         }
       }
@@ -199,13 +237,101 @@ export async function readVolume(worldPath: string, bounds: Bounds): Promise<{ b
           if (bx >= x + sx || bz >= z + sz || bx + 16 <= x || bz + 16 <= z) continue;
           const location = header.readUInt32BE(index * 4);
           if (!location) continue;
-          const sector = location >>> 8, count = location & 255;
-          if (sector < 2 || count === 0) throw Error("Invalid Anvil location");
-          const chunk = new Chunk(decode(await read(file, sector * SECTOR, count * SECTOR)));
+          const chunk = new Chunk(await readChunk(file, location));
           for (const section of chunk.sections()) copy(section, bx, bz);
         }
       } finally { await file.close(); }
     }
   }
   return { blocks, palette };
+}
+
+const SIDE = 512, AREA = SIDE * SIDE, EMPTY = -32768;
+const invisible = /^(air|barrier|light|structure_void)$/;
+
+function mapMaterial(name: string) {
+  if (/^(kelp|kelp_plant|seagrass|tall_seagrass|bubble_column)$/.test(name)) return "water";
+  if (name === "grass_block" || name.endsWith("_log")) return name + "_top";
+  return /^[a-z0-9_-]{1,128}$/.test(name) ? name : "stone";
+}
+
+// Use the viewer's original materials, averaging only visible texels. No game assets needed.
+async function mapColors(names: string[]) {
+  const { rgba } = await buildMaterials(names);
+  return names.map((_, i) => {
+    let r = 0, g = 0, b = 0, weight = 0;
+    for (let j = i * 1024; j < (i + 1) * 1024; j += 4) {
+      const alpha = rgba[j + 3];
+      weight += alpha;
+      r += rgba[j] * alpha;
+      g += rgba[j + 1] * alpha;
+      b += rgba[j + 2] * alpha;
+    }
+    return weight ? [r / weight, g / weight, b / weight] : [128, 136, 142];
+  });
+}
+
+/** A 512×512 tile in X + Z*512 order, RGBA8 followed by top block Y as signed
+ * little-endian shorts. Unexplored columns are transparent with height -32768.
+ * Work one chunk at a time so the preview never needs a full 3D region volume. */
+export async function readRegionMap(path: string, signal?: AbortSignal) {
+  const heights = new Int16Array(AREA).fill(EMPTY);
+  const materials = new Uint16Array(AREA);
+  const palette = new Map([["stone", 0]]);
+  function intern(name: string) {
+    const key = mapMaterial(name);
+    if (!palette.has(key) && palette.size < 1024) palette.set(key, palette.size);
+    return palette.get(key) ?? 0;
+  }
+  const file = await open(path, "r");
+  try {
+    const header = await read(file, 0, SECTOR);
+    let decoded = 0;
+    for (let i = 0; i < 1024; i++) {
+      const location = header.readUInt32BE(i * 4);
+      if (!location) continue;
+      signal?.throwIfAborted();
+      const bytes = await readChunk(file, location);
+      decoded += bytes.length;
+      if (decoded > 512 * 1024 * 1024) throw Error("Anvil region too large to preview");
+      const sections = new Chunk(bytes).sections().sort((a, b) => (b.y ?? 0) - (a.y ?? 0));
+      const base = (i & 31) * 16 + (i >> 5) * 16 * SIDE;
+      let left = 256;
+      for (const { y, names, indices } of sections) {
+        if (!left) break;
+        if (y === undefined || !names || (names.length === 1 && invisible.test(names[0]))) continue;
+        const index = paletteIndex(names.length, indices);
+        const lookup: number[] = [];
+        for (let c = 0; c < 256; c++) {
+          const pixel = base + (c & 15) + (c >> 4) * SIDE;
+          if (heights[pixel] !== EMPTY) continue;
+          for (let layer = 15; layer >= 0; layer--) {
+            const id = index(layer * 256 + c);
+            const color = lookup[id] ??= invisible.test(names[id]) ? -1 : intern(names[id]);
+            if (color < 0) continue;
+            heights[pixel] = y * 16 + layer;
+            materials[pixel] = color;
+            left--;
+            break;
+          }
+        }
+      }
+    }
+  } finally { await file.close(); }
+  const colors = await mapColors([...palette.keys()]);
+  const result = new Uint8ClampedArray(AREA * 6);
+  const data = new DataView(result.buffer, AREA * 4);
+  for (let p = 0; p < AREA; p++) {
+    const y = heights[p];
+    data.setInt16(p * 2, y, true);
+    if (y === EMPTY) continue;
+    // Low north-west light makes ridges legible, ignoring missing neighboring chunks.
+    const north = p < SIDE || heights[p - SIDE] === EMPTY ? y : heights[p - SIDE];
+    const west = p % SIDE === 0 || heights[p - 1] === EMPTY ? y : heights[p - 1];
+    const light = 1 + Math.max(-.31, Math.min(.21, (y - north) * .08 + (y - west) * .055));
+    const color = colors[materials[p]];
+    for (let c = 0; c < 3; c++) result[p * 4 + c] = color[c] * light;
+    result[p * 4 + 3] = 255;
+  }
+  return new Uint8Array(result.buffer);
 }
