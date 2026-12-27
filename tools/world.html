@@ -38,6 +38,30 @@ small{font-size:11px;line-height:1.4;text-shadow:0 1px 3px #000;max-width:100%;o
 @media(max-width:570px){nav{gap:0;padding:3px}button{width:37px;height:40px}output{width:42px;padding-right:4px;font-size:12px}select{font-size:12px;padding-left:10px;padding-right:27px;height:38px}label svg{right:7px;top:10px}#source{font-size:9px}small{font-size:9px}.hint{display:none}}
 @media(max-height:650px){.hint{display:none}}
 @media(max-height:490px){header{padding:12px 14px 30px}h1{font-size:19px}footer{padding-top:30px;padding-bottom:6px;gap:3px}small,#publisher{font-size:9px}.hint{display:none}button{height:32px}}
+.movie header,.movie footer{display:none}
+.flight nav{padding:6px 10px;max-width:100%;gap:2px}
+#transport{display:flex;align-items:center;gap:10px;pointer-events:auto;font-size:13px;font-weight:570;font-variant-numeric:tabular-nums}
+#play{background:#adf2d1;color:#112a2b;border-radius:12px}
+#play:hover{background:#d9ffec}
+#play.playing .resume,#play:not(.playing) .pause{display:none}
+#seek{width:clamp(90px,24vw,420px);direction:ltr;margin:0;background:transparent;appearance:none;height:30px}
+#seek::-webkit-slider-runnable-track{height:4px;background:linear-gradient(to right,#adf2d1 var(--played,0%),#ffffff4d var(--played,0%));border-radius:4px}
+#seek::-webkit-slider-thumb{appearance:none;height:12px;width:12px;background:#adf2d1;border-radius:50%;margin-top:-4px}
+#speed{padding:0 7px;font-size:13px;text-align:center;border-right:1px solid #ffffff38;min-width:49px;height:29px}
+.flight #zoom{width:clamp(84px,10vw,130px)}
+@media(max-width:760px){
+.flight nav{display:grid;grid-template-columns:auto 1fr auto auto auto auto;gap:0 2px;padding:6px;width:min(94vw,440px)}
+#transport{grid-column:1/-1;padding-bottom:5px;border-bottom:1px solid #ffffff28;gap:7px}
+#speed{border:none;padding:0}
+#seek,.flight #zoom{min-width:26px;width:100%}
+#play{flex:none}
+.flight .hint{display:none}
+}
+@media(max-height:480px) and (max-width:760px){
+.flight nav{display:flex;width:min(98vw,680px)}
+#transport{border:0;flex:1;min-width:0;padding:0}
+.flight #zoom,.flight #magnification,#speed{display:none}
+}
 </style>
 </head>
 <body>
@@ -47,8 +71,18 @@ small{font-size:11px;line-height:1.4;text-shadow:0 1px 3px #000;max-width:100%;o
 <label hidden><select id="view" aria-label="Punto de interés"></select><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></label>
 </header>
 <footer>
-<span class="hint">Arrastra para orbitar · Rueda para acercar · Mayús + arrastre para encuadrar</span>
+<span id="hint" class="hint">Arrastra para orbitar · Rueda para acercar · Mayús + arrastre para encuadrar</span>
 <nav aria-label="Cámara">
+<div id="transport" hidden>
+<button id="play" title="Reproducir" aria-label="Reproducir">
+<svg class="resume" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l14-8Z"/></svg>
+<svg class="pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14M16 5v14"/></svg>
+</button>
+<span id="elapsed">0:00</span>
+<input id="seek" aria-label="Tiempo del recorrido" type="range" min="0" value="0" step="0.01">
+<span id="total"></span>
+<select id="speed" aria-label="Velocidad"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
+</div>
 <button id="minus" title="Alejar (−)" aria-label="Alejar"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
 <input id="zoom" type="range" min="6" max="82" step="0.1" value="54" aria-label="Campo visual">
 <button id="plus" title="Acercar (+)" aria-label="Acercar"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>

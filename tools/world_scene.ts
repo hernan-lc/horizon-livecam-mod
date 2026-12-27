@@ -1,3 +1,4 @@
+import type { CameraPath } from "./world_path";
 /** Only this small, relative scene description goes to the browser. */
 export type Point = [number, number, number];
 export interface Camera {
@@ -14,6 +15,7 @@ export interface View extends Camera {
   distance: number;
 }
 export interface WorldScene {
+  path?: CameraPath;
   title: string;
   publisher: string;
   contact: string;

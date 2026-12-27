@@ -16,6 +16,8 @@ try {
   page.on("pageerror",e=>errors.push(e.message));
   page.setDefaultTimeout(15_000);
   await page.goto(url.href);
+  await page.locator("#world-viewer").waitFor();
+  if (await page.locator("#world-still").count()) await page.locator("#world-still").click();
   const frame=page.frameLocator("#world-viewer");
   const link=page.locator("#world-download");
   const ready=async()=>frame.locator("#heading").filter({hasText:/./}).waitFor();

@@ -2,6 +2,8 @@ import { dirname, join } from "node:path";
 import { mkdir, realpath, stat } from "node:fs/promises";
 import JSZip from "jszip";
 import { optBool, optInt, optString, parseArgv, requiredString, UsageError } from "./args";
+import { movieEndpoint } from "./world_exports";
+import { relativePath, type CameraPath } from "./world_path";
 import { buildMaterials } from "./world_materials";
 import { readVolume } from "./world_region";
 import { meshVolume } from "./world_mesh";
@@ -35,6 +37,7 @@ export function sceneSettings(cfg: Record<string, unknown>, box: Bounds) {
   const views = cfg.views ?? [{target: origin.map((v,i)=>v+Math.floor(size[i]/2))}];
   if (!Array.isArray(views) || !views.length || views.length > 32) throw new UsageError("Expected 1..32 views");
   return {
+    path: cfg.path === undefined ? undefined : relativePath(cfg.path,box),
     title: label(cfg.title,"LiveCam 3D"), publisher: label(cfg.publisher,""), contact: label(cfg.contact,""), size,
     views: views.map((v,i): View => {
       if (!Array.isArray(v?.target) || v.target.length !== 3 || !v.target.every(Number.isFinite))
@@ -87,6 +90,7 @@ export async function webZip(site: Site, query = new URLSearchParams()) {
   if (site.scene.local) throw new Error("Private materials cannot be exported");
   const override = cameraOverride(site.scene, query);
   const scene = structuredClone(site.scene);
+  if (query.get("still")==="1") delete scene.path;
   if (override) {
     scene.initial = override.index;
     Object.assign(scene.views[scene.initial], override.camera);
@@ -145,16 +149,26 @@ const mime = {
   "scene.json":"application/json", "surface.gz":"application/gzip", "palette.gz":"application/gzip",
 };
 
-export function serve(web: Site, preview: Site | undefined, port = 0) {
+export function serve(web: Site, preview: Site | undefined, port = 0, box?: Bounds, folder="recordings/3d") {
+  const movies=movieEndpoint(folder);
+  // Private, per-session cache. An archive contains only the selected relative route.
+  const paths=new Map<string,CameraPath>();
+  function resolveScene(scene: WorldScene, params: URLSearchParams) {
+    if (params.get("still")==="1") return {...scene,path:undefined};
+    const key=params.get("path");
+    if (!key) return scene;
+    const path=paths.get(key);
+    return path ? {...scene,path} : undefined;
+  }
   const base="/"+crypto.randomUUID()+"/";
   const dist=join(import.meta.dir,"../web/dist");
   const sites = new Map([["web", entries(web)]]);
   if (preview) sites.set("local", entries(preview));
   const server=Bun.serve({
-    hostname:"127.0.0.1", port,
+    hostname:"127.0.0.1", port, maxRequestBodySize:4*1024*1024,
     async fetch(req, server) {
       const url=new URL(req.url);
-      if (req.method !== "GET" || req.headers.get("host") !== "127.0.0.1:"+server.port ||
+      if (req.headers.get("host") !== "127.0.0.1:"+server.port ||
           (req.headers.has("origin") && req.headers.get("origin")!==url.origin))
         return new Response("Forbidden",{status:403});
       const headers = new Headers({
@@ -165,15 +179,37 @@ export function serve(web: Site, preview: Site | undefined, port = 0) {
       const missing=()=>new Response("Not found",{status:404,headers});
       if (!url.pathname.startsWith(base)) return missing();
       const path=url.pathname.slice(base.length);
+      if (path==="movie" || path.startsWith("movie/")) {
+        const viewer=new URL(base+"web/",server.url);
+        return movies(req,headers,path,viewer,id=>(id ? paths.get(id) : web.scene.path)?.frames.at(-1)?.t);
+      }
+      if (path==="path" && req.method==="POST" && box) {
+        if (req.headers.get("origin")!==url.origin || req.headers.get("content-type")?.split(";")[0]!=="application/json")
+          return new Response("Forbidden",{status:403,headers});
+        let route: CameraPath;
+        try {
+          const input=await req.json().catch(()=>null);
+          route=relativePath(input,box);
+        } catch(error) {
+          return Response.json({error:(error as Error).message},{status:400,headers});
+        }
+        const id=crypto.randomUUID();
+        if (paths.size>=12) paths.delete(paths.keys().next().value!);
+        paths.set(id,route);
+        return Response.json({id},{headers});
+      }
+      if (req.method!=="GET") return missing();
       if (path==="web.zip") {
+        const scene=resolveScene(web.scene,url.searchParams);
+        if (!scene) return missing();
         headers.set("Content-Type","application/zip");
         headers.set("Content-Disposition",'attachment; filename="livecam-3d.zip"');
-        return new Response((await webZip(web,url.searchParams)).slice(), {headers});
+        return new Response((await webZip({...web,scene},url.searchParams)).slice(), {headers});
       }
       if (path==="studio/") {
         const page=Bun.file(join(dist,"index.html"));
         if (!await page.exists()) return new Response("Run bun run build:web first",{status:503});
-        const meta='<meta name="livecam-world" content="'+base+'" data-local="'+(preview?"1":"0")+'">';
+        const meta='<meta name="livecam-world" content="'+base+'" data-local="'+(preview?"1":"0")+'" data-path="'+(web.scene.path?"1":"0")+'">';
         headers.set("Content-Type",mime["index.html"]);
         return new Response((await page.text()).replace("</head>",meta+"</head>").replaceAll('"/assets/', '"'+base+'assets/'),{headers});
       }
@@ -185,6 +221,10 @@ export function serve(web: Site, preview: Site | undefined, port = 0) {
       const name=(file||"index.html") as keyof typeof mime;
       if (!site || file===undefined || extra.length || !Object.hasOwn(mime,name)) return missing();
       headers.set("Content-Type",mime[name]);
+      if (name==="scene.json") {
+        const scene=resolveScene(mode==="local" ? preview!.scene : web.scene,url.searchParams);
+        return scene ? Response.json(scene,{headers}) : missing();
+      }
       return new Response(site[name],{headers});
     },
   });
@@ -211,7 +251,7 @@ async function main() {
   console.log("Web ZIP: "+out+" ("+archive.length+" bytes)");
   if (!web.scene.publisher || !web.scene.contact) console.warn("Set publisher and contact in --config before sharing.");
   if (optBool(args,"build-only")) return;
-  const {base}=serve(web,preview,optInt(args,"port")??0);
+  const {base}=serve(web,preview,optInt(args,"port")??0,box,dirname(out));
   console.log("Studio: "+base+"studio/");
   if (preview) console.log("Local:  "+base+"local/");
   console.log("Web:    "+base+"web/");
