@@ -98,6 +98,18 @@ async function capture(control: Control, width: number, file: string, pose: Retu
   return png;
 }
 
+/** A single panorama without starting FFmpeg, moving the player or retaining a file. */
+export async function captureStill(control: Control, folder: string, width: 2048 | 4096) {
+  if (/[\r\n]/.test(folder)) throw new Error("Invalid output directory");
+  await mkdir(folder, { recursive: true });
+  const dir = await mkdtemp(join(folder, ".still-"));
+  try {
+    return await capture(control, width, join(dir, "panorama.png"), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 export async function renderSpherical(
   plan: RenderPlan, control: Control, output: string,
   signal: AbortSignal, progress: (frames: number) => void,

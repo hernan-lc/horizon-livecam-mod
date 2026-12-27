@@ -57,6 +57,8 @@ https://github.com/user-attachments/assets/9db010f8-23ca-4de7-9f76-9d6bb8aa367c
 | Set time, weather or spectator mode | [Optional Minecraft operator controls](docs/minecraft-controls.md) |
 | Record and review a sequence | **Record sequence** in desktop Chrome, then open **Saved takes** inside Studio |
 | Record a 360° video | [**360° video**](docs/video-360.md) for a player view, paused replay or supported camera path. Preview by dragging, then download a 2:1 spherical MP4 |
+| Publish a lightweight panorama | [**Web viewer**](docs/web-360.md) exports a static website from a single still or selected views, without a video or a game client |
+| Watch a saved 360° MP4 | [**Open 360° MP4**](docs/video-360.md#play-a-saved-mp4-in-studio) in Studio or run `bun run studio:360 --preview video.mp4` without a running game |
 | Pilot the configured spectator from a local agent | [Scoped camera token and JSON CLI](docs/camera-agent.md) |
 | Watch or stream the shot | Horizon Web or the native client; capture the rendered view in OBS |
 | Save a replay for later | Horizon's client-side `studio record` to save an `.mcpr` packet replay |

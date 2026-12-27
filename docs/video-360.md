@@ -16,6 +16,34 @@ the paused replay, rendered and downloaded the clip through the visible
 controls, then verified 96 frames at 4096 × 2048 and 24 fps locally.
 It did not use a dedicated server or upload the clip to YouTube.
 
+## Play a saved MP4 in Studio
+
+Select **360° video → Open 360° MP4** (**Vídeo 360° → Abrir MP4 360°**)
+and choose a local 2:1 equirectangular recording. This works in the
+embedded editor, even after the rendering session has ended. Studio uses
+a browser object URL and does not upload the file. The viewer checks the
+aspect ratio, which alone does not establish that the file has spherical
+metadata. Use the [upload checks](#upload-and-verify) to confirm it.
+
+Press Play or focus the panorama and press Space. Drag to look around,
+use Home to recenter and enable **Loop** to keep exploring a short shot.
+Fullscreen is available on supported browsers. Closing the dialog pauses
+the video. Reopen it to restart, or use **Close video** to clear the file.
+
+To open an existing file directly in a fresh editor, run these commands
+in the LiveCam checkout. This mode needs Bun and a browser with H.264
+playback. It does not require Horizon, FFmpeg or a game socket.
+
+```sh
+bun install --frozen-lockfile
+bun run build:web
+bun run studio:360 --preview "/path/to/recording.mp4"
+```
+
+Open the private loopback link from the terminal. This read-only server
+serves the editor and the selected video. Keep the link private and stop
+the process with Ctrl+C when done.
+
 ## Choose a source
 
 | Studio source | What moves | When to use it |
@@ -75,8 +103,9 @@ worlds, without running a dedicated server.
    further captures after the current Horizon command returns. A replay
    stays paused at the last sampled frame.
 7. Drag the preview, use the arrow keys or touch to look around. Home
-   recenters the view and Space toggles playback. The preview requires
-   WebGL 2 and H.264 playback. **Download MP4** works independently.
+   recenters the view and Space toggles playback. If WebGL 2 is disabled,
+   Studio uses a lower-resolution software preview. This does not change
+   the exported video. **Download MP4** works independently.
    Completed videos remain in `recordings/360/` after the helper exits.
 
 Keep the link, socket, recording links and any server token private.
@@ -94,7 +123,8 @@ frame and stops if they differ from the requested pose. This prevents
 saving a stationary player view in place of a moving shot.
 
 For a project path, use a client that includes
-[Horizon PR #29013](https://github.com/horizon-rust/horizon/pull/29013).
+[the merged camera fix](https://github.com/horizon-rust/horizon/commit/f2440ac76591a2bdc4b74a8475a56f76e259daea)
+from [Horizon PR #29013](https://github.com/horizon-rust/horizon/pull/29013).
 We tested the patched 26.4.1 client in a local world by creating a
 two-key shot in Studio, rendering 24 frames at 2048 × 1024, playing
 the result in the interactive viewer and decoding the downloaded MP4.

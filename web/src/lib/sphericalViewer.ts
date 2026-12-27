@@ -29,7 +29,7 @@ void main() {
 
 export function createSphericalView(canvas: HTMLCanvasElement) {
   const gl = canvas.getContext("webgl2", { alpha: false, depth: false, antialias: false });
-  if (!gl) throw new Error("WebGL 2 unavailable");
+  if (!gl) return softwareView(canvas);
   const program = gl.createProgram();
   const texture = gl.createTexture();
   const dispose = () => {
@@ -61,6 +61,7 @@ export function createSphericalView(canvas: HTMLCanvasElement) {
     const limit = gl.getParameter(gl.MAX_TEXTURE_SIZE);
     let initialized = false;
     return {
+      maxDimension: gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number,
       dispose,
       upload(video: HTMLVideoElement) {
         if (video.videoWidth > limit) throw new Error("Panorama exceeds texture size");
@@ -80,4 +81,60 @@ export function createSphericalView(canvas: HTMLCanvasElement) {
     dispose();
     throw error;
   }
+}
+
+// Some embedded browsers disable WebGL. Keep the CPU preview small and
+// reuse the ray-to-texel map until the viewport or viewing direction changes.
+function softwareView(canvas: HTMLCanvasElement) {
+  const output = canvas.getContext("2d", { alpha: false });
+  const texture = document.createElement("canvas");
+  texture.width = 1536;
+  texture.height = 768;
+  const source = texture.getContext("2d", { alpha: false, willReadFrequently: true });
+  if (!output || !source) throw new Error("Canvas unavailable");
+  let pixels: Uint32Array | undefined;
+  let frame: ImageData | undefined;
+  let indices = new Uint32Array(0);
+  let lastYaw = NaN, lastPitch = NaN;
+  return {
+    maxDimension: 640,
+    dispose() {
+      texture.width = texture.height = 0;
+      pixels = frame = undefined;
+    },
+    upload(video: HTMLVideoElement) {
+      source.drawImage(video, 0, 0, texture.width, texture.height);
+      pixels = new Uint32Array(source.getImageData(0, 0, texture.width, texture.height).data.buffer);
+    },
+    draw(yaw: number, pitch: number) {
+      const { width, height } = canvas;
+      if (!pixels || !width || !height) return;
+      if (!frame || width !== frame.width || height !== frame.height) {
+        frame = output.createImageData(width, height);
+        indices = new Uint32Array(width * height);
+        lastYaw = NaN;
+      }
+      if (lastYaw !== yaw || lastPitch !== pitch) {
+        const sin = Math.sin(pitch), cos = Math.cos(pitch);
+        for (let y = 0; y < height; y++) {
+          const dy = (height - 2 * y - 1) / width;
+          const up = dy * cos + sin, forward = cos - dy * sin;
+          for (let x = 0; x < width; x++) {
+            const dx = (2 * x + 1 - width) / width;
+            const lon = Math.atan2(dx, forward) + yaw;
+            const lat = Math.atan2(up, Math.sqrt(dx * dx + forward * forward));
+            const u = 0.5 + lon / (2 * Math.PI);
+            const tx = Math.floor((u - Math.floor(u)) * texture.width);
+            const ty = Math.min(texture.height - 1, Math.floor((0.5 - lat / Math.PI) * texture.height));
+            indices[y * width + x] = ty * texture.width + tx;
+          }
+        }
+        lastYaw = yaw;
+        lastPitch = pitch;
+      }
+      const dest = new Uint32Array(frame.data.buffer);
+      for (let i = 0; i < dest.length; i++) dest[i] = pixels[indices[i]];
+      output.putImageData(frame, 0, 0);
+    },
+  };
 }

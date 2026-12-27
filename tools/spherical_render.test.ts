@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { planRender, renderSpherical, sampleEye } from "./spherical_render";
+import { captureStill, planRender, renderSpherical, sampleEye } from "./spherical_render";
 import { formatProject } from "../web/src/lib/studioProject";
 
 const player = { width: 2048, fps: 24, durationMs: 1000, project: null };
@@ -112,6 +112,18 @@ describe("renderSpherical", () => {
     frames = [];
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  integration("captures one still without moving the active camera or keeping a temporary PNG", async () => {
+    control.cameraActive = true;
+    const png = solidPng("red");
+    control.png = () => png;
+    expect((await captureStill(control, dir, 2048)).equals(png)).toBe(true);
+    expect(control.commands).toHaveLength(1);
+    expect(readdirSync(dir)).toEqual([]);
+    control.panoramaOverride = { width: 3000 };
+    await expect(captureStill(control, dir, 2048)).rejects.toThrow(/panorama/);
+    expect(readdirSync(dir)).toEqual([]);
+  });
 
   test("never moves a pre-existing camera or starts an already cancelled render", async () => {
     control.cameraActive = true;

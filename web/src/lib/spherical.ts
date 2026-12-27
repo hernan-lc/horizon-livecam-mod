@@ -15,14 +15,21 @@ function jobUrl(id: string) {
   return endpoint + "/" + id;
 }
 
-async function request<T = SphericalJob>(url: string, init?: RequestInit): Promise<T> {
+async function send(url: string, init?: RequestInit) {
   const headers = new Headers(init?.headers);
   const key = new URLSearchParams(location.hash.slice(1)).get("render");
   if (key) headers.set("X-LiveCam-Render", key);
   const res = await fetch(url, { ...init, headers, redirect: "error", cache: "no-store" });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data?.error || "Render unavailable");
-  return data;
+  if (!res.ok) throw new Error((await res.json())?.error || "Render unavailable");
+  return res;
+}
+
+export async function capturePanorama(width: number) {
+  return (await send(endpoint + "/still?width=" + width, { method: "POST" })).blob();
+}
+
+async function request<T = SphericalJob>(url: string, init?: RequestInit): Promise<T> {
+  return (await send(url, init)).json();
 }
 
 export function startSpherical(project: StudioProject | null, width: number, fps: number, durationMs?: number, replay = false) {
