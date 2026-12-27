@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { t } from "../i18n";
 import MinecraftPresets from "./MinecraftPresets.vue";
+import WorldPanel from "./WorldPanel.vue";
 import LocalePicker from "./LocalePicker.vue";
 import { computed } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
@@ -10,6 +11,7 @@ import IconButton from "./IconButton.vue";
 import StatusPill from "./ui/StatusPill.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 import ExportPanel from "./ExportPanel.vue";
+import SphericalPanel from "./SphericalPanel.vue";
 
 const cockpit = useCockpitContext();
 const { token, player, statusData, statusConnection, connectionOpen, exportOpen } = cockpit;
@@ -45,7 +47,9 @@ function connect(): void {
         <IconButton id="help-open" icon="help" size="sm" variant="ghost" :aria-label="t('workspace.help')" :title="t('workspace.help')" @click="cockpit.openHelp" />
         <IconButton icon="book" size="sm" variant="ghost" :aria-label="t('workspace.guide')" :title="t('workspace.guide')" @click="startEditorGuide" />
         <IconButton id="workspace-export" icon="download" :label="t('workspace.backups')" size="sm" :aria-label="t('workspace.backups')" @click="exportOpen = true" />
+        <WorldPanel />
       </div>
+      <SphericalPanel />
     </div>
     <WorkspaceDialog v-model="connectionOpen" :title="t('workspace.connectionTitle')" title-id="connection-title">
       <form class="space-y-3" @submit.prevent="connect">

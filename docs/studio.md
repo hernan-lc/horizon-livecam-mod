@@ -121,9 +121,10 @@ download anything you need to keep. You can still use manual preview
 capture in the same dialog. For browsers without Element Capture and
 separate-tab/native previews, use OBS.
 
-Studio is not yet a native MP4 renderer. See
-[Studio export options](studio-export-options.md) for the tradeoffs
-between a browser capture and a native render from the Horizon replay.
+For a 360° MP4, open **360° video** in the header and follow
+[the local renderer guide](video-360.md). It uses the native client's
+panorama command and FFmpeg. You can look around the finished video
+before downloading it. The browser takes above remain separate.
 
 After a regular move, **Stop camera path** cancels the path. After a timelapse, use
 **Stop timelapse** specifically and verify that the server returned

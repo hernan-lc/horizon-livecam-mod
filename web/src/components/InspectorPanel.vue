@@ -16,7 +16,7 @@ const { editingLocked } = cockpit.sequence;
   <div class="bg-zinc-950">
     <PanelSection :title="t('inspector.pose')" icon="camera" section-id="manual-camera">
       <p v-if="selectedKeyframe" class="inspector-selection">
-        <span class="uppercase">{{ t("timeline.key", { number: effectiveSelectedKeyframeIndex + 1 }) }}</span>
+        <span v-if="selectedKeyframe.name?.trim()">{{ t("timeline.key", { number: effectiveSelectedKeyframeIndex + 1 }) }}</span>
         <strong class="truncate">{{ labelKeyframe(selectedKeyframe, effectiveSelectedKeyframeIndex, t) }}</strong>
       </p>
       <label for="key-name" class="workspace-field mb-3">{{ t('inspector.keyName') }}

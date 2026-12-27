@@ -1,0 +1,88 @@
+/// <reference lib="dom" />
+/** End-to-end test against the balloon demo. Requires Playwright and FFmpeg. */
+import { chromium } from "playwright";
+import JSZip from "jszip";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { requiredString,parseArgv } from "./args";
+const studio=new URL(requiredString(parseArgv(process.argv.slice(2)),"studio"));
+assert.equal(studio.hostname,"127.0.0.1");
+assert.match(studio.pathname,/^\/[\w-]+\/studio\/$/);
+const browser=await chromium.launch({args:["--enable-unsafe-swiftshader","--enable-gpu","--ignore-gpu-blocklist","--use-gl=angle","--use-angle=vulkan","--enable-features=Vulkan"]});
+try {
+  const page=await browser.newPage({locale:"es-ES",viewport:{width:1312,height:870}});
+  const errors:string[]=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  page.setDefaultTimeout(20000);
+  await page.goto(studio.href);
+  const frame=page.frameLocator("#world-viewer");
+  const canvas=frame.locator("canvas");
+  const seek=frame.locator("#seek");
+  const time=async()=>Number(await seek.inputValue());
+  const play=frame.locator("#play");
+  await play.waitFor();
+  if ((await play.getAttribute("aria-label"))==="Pausar") await play.click();
+  await seek.fill("9");
+  await frame.locator("#elapsed").filter({hasText:"0:09"}).waitFor();
+  await play.click();
+  const before=await time();
+  const rect=await canvas.boundingBox();
+  assert(rect);
+  const x=rect.x+rect.width/2,y=rect.y+rect.height/2;
+  await page.mouse.move(x,y);
+  await page.mouse.down();
+  await page.mouse.move(x+80,y-40,{steps:3});
+  await page.mouse.up();
+  await page.mouse.wheel(0,-300);
+  await page.waitForFunction(()=>Number(document.querySelector<HTMLIFrameElement>("#world-viewer")!.contentDocument!
+    .querySelector<HTMLInputElement>("#zoom")!.value)<56);
+  await play.click();
+  await frame.locator("#play[aria-label=Reproducir]").waitFor();
+  const after=await time();
+  assert(after>before);
+  await frame.locator("#home").click();
+  assert.equal(await time(),after);
+  await page.locator("#world-web").click();
+  await frame.locator("#source").filter({hasText:"RECORRIDO"}).waitFor({state:"attached"});
+  assert(Math.abs(await time()-after)<.25);
+  console.log("Interactive camera and zoom while playing, pause, material switch",before,after);
+  await page.locator("#world-edit").click();
+  await page.locator("#timeline-new-shot").click();
+  for(const [x,y,z,yaw] of [[217.5,74,523.5,34],[210,76.8,525,34],[202,78.5,527,24]]) {
+    for (const [field,n] of Object.entries({x,y,z,yaw,pitch:0})) await page.locator("#"+field).fill(String(n));
+    await page.locator("#path-add-current").click();
+  }
+  await page.locator("#path-duration").fill("2");
+  await page.locator("#path-duration").press("Tab");
+  await page.locator("#world-open").click();
+  await page.locator("#world-smooth").check();
+  await page.locator("#world-use-path").click();
+  await page.locator("#world-viewer[src*='path=']").waitFor();
+  await frame.locator("#total").filter({hasText:"0:02"}).waitFor();
+  const link=await page.locator("#world-download").getAttribute("href");
+  assert(link?.includes("path="));
+  const zip=await JSZip.loadAsync(await (await fetch(new URL(link!,studio))).arrayBuffer());
+  const scene=JSON.parse(await zip.file("scene.json")!.async("string"));
+  assert.equal(scene.path.frames.length,3);
+  assert.equal(scene.path.smooth,true);
+  assert.equal(scene.path.frames[2].t,2);
+  assert.equal(scene.path.frames[0].x,105.5);
+  assert(!scene.local);
+  console.log("Editor keyframes, timings and relative path in ZIP passed");
+  await page.locator("#world-movie-format").selectOption("360");
+  await page.locator("#world-movie-start").click();
+  await page.locator("#world-movie-cancel").click();
+  await page.locator("#world-movie-format").selectOption("1080p");
+  await page.locator("#world-movie-start").click();
+  await page.locator("#world-movie-download").waitFor({timeout:120000});
+  const [download]=await Promise.all([page.waitForEvent("download"),page.locator("#world-movie-download").click()]);
+  const file=await download.path();
+  const probe=JSON.parse(execFileSync("ffprobe",["-v","error","-show_streams","-of","json",file],{encoding:"utf8"}));
+  const video=probe.streams[0];
+  assert.equal(video.width,1920);
+  assert.equal(video.height,1080);
+  assert.equal(Number(video.nb_frames),60);
+  assert.equal(video.codec_name,"h264");
+  assert.deepEqual(errors,[]);
+  console.log("MP4 cancellation and export of the edited shot passed",video.width,video.height,video.nb_frames);
+} finally { await browser.close(); }

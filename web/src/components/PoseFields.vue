@@ -14,9 +14,9 @@ const fields = [
 </script>
 
 <template>
-  <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
-    <label v-for="field in fields" :key="field.key" class="block min-w-0">
-      <span class="mb-1 block text-[10px] font-semibold tracking-widest text-zinc-500 uppercase">
+  <div class="grid grid-cols-6 gap-2">
+    <label v-for="field in fields" :key="field.key" class="block min-w-0" :class="'label' in field ? 'col-span-2' : 'col-span-3'">
+      <span class="mb-1 block text-xs font-medium text-zinc-400">
         {{ "label" in field ? field.label : t(field.labelKey) }}
       </span>
       <input

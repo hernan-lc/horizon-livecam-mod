@@ -1,4 +1,8 @@
-# Studio export options (design, not an implemented feature)
+# Flat video export options (design)
+
+For the implemented spherical workflow, see [360° video](video-360.md).
+The local helper supports native panoramas from a player, paused replay
+or camera path. The options below concern ordinary flat video.
 
 Recording a sequence through Studio saves the video the preview actually
 displayed. It is fast to watch back and does not require server-side

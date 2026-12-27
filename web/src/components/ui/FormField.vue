@@ -18,8 +18,8 @@ withDefaults(
     :title="hint"
   >
     <span
-      class="font-semibold tracking-widest text-zinc-500 uppercase"
-      :class="inline ? 'text-[10px]' : 'mb-1 block text-[10px]'"
+      class="text-xs font-medium text-zinc-400"
+      :class="{ 'mb-1 block': !inline }"
     >
       {{ label }}
     </span>
