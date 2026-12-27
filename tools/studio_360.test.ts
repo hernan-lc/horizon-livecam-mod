@@ -24,6 +24,8 @@ test("the 360 worker rejects cross-origin, unauthenticated, malformed and oversi
   expect((await worker.fetch(request("POST", "", input, { "content-type": "text/plain" }))).status).toBe(415);
   expect((await worker.fetch(request("POST", "", { ...input, durationMs: 601000 }))).status).toBe(400);
   expect((await worker.fetch(request("POST", "", { ...input, project: "foo" }))).status).toBe(400);
+  expect((await worker.fetch(request("POST", "/still?width=4096", undefined, { "x-livecam-render": "" }))).status).toBe(403);
+  expect((await worker.fetch(request("POST", "/still?width=8192"))).status).toBe(400);
   expect(ran).toBe(false);
 });
 
@@ -42,6 +44,7 @@ test("the worker serializes renders, reports progress, and awaits cancellation b
   const path = "/" + id;
   expect((await (await worker.fetch(request("GET"))).json()).id).toBe(id);
   expect((await worker.fetch(request("POST", "", input))).status).toBe(409);
+  expect((await worker.fetch(request("POST", "/still?width=2048"))).status).toBe(409);
   expect((await (await worker.fetch(request("GET", path))).json()).frames).toBe(3);
   expect((await worker.fetch(request("GET", path + "/video"))).status).toBe(404);
   await worker.fetch(request("DELETE", path));

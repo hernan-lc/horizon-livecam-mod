@@ -89,6 +89,16 @@ The CLI accepts only one source per test. Results stay in `recordings/360/`.
 The regular Bun tests use synthetic PNGs and a simulated native control
 surface. They never launch the game.
 
+To check the saved-file flow independently, use an existing 2:1 MP4
+longer than one second after building Studio:
+
+```sh
+bun run tools/check_spherical_preview.ts --file /path/to/recording.mp4
+```
+
+This exercises read-only streaming, drag, seek, playback, looping,
+fullscreen, the file picker, reopening and download in Chromium.
+
 ### Packet recording
 
 This separate harness needs the running dedicated server with LiveCam,

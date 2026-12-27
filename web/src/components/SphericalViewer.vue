@@ -6,8 +6,13 @@ import StudioIcon from "./ui/StudioIcon.vue";
 
 const props = defineProps<{ src: string }>();
 const hintId = useId();
+const player = ref<HTMLDivElement>();
+const loop = ref(false);
+const wrongShape = ref(false);
+const canExpand = ref(document.fullscreenEnabled);
 const canvas = ref<HTMLCanvasElement>();
 const video = ref<HTMLVideoElement>();
+defineExpose({ video });
 const failed = ref(false);
 const ready = ref(false);
 const playing = ref(false);
@@ -42,6 +47,11 @@ function unavailable() {
 function displayFrame() {
   const media = video.value;
   if (!media || !view || media.readyState < 2) return;
+  if (media.videoWidth !== 2 * media.videoHeight) {
+    wrongShape.value = true;
+    unavailable();
+    return;
+  }
   try {
     view.upload(media);
     view.draw(yaw, pitch);
@@ -131,12 +141,13 @@ function key(event: KeyboardEvent) {
 function load() {
   const surface = canvas.value;
   if (!surface || !video.value) return;
-  ready.value = playing.value = false;
+  ready.value = playing.value = wrongShape.value = false;
   position.value = duration.value = yaw = pitch = 0;
   try {
     view = createSphericalView(surface);
     observer = new ResizeObserver(() => {
-      const scale = Math.min(window.devicePixelRatio, 2);
+      if (!view) return;
+      const scale = Math.min(window.devicePixelRatio, 2, view.maxDimension / Math.max(surface.clientWidth, surface.clientHeight, 1));
       surface.width = Math.round(surface.clientWidth * scale);
       surface.height = Math.round(surface.clientHeight * scale);
       view?.draw(yaw, pitch);
@@ -145,6 +156,15 @@ function load() {
     video.value.src = props.src;
   } catch {
     unavailable();
+  }
+}
+
+async function fullscreen() {
+  try {
+    if (document.fullscreenElement === player.value) await document.exitFullscreen();
+    else await player.value?.requestFullscreen();
+  } catch {
+    canExpand.value = false;
   }
 }
 
@@ -158,9 +178,9 @@ watch(() => props.src, () => { release(); failed.value = false; load(); });
 </script>
 
 <template>
-  <div v-show="!failed" class="space-y-2">
-    <div class="relative aspect-video overflow-hidden rounded-md bg-black">
-      <video ref="video" muted playsinline preload="auto" aria-hidden="true"
+  <div ref="player" v-show="!failed" class="spherical-player space-y-2">
+    <div class="spherical-surface relative aspect-video overflow-hidden rounded-md bg-black">
+      <video ref="video" :loop="loop" muted playsinline preload="auto" aria-hidden="true"
         class="pointer-events-none absolute inset-0 h-full w-full opacity-0"
         @loadeddata="displayFrame" @seeked="displayFrame" @error="unavailable"
         @play="playing = true; schedule()" @pause="pause" @ended="pause" />
@@ -170,7 +190,7 @@ watch(() => props.src, () => { release(); failed.value = false; load(); });
         @webglcontextlost="unavailable" />
       <p v-if="!ready" role="status" class="absolute inset-0 grid place-items-center text-sm">{{ t('spherical.view.loading') }}</p>
     </div>
-    <div class="flex items-center gap-2">
+    <div class="flex flex-wrap items-center gap-2">
       <button type="button" class="workspace-button" :aria-label="playing ? t('spherical.view.pause') : t('spherical.view.play')"
         :title="playing ? t('spherical.view.pause') : t('spherical.view.play')" :disabled="!ready" @click="toggle">
         <svg v-if="playing" viewBox="0 0 24 24" class="size-4" aria-hidden="true"><path d="M8 4v16m8-16v16" stroke="currentColor" stroke-width="4" /></svg>
@@ -179,11 +199,18 @@ watch(() => props.src, () => { release(); failed.value = false; load(); });
       <input type="range" class="min-w-0 flex-1 accent-sky-300" :aria-label="t('spherical.view.seek')"
         :aria-valuetext="time(position)" min="0" :max="duration" step="0.01" :value="position"
         :disabled="!ready || !duration" @input="video && (video.currentTime = ($event.target as HTMLInputElement).valueAsNumber)" />
-      <span class="text-xs tabular-nums">{{ time(position) }} / {{ time(duration) }}</span>
+      <span class="whitespace-nowrap text-xs tabular-nums">{{ time(position) }} / {{ time(duration) }}</span>
       <button type="button" class="workspace-button" :title="t('spherical.view.center')" :aria-label="t('spherical.view.center')"
         :disabled="!ready" @click="look(0, 0)"><StudioIcon name="center" class="size-4" /></button>
+      <button v-if="canExpand" type="button" class="workspace-button" :title="t('spherical.view.fullscreen')"
+        :aria-label="t('spherical.view.fullscreen')" :disabled="!ready" @click="fullscreen">
+        <StudioIcon name="fullscreen" class="size-4" />
+      </button>
     </div>
-    <p :id="hintId" class="text-xs text-zinc-400">{{ t('spherical.view.hint') }}</p>
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+      <p :id="hintId" class="text-zinc-400">{{ t('spherical.view.hint') }}</p>
+      <label class="flex cursor-pointer items-center gap-1.5"><input v-model="loop" type="checkbox" class="accent-sky-300" />{{ t("spherical.view.loop") }}</label>
+    </div>
   </div>
-  <p v-if="failed" role="status" class="text-sm text-amber-200">{{ t('spherical.view.fallback') }}</p>
+  <p v-if="failed" role="status" class="text-sm text-amber-200">{{ t(wrongShape ? 'spherical.view.shape' : 'spherical.view.fallback') }}</p>
 </template>

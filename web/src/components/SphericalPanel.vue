@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref } from "vue";
 import { t } from "../i18n";
 import { useCockpitContext } from "../composables/useCockpit";
 import { useSphericalRender } from "../composables/useSphericalRender";
@@ -7,11 +7,38 @@ import { sphericalAvailable, sphericalDownload, sphericalPreview } from "../lib/
 import { timecode } from "../lib/pathTimeline";
 import IconButton from "./IconButton.vue";
 import SphericalViewer from "./SphericalViewer.vue";
+import TourExport from "./TourExport.vue";
 import WorkspaceDialog from "./WorkspaceDialog.vue";
 
 const { sequence, exportOpen } = useCockpitContext();
 const { shots, selectedId, canPlay, editingLocked } = sequence;
-const open = ref(false);
+// The read-only preview server provides one clip. Do not accept arbitrary
+// media URLs from the address bar or send user-selected files to a server.
+const initial = document.querySelector<HTMLMetaElement>('meta[name="livecam-360-preview"]');
+const preview = ref(initial ? { src: initial.content, name: initial.dataset.name ?? "360.mp4" } : null);
+const open = ref(!!preview.value);
+const web = ref(false);
+const viewer = ref<InstanceType<typeof SphericalViewer>>();
+const picker = ref<HTMLInputElement>();
+const fileError = ref(false);
+function clearPreview() {
+  web.value = false;
+  if (preview.value?.src.startsWith("blob:")) URL.revokeObjectURL(preview.value.src);
+  preview.value = null;
+  fileError.value = false;
+}
+onBeforeUnmount(clearPreview);
+
+function loadFile() {
+  const input = picker.value;
+  const file = input?.files?.[0];
+  if (!input || !file) return;
+  input.value = "";
+  fileError.value = !file.size || !/\.mp4$/i.test(file.name);
+  if (fileError.value) return;
+  clearPreview();
+  preview.value = { src: URL.createObjectURL(file), name: file.name };
+}
 const sources = ["player", "project", "replay"] as const;
 const source = ref<typeof sources[number]>("player");
 const duration = ref(5);
@@ -20,11 +47,13 @@ const fps = ref(30);
 const totalMs = computed(() => shots.value.reduce((sum, shot) => sum + Number(shot.duration), 0));
 const tooLong = computed(() => totalMs.value > 600_000);
 const { job, error, pending, running, start, refresh, cancel, reset } = useSphericalRender();
+const hasClip = computed(() => !!preview.value || job.value?.state === "done");
 const validDuration = computed(() => Number.isInteger(duration.value) && duration.value >= 1 && duration.value <= 600);
 const ready = computed(() => !running.value && (source.value === "project"
   ? canPlay.value && !tooLong.value && !editingLocked.value : validDuration.value));
 const progress = computed(() => job.value?.total ? Math.floor(100 * job.value.frames / job.value.total) : 0);
 const label = computed(() => {
+  if (preview.value) return t("spherical.ready");
   if (error.value || job.value?.state === "failed") return t("spherical.check");
   if (job.value?.state === "done") return t("spherical.ready");
   if (running.value) return `360° · ${progress.value}%`;
@@ -49,10 +78,16 @@ function render() {
 
 <template>
   <IconButton id="spherical-open" icon="sphere" variant="primary" size="sm"
-    :label="label" :title="t('spherical.title')" :aria-label="label" aria-haspopup="dialog" @click="open = true" />
-  <WorkspaceDialog v-model="open" :title="t('spherical.title')" title-id="spherical-title">
-    <div class="space-y-4 text-sm text-zinc-300">
-      <template v-if="!sphericalAvailable">
+    :label="label" :title="t('tour.heading')" :aria-label="label" aria-haspopup="dialog" @click="open = true" />
+  <WorkspaceDialog v-model="open" :title="t('tour.heading')" title-id="spherical-title"
+    :class="{ 'spherical-wide': hasClip, 'spherical-publish': web && hasClip }">
+    <div class="spherical-content text-sm text-zinc-300">
+      <div class="min-w-0 space-y-3">
+      <template v-if="preview">
+        <p class="truncate font-medium text-zinc-100" :title="preview.name">{{ preview.name }}</p>
+        <SphericalViewer v-if="open" ref="viewer" :key="preview.src" :src="preview.src" />
+      </template>
+      <template v-else-if="!web && !sphericalAvailable">
         <p>{{ t("spherical.about") }}</p>
         <ol class="list-decimal space-y-3 pl-5 marker:text-sky-300">
           <li>{{ t("spherical.world") }}</li>
@@ -66,14 +101,14 @@ function render() {
           <button id="spherical-backup" type="button" class="workspace-button mt-2" @click="sequence.download">{{ t("spherical.save") }}</button>
         </div>
       </template>
-      <template v-else>
+      <template v-else-if="!web || hasClip">
         <p v-if="error" role="alert" class="break-words text-red-300">{{ t("spherical.error", { detail: error }) }}</p>
         <template v-if="job?.state === 'done'">
           <p role="status">{{ t("spherical.complete") }}</p>
-          <SphericalViewer v-if="open" :key="job.id" :src="sphericalPreview(job.id)" />
+          <SphericalViewer v-if="open" ref="viewer" :key="job.id" :src="sphericalPreview(job.id)" />
           <div class="flex flex-wrap gap-2">
             <a id="spherical-download" class="workspace-button workspace-button-primary" :href="sphericalDownload(job.id)" download>{{ t("spherical.download") }}</a>
-            <button type="button" class="workspace-button" @click="reset">{{ t("spherical.again") }}</button>
+            <button type="button" class="workspace-button" @click="web = false; reset()">{{ t("spherical.again") }}</button>
           </div>
         </template>
         <template v-else-if="running">
@@ -134,6 +169,26 @@ function render() {
           </div>
         </template>
       </template>
+      <div v-if="preview || !running" class="space-y-2" :class="{ 'border-t border-zinc-700 pt-3': !web || hasClip }">
+        <div class="flex flex-wrap gap-2">
+          <button id="spherical-web" type="button" class="workspace-button" :aria-expanded="web" @click="web = !web">
+            {{ t(web ? 'tour.close' : 'tour.export') }}
+          </button>
+          <input ref="picker" id="spherical-file" type="file" accept=".mp4,video/mp4" hidden @change="loadFile" />
+          <button id="spherical-browse" type="button" class="workspace-button" @click="picker?.click()">
+            {{ t("spherical.browse") }}
+          </button>
+          <template v-if="preview">
+            <a id="spherical-save" class="workspace-button workspace-button-primary" :href="preview.src"
+              :download="preview.name">{{ t("spherical.download") }}</a>
+            <button type="button" class="workspace-button" @click="clearPreview">{{ t("spherical.back") }}</button>
+          </template>
+        </div>
+        <p v-if="fileError" role="alert" class="text-amber-200">{{ t("spherical.fileError") }}</p>
+        <p v-else-if="!preview && !web" class="text-xs text-zinc-400">{{ t("spherical.local") }}</p>
+      </div>
+      </div>
+      <TourExport v-if="web && open" :video="viewer?.video" />
     </div>
   </WorkspaceDialog>
 </template>
