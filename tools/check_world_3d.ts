@@ -42,10 +42,12 @@ try {
   const query=await link.getAttribute("href");
   assert(query);
   const params=new URL(query,url).searchParams;
+  await frame.locator("#tune").click();
   const zoom=await frame.locator("#magnification").innerText();
   if(await page.locator("#world-web").count()) {
     await page.locator("#world-web").click();
-    await frame.locator("#source").filter({hasText:"ESCENA"}).waitFor();
+    await frame.locator("#source").filter({hasText:"ESCENA"}).waitFor({state:"attached"});
+    await frame.locator("#tune").click();
     await frame.locator("#magnification").filter({hasText:zoom}).waitFor();
     assert.equal(await link.getAttribute("href"),query);
   }
@@ -78,14 +80,17 @@ try {
     mobile.on("pageerror",e=>errors.push(e.message));
     await mobile.goto(new URL("/index.html",test.url).href);
     await mobile.locator("#heading").filter({hasText:scene.title}).waitFor();
+    await mobile.locator("#tune").click();
     await mobile.locator("#magnification").filter({hasText:zoom}).waitFor();
     assert.equal(await mobile.locator("#view").inputValue(),String(index));
     assert.equal(await mobile.locator("video,img,iframe,audio").count(),0);
     assert.equal(requested.length,5);
     assert(requested.every(path=>new URL(path).origin===test.url.origin));
     await mobile.locator("canvas").press("ArrowRight");
+    if (!await mobile.locator("#plus").isVisible()) await mobile.locator("#tune").click();
     await mobile.locator("#plus").click();
     await mobile.locator("#home").click();
+    await mobile.locator("#tune").click();
     await mobile.locator("#magnification").filter({hasText:zoom}).waitFor();
     assert.deepEqual(errors,[]);
     console.log("3D orbit, zoom and ZIP passed. Independent mobile viewer loaded 5 files.", scene.quads, "quads", scene.materials, "materials", zoom);

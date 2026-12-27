@@ -2,7 +2,9 @@
 export interface Pose {
   t: number; x: number; y: number; z: number; yaw: number; pitch: number; fov: number;
 }
+export interface Atmosphere { start:number; end:number; wind:number }
 export interface CameraPath {
+  sky?: Atmosphere;
   frames: Pose[];
   smooth: boolean;
 }
@@ -12,7 +14,7 @@ const degrees = (angle: number) => ((angle % 360) + 540) % 360 - 180;
 
 /** Accept eye positions, never feet. Strip arbitrary editor and save metadata. */
 export function relativePath(input: unknown, box: Box): CameraPath {
-  const data=input as {frames?: Partial<Pose>[]; smooth?: boolean} | undefined;
+  const data=input as {frames?: Partial<Pose>[]; smooth?: boolean; sky?: Partial<Atmosphere>} | undefined;
   if (!Array.isArray(data?.frames) || data.frames.length<2 || data.frames.length>18001)
     throw Error("El recorrido necesita entre 2 y 18001 posiciones.");
   const frames: Pose[]=[];
@@ -29,7 +31,15 @@ export function relativePath(input: unknown, box: Box): CameraPath {
     const last=i ? frames[i-1].yaw : 0;
     frames.push({t,x:x-box.x,y:y-box.y,z:z-box.z,yaw:last+degrees(degrees(yaw)-last),pitch,fov});
   }
-  return {frames,smooth:data.smooth===true};
+  const result:CameraPath={frames,smooth:data.smooth===true};
+  if(data.sky!==undefined) {
+    const {start,end,wind}=data.sky ?? {};
+    if(typeof start!=="number" || typeof end!=="number" || typeof wind!=="number" ||
+       ![start,end,wind].every(Number.isFinite) || start<0 || start>1 || end<0 || end>1 || wind<0 || wind>4)
+      throw Error("Los valores de iluminación están fuera del rango admitido.");
+    result.sky={start,end,wind};
+  }
+  return result;
 }
 
 /** Monotone Hermite slopes avoid camera overshoot at corners and held poses. */

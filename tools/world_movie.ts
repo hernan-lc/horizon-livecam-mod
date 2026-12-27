@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 /** Offline clock for the standalone WebGL renderer. Never records the desktop or page chrome. */
-import { link, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { chromium, type Page } from "playwright";
 import { optBool, optFloat, optInt, optString, parseArgv, requiredString, UsageError } from "./args";
@@ -51,7 +51,12 @@ export function movieOptions(argv: string[]) {
   return { url, out, spherical, width, height, fps, start, seconds, gpu };
 }
 type Options = ReturnType<typeof movieOptions>;
-type Hooks = { signal?: AbortSignal; progress?: (current: number, total: number) => void };
+type Hooks = {
+  signal?: AbortSignal;
+  progress?: (current: number, total: number) => void;
+  /** Browser-decoded 48 kHz stereo s16le starting at the first exported frame. */
+  pcm?: Uint8Array;
+};
 
 export function frameCount(duration: number, { start, seconds, fps }: Pick<Options,"start"|"seconds"|"fps">) {
   if (!Number.isFinite(duration) || duration <= 0 || duration > 600) throw new Error("Invalid route duration");
@@ -174,18 +179,35 @@ async function loadMovie(page: Page, url: URL, { width, height, spherical }: Opt
   return info.duration;
 }
 
+type FrameSource = (index: number) => Promise<Uint8Array>;
+
 async function encode(
-  page: Page, channel: FrameChannel, raw: string, count: number,
-  { fps, start, spherical }: Options, { signal, progress }: Hooks,
+  frame: FrameSource, dir: string, count: number,
+  { fps, spherical }: Options, { signal, progress, pcm }: Hooks,
 ) {
   signal?.throwIfAborted();
+  const raw = join(dir, "encoded.mp4");
+  const audio = join(dir, "audio.pcm");
+  if (pcm) {
+    if (!pcm.byteLength || pcm.byteLength % 4) throw new Error("Incomplete stereo samples");
+    await writeFile(audio, pcm, { mode: 0o600, flag: "wx", signal });
+    signal?.throwIfAborted();
+  }
+  // Count the actual encoded frames, including a partial final frame. AAC needs
+  // the MP4 edit list to compensate for encoder delay at the start of the clip.
+  const samples = Math.round(count * 48000 / fps);
   const encoder = Bun.spawn([
     "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
     "-f", "image2pipe", "-framerate", String(fps), "-c:v", "mjpeg", "-threads", "1", "-i", "pipe:0",
-    "-an", "-filter_threads", "2", "-vf", "scale=in_range=pc:in_color_matrix=bt601:out_range=tv:out_color_matrix=bt709,setsar=1",
+    ...(pcm ? [
+      "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", audio,
+      "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "256k",
+      "-af", `apad=whole_len=${samples},atrim=end_sample=${samples}`, "-movie_timescale", "48000",
+    ] : ["-an", "-use_editlist", "0"]),
+    "-filter_threads", "2", "-vf", "scale=in_range=pc:in_color_matrix=bt601:out_range=tv:out_color_matrix=bt709,setsar=1",
     "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
     "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-profile:v", "high", "-crf", "16",
-    "-bf", "2", "-g", String(Math.max(1, Math.round(fps / 2))), "-use_editlist", "0",
+    "-bf", "2", "-g", String(Math.max(1, Math.round(fps / 2))),
     "-movflags", spherical ? "+negative_cts_offsets" : "+negative_cts_offsets+faststart", raw,
   ], { stdin: "pipe", stdout: "ignore", stderr: "pipe" });
   const errors = new Response(encoder.stderr).text();
@@ -198,18 +220,10 @@ async function encode(
   try {
     for (let i = 0; i < count; i++) {
       signal?.throwIfAborted();
-      await page.evaluate(async ({ t, index }) => {
-        (window as MovieWindow).livecamMovie!.draw(t);
-        const canvas = document.querySelector("canvas")!;
-        if (canvas.getContext("webgl2")?.isContextLost()) throw new Error("WebGL context lost");
-        const frame = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/jpeg", .97));
-        if (!frame || !(await fetch("./frame/" + index, { method: "POST", body: frame })).ok) {
-          throw new Error("Canvas transfer failed");
-        }
-      }, { t: start + i / fps, index: i });
+      const jpeg = await frame(i);
       signal?.throwIfAborted();
       if (encoder.exitCode !== null) throw new Error("Encoder exited during render");
-      encoder.stdin.write(channel.take(i));
+      encoder.stdin.write(jpeg);
       await encoder.stdin.flush();
       progress?.(i + 1, count);
       const now = performance.now();
@@ -221,6 +235,7 @@ async function encode(
     }
     await encoder.stdin.end();
     if (await encoder.exited !== 0) throw new Error("Encoding failed");
+    return raw;
   } catch (error) {
     stop();
     await encoder.exited;
@@ -230,6 +245,24 @@ async function encode(
     throw error;
   } finally {
     signal?.removeEventListener("abort", stop);
+  }
+}
+
+/** Encode and tag in a private directory, publishing only a complete movie. */
+export async function writeMovie(options: Options, count: number, frame: FrameSource, hooks: Hooks = {}) {
+  const { out, spherical } = options;
+  const dir = await mkdtemp(join(dirname(out), ".movie-"));
+  try {
+    const raw = await encode(frame, dir, count, options, hooks);
+    const tagged = join(dir, "spherical.mp4");
+    hooks.signal?.throwIfAborted();
+    if (spherical) await tagSphericalMp4(raw, tagged);
+    // Link only a finished file, without replacing any previous recording.
+    hooks.signal?.throwIfAborted();
+    await link(spherical ? tagged : raw, out);
+    console.log(out);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -249,20 +282,19 @@ export async function renderWorldMovie(options: Options, hooks: Hooks = {}) {
     const count = frameCount(await loadMovie(page, channel.url, options), options);
     progress?.(0, count);
     console.log(`${width}×${height} at ${fps} fps · ${count} frames · ${spherical ? "360°" : "flat"}`);
-    const dir = await mkdtemp(join(dirname(out), ".movie-"));
-    try {
-      const raw = join(dir, "encoded.mp4");
-      const tagged = join(dir, "spherical.mp4");
-      await encode(page, channel, raw, count, options, hooks);
-      signal?.throwIfAborted();
-      if (spherical) await tagSphericalMp4(raw, tagged);
-      // Link only a finished file, without replacing any previous recording.
-      signal?.throwIfAborted();
-      await link(spherical ? tagged : raw, out);
-      console.log(out);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+    const source = channel;
+    await writeMovie(options, count, async i => {
+      await page.evaluate(async ({ t, index }) => {
+        (window as MovieWindow).livecamMovie!.draw(t);
+        const canvas = document.querySelector("canvas")!;
+        if (canvas.getContext("webgl2")?.isContextLost()) throw new Error("WebGL context lost");
+        const frame = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/jpeg", .97));
+        if (!frame || !(await fetch("./frame/" + index, { method: "POST", body: frame })).ok) {
+          throw new Error("Canvas transfer failed");
+        }
+      }, { t: options.start + i / fps, index: i });
+      return source.take(i);
+    }, hooks);
   } catch (error) {
     signal?.throwIfAborted();
     throw error;

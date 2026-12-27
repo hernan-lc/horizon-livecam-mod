@@ -5,9 +5,9 @@ import { useWorldMovie } from "./useWorldMovie";
 const running = { state: "running", current: 3, total: 24 };
 const ready = { ...running, current: 24, state: "ready" };
 
-function movie(send: (url: string, init?: RequestInit) => Promise<Response>) {
+function movie(send: (url: string, init?: RequestInit) => Promise<Response>, origin = "http://127.0.0.1:1234") {
   const scope = effectScope();
-  const render = scope.run(() => useWorldMovie("/studio/", send as typeof window.fetch))!;
+  const render = scope.run(() => useWorldMovie("/studio/", send as typeof window.fetch, origin))!;
   return { ...render, dispose: () => scope.stop() };
 }
 
@@ -81,4 +81,50 @@ test("untrusted IDs never form URLs, HTTP failures can be checked again", async 
     expect(renderer.running.value).toBe(false);
     expect(renderer.problem.value).toBeUndefined();
   } finally { renderer.dispose(); }
+});
+
+const track = {
+  name: "private.wav",
+  volume: 50,
+  samples: { length: 1, sampleRate: 48_000, numberOfChannels: 1, getChannelData: () => Float32Array.of(-1) },
+};
+
+test("only the local movie POST receives PCM and a format header, never a file name", async () => {
+  const calls: [string, RequestInit][] = [];
+  const renderer = movie(async (url, init) => {
+    calls.push([url, init!]);
+    return Response.json(url === "/studio/movie" ? { id: "sound" } : ready);
+  });
+  try {
+    expect(renderer.audioAllowed).toBe(true);
+    await renderer.start("tour", true, track);
+    expect(calls.map(([url]) => url)).toEqual(["/studio/movie", "/studio/movie/sound"]);
+    const post = calls[0]![1];
+    expect(post).toMatchObject({ method: "POST", mode: "same-origin", redirect: "error", credentials: "omit" });
+    expect(post.headers).toEqual({
+      "Content-Type": "application/octet-stream",
+      "X-Livecam-Movie": JSON.stringify({ path: "tour", spherical: true }),
+    });
+    expect(post.body).toEqual(Uint8Array.of(0, 0xc0, 0, 0xc0));
+    expect(calls[1]![1].body).toBeUndefined();
+    expect(calls[1]![1].headers).toBeUndefined();
+    expect(renderer.job.value?.track).toEqual({ name: "private.wav", volume: 50 });
+    await renderer.start(undefined, false);
+    expect(calls[2]![1].headers).toEqual({ "Content-Type": "application/json" });
+    expect(calls[2]![1].body).toBe(JSON.stringify({ spherical: false }));
+    expect(renderer.job.value?.track).toBeUndefined();
+  } finally { renderer.dispose(); }
+});
+
+test("a published page cannot send the soundtrack or silently start another render", async () => {
+  for (const origin of ["https://example.org", "http://127.0.0.1.example.org", "null"]) {
+    let sent = false;
+    const renderer = movie(async () => { sent = true; return Response.json({}); }, origin);
+    try {
+      expect(renderer.audioAllowed).toBe(false);
+      await renderer.start(undefined, false, track);
+      expect(renderer.problem.value?.status).toBe(403);
+      expect(sent).toBe(false);
+    } finally { renderer.dispose(); }
+  }
 });

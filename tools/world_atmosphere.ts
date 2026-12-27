@@ -1,8 +1,8 @@
 /// <reference lib="dom" />
 
 /**
- * Two independent periodic noise fields. Build once on the CPU so shading the
- * whole sky doesn't require re-evaluating a fractal at each ray-march sample.
+ * Two periodic fields drive voxel heights, the shadows cast by the clouds
+ * and water ripples. Build once and sample the field on a coarse grid.
  * Fixed seed and timeline phase make offline frame rendering and seeks agree.
  */
 function weatherMap(side: number) {
@@ -41,7 +41,7 @@ function weatherMap(side: number) {
 }
 
 export function setupAtmosphere(gl: WebGL2RenderingContext, sky: WebGLProgram, surface: WebGLProgram) {
-  const side = 512;
+  const side = 256;
   gl.activeTexture(gl.TEXTURE1);
   gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
   gl.texImage2D(gl.TEXTURE_2D,0,gl.RG8,side,side,0,gl.RG,gl.UNSIGNED_BYTE,weatherMap(side));
@@ -57,31 +57,94 @@ export function setupAtmosphere(gl: WebGL2RenderingContext, sky: WebGLProgram, s
 
 const atmosphere = `
 uniform float phase;
+uniform float cloudTime;
 uniform sampler2D weather;
 
 // The atmosphere, reflected sky and sunlit faces share one lighting state.
 vec3 sunDirection() {
-  vec2 bearing=normalize(vec2(1.,mix(-2.,.86,smoothstep(.2,1.,phase))));
+  vec2 bearing=normalize(vec2(1.,mix(-2.,.723,smoothstep(.205,1.,phase))));
   return normalize(vec3(bearing.x,.69-.614*phase,bearing.y));
 }
-vec2 wind() { return vec2(.18,.74)+vec2(.71,-.23)*phase; }
+vec2 wind() { return vec2(7.,14.)+vec2(19.5,-5.)*cloudTime; }
+const float grid=36.;
+const float height=5.6;
 float goldenHour() { return smoothstep(.08,.95,phase); }
 vec3 horizon(float warm, float mu) {
   float lit=smoothstep(-.65,.96,mu);
-  return mix(vec3(.80,.902,1.),mix(vec3(.855,.545,.74),vec3(1.,.589,.354),lit),warm);
+  return mix(vec3(.78,.898,1.),mix(vec3(.855,.545,.74),vec3(1.,.589,.354),lit),warm);
 }
 vec3 sunColor(float warm) { return mix(vec3(1.,.97,.87),vec3(1.,.564,.31),warm); }
 vec3 clearSky(float y,float mu,float warm) {
-  float below=smoothstep(0.,.30,-y);
+  float below=smoothstep(0.,.27,-y);
   y=max(0.,y);
-  vec3 zenith=mix(vec3(.073,.366,.754),vec3(.105,.143,.40),warm);
+  vec3 zenith=mix(vec3(.047,.302,.672),vec3(.12,.148,.445),warm);
   float up=clamp(1.235*y/(.24+y),0.,1.);
   vec3 rgb=mix(horizon(warm,mu),zenith,up);
   float band=4.*up*(1.-up);
   rgb+=band*mix(vec3(.005,.065,.1),vec3(.135,-.008,.028),warm);
   float radius=max(0.,1.-mu);
   rgb+=sunColor(warm)*(.32/(1.+22.*radius)+.32/(1.+244.*radius));
-  return rgb*(1.-.21*below);
+  return mix(rgb,rgb*vec3(.72,.81,.9),below);
+}
+
+// A deck is a two-dimensional grid of voxel columns. Walk the horizontal
+// grid in ray order, then intersect each occupied column's vertical interval.
+// The layers scroll independently but never rotate with the camera.
+float cellWeather(vec2 cell, bool high) {
+  vec2 w=textureLod(weather,(cell+.5)/grid,0.).rg;
+  return high?w.g:w.r;
+}
+
+vec4 cloudDeck(vec3 d, vec3 sun, float mu, float warm, bool high) {
+  float unit=high?.315:.41;
+  float level=high?12.5:height;
+  float threshold=high?.588:.527;
+  vec2 origin=high?wind()*1.56+vec2(4.,-8.):wind();
+  float t=level/d.y;
+  float limit=(level+unit*4.)/d.y;
+  vec2 start=origin+t*d.xz;
+  vec2 cell=floor(start);
+  vec2 side=sign(d.xz);
+  vec2 stepTime=1./max(abs(d.xz),vec2(.00001));
+  vec2 next=t+(.5+side*(.5-fract(start)))*stepTime;
+  vec3 normal=vec3(0.,-1.,0.);
+  for (int i=0;i<28;++i) {
+    float v=cellWeather(cell,high);
+    float leave=min(next.x,next.y);
+    if (v>threshold) {
+      // Clouds grow in integer steps both above and below their main shelf.
+      float lo=level+unit*step(v,threshold+.13);
+      float hi=level+unit*min(4.,2.+floor((v-threshold)*10.));
+      float hit=max(t,lo/d.y);
+      if (hit<leave && hit*d.y<hi) {
+        if (t<lo/d.y) normal=vec3(0.,-1.,0.);
+        float thickness=(hi-lo)/unit;
+        float bottom=abs(normal.y);
+        float up=(hit*d.y-lo)/(hi-lo);
+        float light=dot(normal,sun);
+        float adjacent=cellWeather(cell+sun.xz,high);
+        float exposed=smoothstep(-.10,.15,v-adjacent);
+        float diffuse=.56+.30*light+.20*up+.27*exposed-.095*thickness;
+        diffuse-=.12*bottom;
+        float facing=smoothstep(.12,1.,mu);
+        vec3 bright=mix(vec3(1.,.998,.98),vec3(1.,.70,.395),warm);
+        vec3 base=mix(vec3(.51,.655,.853),vec3(.422,.261,.513),warm);
+        vec3 shade=mix(base,bright,clamp(diffuse,0.,1.));
+        float thin=1.-.25*thickness;
+        shade+=sunColor(warm)*thin*(.11+.42*facing+.10*exposed);
+        shade+=vec3(.20,.048,.012)*warm*facing;
+        float alpha=smoothstep(.054,.265,d.y)*(high?.75:.97);
+        return vec4(shade,alpha);
+      }
+    }
+    if (leave>=limit) break;
+    vec2 axis=next.x<next.y?vec2(1.,0.):vec2(0.,1.);
+    normal=vec3(-axis.x*side.x,0.,-axis.y*side.y);
+    next+=stepTime*axis;
+    cell+=side*axis;
+    t=leave;
+  }
+  return vec4(0.);
 }
 `;
 
@@ -93,46 +156,27 @@ uniform vec2 lens;
 uniform vec2 shift;
 out vec4 color;
 ${atmosphere}
+
 void main() {
   vec3 d=normalize(axes*vec3(screen*lens+shift,1.));
   vec3 sun=sunDirection();
   float mu=dot(d,sun);
   float warm=goldenHour();
   vec3 rgb=clearSky(d.y,mu,warm);
-
   if (d.y>.001) {
-    // A shallow sky dome shortens the cloud columns toward the horizon.
-    // Independent winds at two heights shear the cloud tops over time.
-    vec2 p=d.xz*(.24/(d.y+.205));
-    vec2 uv=p+wind();
-    vec2 base=texture(weather,uv).rg;
-    vec2 detail=texture(weather,uv*2.32+vec2(.002,.12)*phase).rg;
-    vec2 wisps=texture(weather,uv*5.18+wind()*.32).rg;
-    float density=base.r*.69+detail.g*.22+wisps.r*.09;
-    float amount=smoothstep(.435,.548,density);
-    float depth=smoothstep(.462,.674,density);
-    float towards=smoothstep(.5,1.,mu);
-    float veil=texture(weather,p*vec2(.83,2.52)+wind()*.68).g;
-    vec3 lit=mix(vec3(1.,.992,.953),vec3(1.,.714,.529),warm);
-    vec3 shade=mix(vec3(.46,.594,.818),vec3(.387,.242,.493),warm);
-    rgb=mix(rgb,lit,.29*smoothstep(.44,.73,veil)*smoothstep(.02,.25,d.y));
-
-    // Sample toward the sun to expose bright ridges and keep a shadowed
-    // underside. The fine detail evolves independently of the cloud mass.
-    vec2 offset=sun.xz*.024-d.xz*.006;
-    float caster=.73*texture(weather,uv+offset).r+.27*texture(weather,uv*2.32+vec2(.002,.12)*phase+offset).g;
-    float slope=(density-caster)*3.72+detail.r*.6+wisps.g*.23-.416;
-    float diffuse=clamp(.79-.84*depth+slope,0.,1.);
-    vec3 clouds=mix(shade,lit,diffuse);
-    clouds+=sunColor(warm)*(.185+.47*towards)*(1.-depth);
-    clouds+=vec3(.247,.067,.028)*warm*towards;
-    float opaque=amount*smoothstep(.021,.155,d.y)*(.90+.1*depth);
-    rgb=mix(rgb,clouds,opaque);
-
-    // Forward scattering stays visible through the thin fringes.
+    vec3 right=normalize(vec3(sun.z,0.,-sun.x));
+    vec3 up=cross(sun,right);
+    vec2 q=abs(vec2(dot(d,right),dot(d,up)));
+    float disk=step(.96,mu)*(1.-smoothstep(.039,.041,max(q.x,q.y)));
     float halo=1./(1.+382.*max(0.,1.-mu));
-    float disk=smoothstep(.99864,.99882,mu);
-    rgb+=(sunColor(warm)*halo*.42*smoothstep(.001,.042,d.y)+vec3(1.,.898,.77)*disk*.92)*(1.-opaque*.93);
+    rgb+=vec3(1.,.898,.77)*disk*.92;
+    if (d.y>.054) {
+      vec4 high=cloudDeck(d,sun,mu,warm,true);
+      vec4 low=cloudDeck(d,sun,mu,warm,false);
+      rgb=mix(rgb,high.rgb,high.a);
+      rgb=mix(rgb,low.rgb,low.a);
+    }
+    rgb+=sunColor(warm)*halo*.52*smoothstep(.001,.042,d.y);
   }
   color=vec4(rgb,1.);
 }`;
@@ -161,31 +205,39 @@ void main(){
 
   // Project the same weather system onto the terrain, independent of the
   // viewer's orientation. A low mip level softens the moving penumbra.
-  vec2 coord=(world.xz-extent*.5)*.0045+wind()+sun.xz*(.24/(sun.y+.205));
-  float shadow=smoothstep(.43,.67,textureLod(weather,coord,2.5).r);
+  vec2 coord=((world.xz-extent*.5)*.106+wind()+sun.xz*(height/max(.3,sun.y)))/grid;
+  float shadow=smoothstep(.436,.60,textureLod(weather,coord,2.6).r);
   float facing=max(0.,dot(faceNormal,sun));
-  vec3 ambient=mix(vec3(.231,.263,.35),vec3(.273,.229,.346),warm);
-  vec3 fill=mix(vec3(1.05,1.042,.998),vec3(1.03,.857,.828),warm);
+  vec3 ambient=mix(vec3(.18,.21,.34),vec3(.24,.19,.332),warm);
+  vec3 fill=mix(vec3(1.018,1.025,1.036),vec3(1.04,.837,.79),warm);
   vec3 lighting=mix(ambient,fill,light);
-  lighting+=vec3(1.,.77,.411)*(.14+.32*warm)*facing*light;
-  lighting*=1.-vec3(.208,.174,.115)*shadow;
+  lighting+=vec3(1.,.77,.411)*(.21+.39*warm)*facing*light;
+  lighting*=1.-vec3(.188,.166,.102)*shadow;
+  lighting*=mix(.90,1.035,smoothstep(.36,.95,light));
   vec3 rgb=px.rgb*lighting;
+  float grazing=1.-abs(dot(faceNormal,ray));
+  rgb+=sunColor(warm)*grazing*grazing*.14*facing*light;
 
   if (material==2) {
-    vec2 waves=texture(weather,world.xz*vec2(.28,.067)+wind()*1.74).rg-.5;
+    vec2 waves=texture(weather,world.xz*vec2(.18,.052)+wind()*.055).rg-.5;
     vec3 reflection=normalize(vec3(ray.x,-ray.y,ray.z)+vec3(waves.x,.86*waves.y,.4*waves.x)*.24);
     float alignment=dot(reflection,sun);
     float fresnel=1.-abs(ray.y);
     fresnel*=fresnel;
     vec3 sky=clearSky(reflection.y,alignment,warm);
-    rgb=mix(rgb,sky,.14+.53*fresnel*fresnel);
+    if (reflection.y>.054) {
+      vec4 cloud=cloudDeck(reflection,sun,alignment,warm,false);
+      sky=mix(sky,cloud.rgb,cloud.a*.77);
+    }
+    rgb=mix(rgb,sky,.235+.55*fresnel*fresnel);
+    rgb+=vec3(.015,.08,.069)*(1.-fresnel);
     rgb+=sunColor(warm)*smoothstep(.9925,.9999,alignment)*1.45;
   }
   vec2 edge=abs(world.xz/extent*2.-1.);
   float fade=smoothstep(.72,.997,max(edge.x,edge.y));
-  float fog=smoothstep(16.,max(55.,min(extent.x,extent.y)*.65),dist);
+  float fog=smoothstep(19.,max(55.,min(extent.x,extent.y)*.69),dist);
   vec3 mist=horizon(warm,mu);
-  rgb=mix(rgb,mist,fog*(.635+.15*smoothstep(.54,1.,mu)));
+  rgb=mix(rgb,mist,fog*(.63+.14*smoothstep(.54,1.,mu)));
   rgb+=sunColor(warm)*(.052+.21*fog)/(1.+24.*max(0.,1.-mu));
   color=vec4(mix(rgb,clearSky(ray.y,mu,warm),fade),material==2?mix(px.a,1.,fade):1.);
 }`;

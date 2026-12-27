@@ -43,7 +43,7 @@ try {
   await frame.locator("#home").click();
   assert.equal(await time(),after);
   await page.locator("#world-web").click();
-  await frame.locator("#source").filter({hasText:"RECORRIDO"}).waitFor();
+  await frame.locator("#source").filter({hasText:"RECORRIDO"}).waitFor({state:"attached"});
   assert(Math.abs(await time()-after)<.25);
   console.log("Interactive camera and zoom while playing, pause, material switch",before,after);
   await page.locator("#world-edit").click();

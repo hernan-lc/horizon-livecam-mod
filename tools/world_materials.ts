@@ -10,9 +10,9 @@ const clamp = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
 // Original, deterministic palettes and patterns. The public build never needs a resource directory.
 const pigment: Record<string, number> = {
   white: 0xfff5de, light_gray: 0xb2b6c5, gray: 0x545668, black: 0x2d293d,
-  pink: 0xff84ab, red: 0xda3d42, orange: 0xf87827, yellow: 0xffc738,
-  lime: 0x9ace3d, green: 0x3e9958, cyan: 0x0ea9bc, light_blue: 0x6ad9ef,
-  blue: 0x4358c7, purple: 0x6740b6, magenta: 0xcc50b8, brown: 0x94573a,
+  pink: 0xff91b9, red: 0xea3441, orange: 0xfc771f, yellow: 0xffcc36,
+  lime: 0x96da35, green: 0x22965a, cyan: 0x11b3d6, light_blue: 0x64d1f0,
+  blue: 0x3553d2, purple: 0x783acd, magenta: 0xcf43ab, brown: 0x94573a,
 };
 const flower: Record<string, number> = {
   poppy: 0xf04445, cornflower: 0x568af8, azure_bluet: 0xc7e6fa,
@@ -25,33 +25,113 @@ function noise(x: number, y: number): number {
   return ((n ^ (n >>> 16)) & 255) / 255;
 }
 
+// Small pixel motifs overlap and wrap around the tile. Spacing and reflected
+// strokes vary with a fixed seed, keeping the same material across rebuilds.
+function stamps(pattern: string[], step: number, seed: number) {
+  const field = new Int8Array(SIDE * SIDE);
+  for (let row = 0; row < SIDE / step; row++) for (let col = 0; col < SIDE / step; col++) {
+    const u = col * step + Math.floor(noise(row, seed) * step);
+    const v = row * step + Math.round(noise(col + seed, row) * 2);
+    const dir = noise(row + seed, col) > .5 ? 1 : -1;
+    const lift = Math.round((noise(col, row + seed) - .5) * 3);
+    pattern.forEach((line, j) => {
+      for (let i = 0; i < line.length; i++) {
+        if (line[i] === ".") continue;
+        field[((u + dir*i) & 15) + ((v+j) & 15) * SIDE] = Number(line[i]) - 5 + lift;
+      }
+    });
+  }
+  return field;
+}
+
+const tuft = stamps(["..87.", ".8764", "67432", "4432.", ".2..."], 4, 33);
+const leaf = stamps(["..77.", ".8864", "79554", "56432", ".432."], 4, 53);
+const birchLeaf = stamps(["..7..", ".986.", "7643.", "5532.", ".3..."], 4, 19);
+const sprig = stamps(["...7.", ".68..", "754.6", ".42.."], 4, 11);
+const ripple = stamps(["..6755", "54...."], 4, 72);
+
+// Irregular mineral faces with a brighter upper rim. Wrapping cell indices
+// makes the pebbles at one edge continue on the opposite edge.
+function aggregate(x: number, y: number, step: number) {
+  let first = Infinity, next = Infinity, tone = 0, slope = 0;
+  const period = SIDE / step;
+  const cx = Math.floor(x/step), cy = Math.floor(y/step);
+  for (let v = cy-1; v <= cy+1; v++) {
+    for (let u = cx-1; u <= cx+1; u++) {
+      const i = (u + period) % period, j = (v + period) % period;
+      const dx = x - (u + .12 + .76 * noise(i, j)) * step;
+      const dy = y - (v + .12 + .76 * noise(i+8, j)) * step;
+      const d = dx*dx + dy*dy;
+      if (d < first) {
+        next = first;
+        first = d;
+        tone = noise(i, j+8) - .5;
+        slope = (.4 * dx + dy) / step;
+      } else if (d < next) next = d;
+    }
+  }
+  return { tone, bevel: next - first < step ? (slope < 0 ? 1 : -1) : 0 };
+}
+const rocks = Array.from({length:256}, (_, i) => aggregate(i & 15, i >> 4, 4));
+const grit = Array.from({length:256}, (_, i) => aggregate(i & 15, i >> 4, 2));
+
+const mineral: Record<string, number> = {
+  andesite: 0x7c8089, stone: 0x878996, clay: 0x9cabbc, gravel: 0x998e8a,
+  granite: 0xb57662, diorite: 0xbdbeb9, sandstone: 0xe5c48c, sand: 0xf2d9a4,
+};
+const ore: Record<string, number> = {
+  coal_ore: 0x3f4053, copper_ore: 0xc48161, lapis_ore: 0x3866ad, iron_ore: 0xba9181,
+};
+
 function procedural(name: string) {
   const layer = new Uint8Array(LAYER);
   const dye = pigment[name.replace(/_(wool|concrete|terracotta|stained_glass|carpet|bed)$/, "")];
   const petals = flower[name];
   const reed = /grass|fern|vine|kelp|sugar_cane/.test(name);
   const aquatic = /kelp|seagrass/.test(name);
-  const wood = name.includes("birch") ? 0xecd7a8 : name.includes("spruce") ? 0x95603a :
-    name.includes("dark_oak") ? 0x774632 : name.includes("cherry") ? 0xf5b8ac : 0xc08a51;
-  const base = dye ?? (name.includes("sand") ? 0xf2da98 : name.includes("snow") ? 0xe8f6ff :
-    /dirt|mud|soil/.test(name) ? 0x926143 : /deepslate|coal/.test(name) ? 0x424453 :
-    name.includes("granite") ? 0xb6775d : name.includes("lava") ? 0xff7314 : 0x8e9095);
+  const birch = name.includes("birch"), spruce = name.includes("spruce");
+  const wood = birch ? 0xe7cb99 : spruce ? 0xa26b42 :
+    name.includes("dark_oak") ? 0x774632 : name.includes("cherry") ? 0xf5b8ac : 0xc89158;
+  const earth = /dirt|mud|soil/.test(name);
+  const block = name.replace(/_(top|bottom)$/, "");
+  const base = dye ?? mineral[block] ?? (name.includes("sand") ? 0xf2da98 : name.includes("snow") ? 0xe8f6ff :
+    earth ? 0x96654c : /deepslate/.test(name) ? 0x424453 : name.includes("lava") ? 0xff7314 : 0x8e9095);
   for (let y = 0; y < SIDE; y++) for (let x = 0; x < SIDE; x++) {
+    const k = x + y * SIDE;
     let color = base, alpha = 255;
     const fine = noise(x, y) - .5, patch = noise(x >> 1, y >> 1) - .5;
-    let light = fine * 25 + patch * 23;
+    const rock = rocks[k], grain = grit[k];
+    let light = fine * 12 + patch * 17;
     if (name.startsWith("water")) {
-      color = 0x298ed6;
+      color = 0x2099c0;
       alpha = 195;
-      light = noise(x >> 2, y) * 21 - 10 + ((x + 3 * y) % 13 < 3 && y % 3 === 0 ? 25 : 0);
+      light = ripple[k] * 2.2 + patch * 5;
     } else if (name.includes("leaves")) {
-      color = name.includes("birch") ? 0x88b549 : name.includes("spruce") ? 0x2a8157 : 0x509c42;
-      light = patch * 58 + ((x + y) % 3 === 0 ? 17 : -6);
-      alpha = fine + patch * .55 < -.34 ? 0 : 255;
-    } else if (name.startsWith("grass_block")) {
-      const blades = y < 3 + Math.floor(noise(x, 0) * 4);
-      color = name.endsWith("_top") || blades ? 0x76b544 : 0x94603c;
-      if (!blades && name.endsWith("_overlay")) alpha = 0;
+      // Cool understory beneath warm leaf pairs. Holes stay in the shade.
+      color = birch ? 0x85b841 : spruce ? 0x277458 : 0x41974c;
+      const vein = birch ? birchLeaf[k] : leaf[k];
+      light = vein * 6 + rock.tone * 14 + patch * 5;
+      if (vein <= 0 && grain.tone < -.415) alpha = 0;
+    } else if (name.startsWith("grass_block") || earth) {
+      const fringe = 3 + Math.round(noise(x >> 1, 3)*2 + noise(x, 2));
+      if (!earth && (name.endsWith("_top") || y < fringe)) {
+        color = 0x72af48;
+        light = sprig[k] * 4.5 + rock.tone * 14 + grain.tone * 6;
+        if (!name.endsWith("_top") && y === fringe-1) light -= 11;
+      } else {
+        color = grain.tone > .42 ? 0xa77d60 : 0x926248;
+        light = rock.tone * 15 + grain.tone * 19 + grain.bevel * 4;
+        if (!earth && y === fringe) light -= 14;
+        if (name.endsWith("_overlay")) alpha = 0;
+      }
+    } else if (block === "sand" || block === "sandstone") {
+      color = grain.tone < -.43 ? 0xe8c990 : base;
+      light = rock.tone * 10 + grain.tone * 10 + ripple[k] * 1.8;
+      if (name === "sandstone") light += Math.floor((y + ripple[k]*.45 + 1) / 4) % 2 ? 5 : -5;
+    } else if (mineral[block] || ore[name]) {
+      const rough = block === "gravel" || block === "diorite" || block === "granite";
+      if (ore[name] && grain.tone > .29 && rock.tone < .25) color = ore[name];
+      light = rock.tone * 24 + rock.bevel * 5 + grain.tone * (rough ? 31 : 11) + fine * 5;
     } else if (petals) {
       const radius = Math.hypot(x - 7.5, y - 5);
       const stem = y > 5 && x === (y < 10 ? 8 : 7);
@@ -62,27 +142,61 @@ function procedural(name: string) {
       color = 0x529c42;
       alpha = Math.hypot(x - 7.5, y - 12) < 7 + patch * 6 ? 255 : 0;
       if (name === "firefly_bush" && fine > .46) color = 0xfbff81;
-    } else if (/leaf_litter|glow_lichen|lily_pad/.test(name)) {
-      color = name === "leaf_litter" ? 0xa86632 : name === "lily_pad" ? 0x42905b : 0x95d4be;
+    } else if (name === "leaf_litter") {
+      color = rock.tone < 0 ? 0xad793b : 0xc49a55;
+      alpha = birchLeaf[k] >= 3 ? 255 : 0;
+      light = grain.tone * 21;
+    } else if (/glow_lichen|lily_pad/.test(name)) {
+      color = name === "lily_pad" ? 0x42905b : 0x95d4be;
       alpha = patch + fine * .45 > .2 ? 255 : 0;
     } else if (reed) {
-      const cane = name === "sugar_cane", vine = name === "vine";
-      const bend = cane ? 0 : Math.round(Math.sin(y * Math.PI / 8));
-      const xx = x + bend + 16;
-      color = cane ? 0x9cc457 : aquatic ? 0x288650 : 0x71b748;
-      const full = cane || vine || name.endsWith("_bottom") || name === "kelp_plant";
-      const blade = xx % 5 < (cane || vine || y > 9 ? 3 : 2);
-      alpha = blade && (full || y >= 2 + noise(xx, 2) * 8) ? 255 : 0;
-      light += cane && y % 6 === 0 ? -38 : 16 - 2 * y;
+      const cane = name === "sugar_cane";
+      color = cane ? 0x99c860 : aquatic ? 0x288650 : 0x72b043;
+      alpha = 0;
+      const full = cane || name === "vine" || name.endsWith("_bottom") || name === "kelp_plant";
+      for (let i = 0; i < 5; i++) {
+        const top = full ? 0 : Math.round(1 + noise(i, 4) * 7);
+        if (y < top) continue;
+        const bend = cane ? 0 : Math.round((noise(i, 9) - .5) * (15-y) * .5);
+        const offset = x - (i*3+bend);
+        if (offset < 0 || offset > (y < top+4 && !full ? 0 : cane || y > 11 ? 2 : 1)) continue;
+        alpha = 255;
+        light = 18 - y*2 - offset*7 + 12*noise(i, 11);
+        if (cane && y % 6 === 0) light -= 18;
+      }
     } else if (/planks|fence/.test(name)) {
+      const plank = y < 5 ? 0 : y < 11 ? 1 : 2;
+      const seam = (x + [6, 0, 11][plank]) & 15;
+      const edge = y - [0, 5, 11][plank];
+      const grainLine = Math.round(y + ripple[k]*.4);
       color = wood;
-      light = y % 4 === 0 || (x + (y >> 2) * 7) % 16 === 0 ? -42 : (y % 4 === 1 ? 20 : 0) + fine * 13;
+      light = noise(x >> 2, grainLine)*14 + ripple[k]*2 - 6 + (plank-1)*4;
+      if (edge === 0 || seam === 0) light -= 28;
+      else if (edge === 1 || seam === 1) light += 11;
+      else if (seam === 12 && edge === 3) light -= 16;
     } else if (/_log|_wood|_stem/.test(name)) {
-      color = wood;
-      light = name.endsWith("_top") ? (Math.floor(Math.hypot(x - 7, y - 8)) % 3 === 0 ? -30 : 8) :
-        noise(x, y >> 3) * 48 - 65;
+      const bark = birch ? 0xe7d8c1 : spruce ? 0x704230 : 0x865334;
+      color = bark;
+      if (name.endsWith("_top")) {
+        const radius = Math.hypot(x-7.3, y-7.9) + rock.tone*.9;
+        if (x && y && x < 15 && y < 15) {
+          color = wood;
+          light = Math.floor(radius) % 3 === 0 ? -16 : 6;
+          light += 4 * grain.tone;
+        }
+      } else if (birch) {
+        const notch = (x + [0,6,13,4][y >> 2]) & 15;
+        light = (noise(x >> 2, y)-.5)*18 + 2*ripple[k];
+        if ((y & 3) === 1 && notch < 3) color = 0x80634e;
+        else if ((y & 3) === 0 && notch < 4) light -= 18;
+      } else {
+        const ridge = (x + Math.round((noise(x >> 2, y >> 2)-.5)*2)) & 15;
+        light = (noise(ridge, 7)-.5)*32 + (noise(x >> 1, y >> 2)-.5)*16 + fine*6;
+      }
     } else if (/wool|carpet|bed/.test(name)) {
-      light = fine * 12 + (((x + (y % 2 ? 1 : -1)) & 3) === 1 ? 11 : -5);
+      // Lit loops overlap the foot of the previous stitch. The broad dye
+      // variations survive the first mip levels without a regular dot grid.
+      light = tuft[k]*3.4 + rock.tone*10 + grain.tone*5;
     } else if (name === "iron_block") {
       color = 0xa0a7ad;
     } else if (name.startsWith("bee_nest")) {
@@ -97,9 +211,10 @@ function procedural(name: string) {
       alpha = x === 0 || y === 0 ? 180 : 73;
     }
     const i = (y * SIDE + x) * 4;
-    layer[i] = clamp((color >> 16) + light);
+    // A little warmth in highlights, cooler hue in recessed strokes.
+    layer[i] = clamp((color >> 16) + light*1.18);
     layer[i + 1] = clamp(((color >> 8) & 255) + light);
-    layer[i + 2] = clamp((color & 255) + light);
+    layer[i + 2] = clamp((color & 255) + light*.63);
     layer[i + 3] = alpha;
   }
   return layer;

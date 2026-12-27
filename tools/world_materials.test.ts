@@ -120,3 +120,30 @@ test("own replacements override the private preview without leaking untouched te
   expect(built.own.rgba).toEqual((await materialSets(names,undefined,own)).own.rgba);
   await expect(materialSets(names,local,local)).rejects.toThrow("separate folder");
 });
+
+test("textile highlights stay subtle and terrain materials have distinct details", async () => {
+  const names = ["red_wool", "yellow_wool", "lime_wool", "oak_log", "oak_log_top", "birch_log", "spruce_planks",
+    "grass_block_top", "grass_block_side", "stone", "andesite", "granite", "sand", "gravel", "dirt"];
+  const { rgba } = await buildMaterials(names);
+  const unique = new Set<string>();
+  for (const [index, name] of names.entries()) {
+    const tile = rgba.subarray(index * 1024, (index + 1) * 1024);
+    unique.add(Buffer.from(tile).toString("base64"));
+    expect(tile.every((n, i) => i % 4 !== 3 || n === 255)).toBe(true);
+    const green = tile.filter((_, i) => i % 4 === 1);
+    expect(new Set(green).size).toBeGreaterThan(12);
+    if (name.endsWith("_wool")) expect(Math.max(...green) - Math.min(...green)).toBeLessThan(48);
+  }
+  expect(unique.size).toBe(names.length);
+});
+
+test("leaf clusters keep species-specific silhouettes and mostly opaque canopies", async () => {
+  const { rgba } = await buildMaterials(["oak_leaves", "birch_leaves"]);
+  const alpha = rgba.filter((_, i) => i % 4 === 3);
+  expect(alpha.slice(0, 256)).not.toEqual(alpha.slice(256));
+  for (const layer of [alpha.slice(0, 256), alpha.slice(256)]) {
+    const holes = layer.filter(a => a === 0).length;
+    expect(holes).toBeGreaterThan(10);
+    expect(holes).toBeLessThan(32);
+  }
+});

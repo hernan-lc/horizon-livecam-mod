@@ -79,6 +79,16 @@ export interface Site {
   palette: Uint8Array<ArrayBuffer>;
 }
 
+type Credits = Pick<WorldScene,"title"|"publisher"|"contact">;
+function projectCredits(input: unknown): Credits | undefined {
+  if (input===undefined) return;
+  const {title,publisher,contact} = (input ?? {}) as Partial<Credits>;
+  if (typeof title!=="string" || !title.trim() || typeof publisher!=="string" || typeof contact!=="string"
+    || [title,publisher,contact].some(s => s.length>128 || /[\x00-\x1f]/.test(s)))
+    throw Error("Revisa el título y los datos públicos del proyecto.");
+  return {title:title.trim(),publisher:publisher.trim(),contact:contact.trim()};
+}
+
 function entries(site: Site) {
   return {
     "index.html": site.html, "render.js": site.script, "scene.json": JSON.stringify(site.scene),
@@ -152,20 +162,20 @@ const mime = {
 export function serve(web: Site, preview: Site | undefined, port = 0, box?: Bounds, folder="recordings/3d") {
   const movies=movieEndpoint(folder);
   // Private, per-session cache. An archive contains only the selected relative route.
-  const paths=new Map<string,CameraPath>();
+  const paths=new Map<string,{path:CameraPath;credits?:Credits}>();
   function resolveScene(scene: WorldScene, params: URLSearchParams) {
     if (params.get("still")==="1") return {...scene,path:undefined};
     const key=params.get("path");
     if (!key) return scene;
-    const path=paths.get(key);
-    return path ? {...scene,path} : undefined;
+    const item=paths.get(key);
+    return item ? {...scene,...item.credits,path:item.path} : undefined;
   }
   const base="/"+crypto.randomUUID()+"/";
   const dist=join(import.meta.dir,"../web/dist");
   const sites = new Map([["web", entries(web)]]);
   if (preview) sites.set("local", entries(preview));
   const server=Bun.serve({
-    hostname:"127.0.0.1", port, maxRequestBodySize:4*1024*1024,
+    hostname:"127.0.0.1", port, maxRequestBodySize:120_000_000,
     async fetch(req, server) {
       const url=new URL(req.url);
       if (req.headers.get("host") !== "127.0.0.1:"+server.port ||
@@ -174,28 +184,37 @@ export function serve(web: Site, preview: Site | undefined, port = 0, box?: Boun
       const headers = new Headers({
         "Cache-Control":"private, no-store", "Cross-Origin-Resource-Policy":"same-origin",
         "Referrer-Policy":"no-referrer", "X-Content-Type-Options":"nosniff",
-        "Content-Security-Policy":"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'",
+        "Content-Security-Policy":"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'",
       });
       const missing=()=>new Response("Not found",{status:404,headers});
       if (!url.pathname.startsWith(base)) return missing();
       const path=url.pathname.slice(base.length);
+      // Only the local audio render accepts a larger payload (ten minutes of PCM).
+      if (req.method==="POST" && !(path==="movie" && req.headers.get("content-type")==="application/octet-stream")) {
+        const size=req.headers.get("content-length");
+        if (size===null && req.body) return new Response("Length required",{status:411,headers});
+        if (Number(size)>4*1024*1024) return new Response("Too large",{status:413,headers});
+      }
       if (path==="movie" || path.startsWith("movie/")) {
         const viewer=new URL(base+"web/",server.url);
-        return movies(req,headers,path,viewer,id=>(id ? paths.get(id) : web.scene.path)?.frames.at(-1)?.t);
+        return movies(req,headers,path,viewer,id=>(id ? paths.get(id)?.path : web.scene.path)?.frames.at(-1)?.t);
       }
       if (path==="path" && req.method==="POST" && box) {
         if (req.headers.get("origin")!==url.origin || req.headers.get("content-type")?.split(";")[0]!=="application/json")
           return new Response("Forbidden",{status:403,headers});
         let route: CameraPath;
+        let credits: Credits | undefined;
         try {
           const input=await req.json().catch(()=>null);
-          route=relativePath(input,box);
+          const relative=(input as {relative?:boolean}|null)?.relative===true;
+          route=relativePath(input,relative?{...box,x:0,y:0,z:0}:box);
+          if (relative) credits=projectCredits((input as {credits?:unknown}).credits);
         } catch(error) {
           return Response.json({error:(error as Error).message},{status:400,headers});
         }
         const id=crypto.randomUUID();
         if (paths.size>=12) paths.delete(paths.keys().next().value!);
-        paths.set(id,route);
+        paths.set(id,{path:route,credits});
         return Response.json({id},{headers});
       }
       if (req.method!=="GET") return missing();

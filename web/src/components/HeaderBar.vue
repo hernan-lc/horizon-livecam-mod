@@ -44,10 +44,10 @@ function connect(): void {
         <StatusPill class="workspace-server-pill" :label="serverPill.label" :tone="serverPill.tone" />
         <IconButton id="connection-open" icon="power" :label="t('workspace.connection')" size="sm" :aria-label="t('workspace.connection')" @click="connectionOpen = true" />
         <MinecraftPresets />
-        <WorldPanel />
         <IconButton id="help-open" icon="help" size="sm" variant="ghost" :aria-label="t('workspace.help')" :title="t('workspace.help')" @click="cockpit.openHelp" />
         <IconButton icon="book" size="sm" variant="ghost" :aria-label="t('workspace.guide')" :title="t('workspace.guide')" @click="startEditorGuide" />
         <IconButton id="workspace-export" icon="download" :label="t('workspace.backups')" size="sm" :aria-label="t('workspace.backups')" @click="exportOpen = true" />
+        <WorldPanel />
       </div>
       <SphericalPanel />
     </div>

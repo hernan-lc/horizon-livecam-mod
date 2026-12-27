@@ -1,4 +1,5 @@
 import { downloadBlob } from "../lib/downloadBlob";
+import { worldBase } from "../lib/worldView";
 /**
  * Central cockpit state + actions (composition API). One instance is
  * created in App.vue and provided to panels via inject, so pose,
@@ -54,6 +55,10 @@ export function useCockpit() {
   const bookmarkName = ref("");
   const keyframeName = ref("");
 
+  // Both the header and the preview stage open this same local scene.
+  const meta = typeof document !== "undefined" ? document.querySelector<HTMLMetaElement>('meta[name="livecam-world"]') : null;
+  const base = worldBase(meta?.content);
+  const world = { base, open: ref(!!base), hasLocal: meta?.dataset.local === "1", hasDemo: meta?.dataset.path === "1" };
   const viewerUrlInput = ref("");
   const viewerUrl = ref(L.loadViewerUrl(storage));
   // Preview-first: a saved viewer URL is shown immediately on load;
@@ -905,6 +910,7 @@ export function useCockpit() {
     keyframes,
     bookmarkName,
     keyframeName,
+    world,
     viewerUrlInput,
     viewerUrl,
     viewerVisible,

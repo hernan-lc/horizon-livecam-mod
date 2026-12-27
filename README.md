@@ -9,6 +9,21 @@ server mod moves the camera. The optional local Studio helper can
 [Install](docs/install.md) · [Make your first shot](docs/studio.md) ·
 [Fly the camera](docs/studio.md#fly-the-camera) · [Record a sequence](docs/studio.md#record-and-watch-the-sequence) · [HTTP API](docs/control-api.md)
 
+## Interactive demo · Entre globos
+
+**[Open the 20-second flight](https://nglmercer.github.io/horizon-livecam-mod/)** · [Build and edit your own flight](docs/web-3d.md)
+
+Look around as the camera passes the balloons. Drag to turn, scroll or pinch
+to zoom, and scrub the timeline to see clouds and shadows move toward sunset.
+The browser draws the scene in WebGL 2 using a compact mesh and original
+materials. Visitors need no game installation or account.
+
+To edit this demo without a saved world, run `bun install --frozen-lockfile`,
+`bun run build:web` and `bun run studio:demo`. Open the printed Studio URL,
+then **Escena 3D → Editar vuelo**. Move keys on the overhead
+map, aim in the preview and adjust the light and wind. Choose **Aplicar vuelo**
+to try the result, then export an interactive web ZIP or a flat or 360° MP4.
+
 ## Demo: The Lookout
 
 A slow move past the lookout, followed by an aerial reveal of the village.
@@ -65,7 +80,7 @@ https://github.com/user-attachments/assets/9db010f8-23ca-4de7-9f76-9d6bb8aa367c
 | Save a replay for later | Horizon's client-side `studio record` to save an `.mcpr` packet replay |
 | Produce a quality-controlled MP4 | The [native production harness](docs/cinematic-harness.md#running-the-harness) and FFmpeg, currently outside Studio |
 
-## Limitations
+## Server-side limitations
 
 - The camera player must be online. Chunks can be loaded around a view
   center, but players and mobs are tracked around the camera body's position.

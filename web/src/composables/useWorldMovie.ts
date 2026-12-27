@@ -1,4 +1,5 @@
 import { computed, onScopeDispose, ref, shallowRef } from "vue";
+import { moviePcm, type MovieTrack } from "../lib/worldAudio";
 import { worldBase, worldPathId } from "../lib/worldView";
 
 interface MovieStatus {
@@ -8,7 +9,10 @@ interface MovieStatus {
   error?: string;
 }
 
-type MovieJob = MovieStatus & { id: string; path?: string; spherical: boolean };
+type MovieJob = MovieStatus & {
+  id: string; path?: string; spherical: boolean;
+  track?: Pick<MovieTrack, "name" | "volume">;
+};
 
 class MovieProblem extends Error {
   constructor(readonly status: number, detail = "") { super(detail); }
@@ -29,8 +33,10 @@ function statusOf(body: unknown): MovieStatus {
 
 /** Jobs belong to the local helper. Closing the panel does not interrupt monitoring.
  * Retain the original projection and path ID so later edits cannot relabel a download. */
-export function useWorldMovie(base: string, send: typeof window.fetch = fetch) {
+export function useWorldMovie(base: string, send: typeof window.fetch = fetch, origin = globalThis.location?.origin ?? "") {
   const endpoint = worldBase(base) + "movie";
+  // Match the Studio helper's bind address. A published page must never receive a local file.
+  const audioAllowed = !!worldBase(base) && /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(origin);
   const job = shallowRef<MovieJob>();
   const pending = ref<"starting" | "cancelling">();
   const running = computed(() => !!pending.value || job.value?.state === "running");
@@ -39,13 +45,21 @@ export function useWorldMovie(base: string, send: typeof window.fetch = fetch) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
 
-  async function request(suffix: string, data?: object) {
+  async function request(suffix: string, data?: object, track?: MovieTrack) {
     if (!worldBase(base)) throw new Error();
-    const response = await send(endpoint + suffix, {
+    if (track && (!audioAllowed || suffix || !data)) throw new MovieProblem(403);
+    const init: RequestInit = {
       mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store",
-      signal: AbortSignal.timeout(15_000),
-      ...(data && { method: "POST", body: JSON.stringify(data), headers: { "Content-Type": "application/json" } }),
-    });
+      signal: AbortSignal.timeout(track ? 120_000 : 15_000),
+    };
+    if (data) {
+      init.method = "POST";
+      init.headers = track
+        ? { "Content-Type": "application/octet-stream", "X-Livecam-Movie": JSON.stringify(data) }
+        : { "Content-Type": "application/json" };
+      init.body = track ? moviePcm(track) : JSON.stringify(data);
+    }
+    const response = await send(endpoint + suffix, init);
     const body = await response.json().catch(() => null);
     if (!response.ok) throw new MovieProblem(response.status, typeof body?.error === "string" ? body.error : "");
     return body;
@@ -62,16 +76,19 @@ export function useWorldMovie(base: string, send: typeof window.fetch = fetch) {
     problem.value = undefined;
   }
 
-  async function start(path: string | undefined, spherical: boolean) {
+  async function start(path: string | undefined, spherical: boolean, track?: MovieTrack) {
     if (running.value || (path !== undefined && !worldPathId(path))) return;
     reset();
     const token = generation;
     pending.value = "starting";
     try {
-      const id = worldPathId((await request("", { path, spherical }))?.id);
+      const id = worldPathId((await request("", { path, spherical }, track))?.id);
       if (token !== generation) return;
       if (!id) throw new Error();
-      job.value = { id, path, spherical, state: "running", current: 0, total: 0 };
+      job.value = {
+        id, path, spherical, state: "running", current: 0, total: 0,
+        track: track && { name: track.name, volume: track.volume },
+      };
       pending.value = undefined;
       await refresh();
     } catch (error) {
@@ -109,5 +126,5 @@ export function useWorldMovie(base: string, send: typeof window.fetch = fetch) {
   function cancel() { return update(true); }
 
   onScopeDispose(invalidate);
-  return { job, pending, running, problem, download, start, refresh, cancel, reset };
+  return { job, pending, running, problem, download, start, refresh, cancel, reset, audioAllowed };
 }
