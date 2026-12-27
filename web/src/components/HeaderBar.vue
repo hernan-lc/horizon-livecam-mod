@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { t } from "../i18n";
 import MinecraftPresets from "./MinecraftPresets.vue";
+import WorldPanel from "./WorldPanel.vue";
 import LocalePicker from "./LocalePicker.vue";
 import { computed } from "vue";
 import { useCockpitContext } from "../composables/useCockpit";
@@ -43,6 +44,7 @@ function connect(): void {
         <StatusPill class="workspace-server-pill" :label="serverPill.label" :tone="serverPill.tone" />
         <IconButton id="connection-open" icon="power" :label="t('workspace.connection')" size="sm" :aria-label="t('workspace.connection')" @click="connectionOpen = true" />
         <MinecraftPresets />
+        <WorldPanel />
         <IconButton id="help-open" icon="help" size="sm" variant="ghost" :aria-label="t('workspace.help')" :title="t('workspace.help')" @click="cockpit.openHelp" />
         <IconButton icon="book" size="sm" variant="ghost" :aria-label="t('workspace.guide')" :title="t('workspace.guide')" @click="startEditorGuide" />
         <IconButton id="workspace-export" icon="download" :label="t('workspace.backups')" size="sm" :aria-label="t('workspace.backups')" @click="exportOpen = true" />

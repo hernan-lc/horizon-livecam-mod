@@ -8,6 +8,7 @@
     "test": "bun test",
     "dev:web": "vite --config web/vite.config.ts",
     "studio:360": "bun run tools/studio_360.ts",
+    "studio:3d": "bun run tools/world_3d.ts",
     "build:web": "NODE_ENV=production vite build --config web/vite.config.ts",
     "generate:panel": "bun run tools/generate_control_panel_inlined.ts",
     "check:panel": "bun run tools/generate_control_panel_inlined.ts --check"

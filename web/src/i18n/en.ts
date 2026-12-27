@@ -1,4 +1,12 @@
 export const en = {
+  "world.title": "3D scene",
+  "world.materials": "Scene materials",
+  "world.local": "Local textures",
+  "world.web": "Web version",
+  "world.open": "Open viewer in a new tab",
+  "world.saveView": "The exported scene starts at your current camera view.",
+  "world.materialNote": "The ZIP uses custom materials. Your local game textures stay on this device.",
+  "world.download": "Download web ZIP",
   "workspace.backups": "Backups",
   "workspace.subtitle": "Horizon camera editor",
   "workspace.brand": "LiveCam Studio",

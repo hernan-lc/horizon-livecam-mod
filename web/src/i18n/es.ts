@@ -1,6 +1,14 @@
 import type { MessageKey } from "./index";
 
 export const es = {
+  "world.title": "Escena 3D",
+  "world.materials": "Materiales de la escena",
+  "world.local": "Texturas locales",
+  "world.web": "Versión web",
+  "world.open": "Abrir visor en otra pestaña",
+  "world.saveView": "La escena exportada se abrirá con el encuadre actual.",
+  "world.materialNote": "El ZIP usa materiales propios. Las texturas del juego se quedan en tu equipo.",
+  "world.download": "Descargar ZIP web",
   "workspace.backups": "Copias de seguridad",
   "workspace.subtitle": "Editor de cámara de Horizon",
   "workspace.brand": "LiveCam Studio",

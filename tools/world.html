@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>LiveCam 3D</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0;overflow:hidden;background:#122a39;color:white;font:14px system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%;outline:0;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+header,footer,#status{position:fixed;left:0;right:0;pointer-events:none;display:flex;align-items:center}
+header{top:0;justify-content:space-between;gap:12px;padding:clamp(14px,3vw,36px) 3.4vw 72px;background:linear-gradient(#08192f8c,transparent);align-items:start}
+#source{font:650 11px/1.2 ui-monospace,monospace;letter-spacing:.12em;display:flex;align-items:center;gap:9px;white-space:pre}
+#source:before{content:"";width:8px;height:8px;background:#b4f9ca;border-radius:50%}
+h1{margin:5px 0 0;letter-spacing:-.045em;line-height:1.08;font-size:clamp(21px,3.1vw,38px);font-weight:635;overflow-wrap:anywhere;text-wrap:balance}
+label,nav,#status{background:rgba(14,26,37,.89);border:1px solid #ffffff38;box-shadow:0 5px 24px #101f3429;backdrop-filter:blur(14px)}
+label{border-radius:12px;position:relative;flex-shrink:0}
+select,button,input{color:inherit;pointer-events:auto;cursor:pointer}
+select{border:0;appearance:none;background:transparent;padding:0 37px 0 15px;height:42px;font:600 14px system-ui;max-width:40vw}
+label svg{position:absolute;right:10px;top:12px;width:18px;height:18px}
+option{background:#182738}
+footer{bottom:0;flex-direction:column;text-align:center;gap:11px;padding:75px 12px max(14px,env(safe-area-inset-bottom));background:linear-gradient(transparent,#071728c9)}
+nav{border-radius:16px;display:flex;align-items:center;padding:5px;gap:4px;pointer-events:auto}
+button{border:none;border-radius:11px;background:none;width:41px;height:41px;display:grid;place-items:center}
+button:hover,button:focus-visible,select:hover{background:#ffffff1e}
+:focus-visible{outline:2px solid #b4f9ca;outline-offset:1px}
+svg{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+input{width:clamp(72px,20vw,180px);direction:rtl;accent-color:#acf2d2}
+output{font-variant-numeric:tabular-nums;font-size:14px;font-weight:600;width:50px;border-right:1px solid #ffffff38;padding-right:9px}
+small{font-size:11px;line-height:1.4;text-shadow:0 1px 3px #000;max-width:100%;overflow-wrap:anywhere}
+#publisher{display:block;font-size:12px;pointer-events:auto}
+.hint{font-size:13px;text-shadow:0 1px 3px #102033,0 1px 9px #102033}
+#status{width:fit-content;max-width:90%;margin:auto;top:44%;border-radius:14px;padding:18px 24px}
+@media(max-width:570px){nav{gap:0;padding:3px}button{width:37px;height:40px}output{width:42px;padding-right:4px;font-size:12px}select{font-size:12px;padding-left:10px;padding-right:27px;height:38px}label svg{right:7px;top:10px}#source{font-size:9px}small{font-size:9px}.hint{display:none}}
+@media(max-height:650px){.hint{display:none}}
+@media(max-height:490px){header{padding:12px 14px 30px}h1{font-size:19px}footer{padding-top:30px;padding-bottom:6px;gap:3px}small,#publisher{font-size:9px}.hint{display:none}button{height:32px}}
+</style>
+</head>
+<body>
+<canvas tabindex="0" aria-label="Escena 3D. Arrastra para orbitar, usa la rueda para acercar y Mayús con arrastre para reencuadrar. También puedes usar las flechas, más, menos e Inicio."></canvas>
+<header>
+<div><span id="source">LIVECAM 3D</span><h1 id="heading"></h1></div>
+<label hidden><select id="view" aria-label="Punto de interés"></select><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></label>
+</header>
+<footer>
+<span class="hint">Arrastra para orbitar · Rueda para acercar · Mayús + arrastre para encuadrar</span>
+<nav aria-label="Cámara">
+<button id="minus" title="Alejar (−)" aria-label="Alejar"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+<input id="zoom" type="range" min="6" max="82" step="0.1" value="54" aria-label="Campo visual">
+<button id="plus" title="Acercar (+)" aria-label="Acercar"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
+<output id="magnification">1.0×</output>
+<button id="home" title="Restablecer cámara (Inicio)" aria-label="Restablecer cámara"><svg viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg></button>
+<button id="full" title="Pantalla completa" aria-label="Pantalla completa"><svg viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg></button>
+</nav>
+<small><span id="publisher"></span>NO ES UN PRODUCTO OFICIAL DE MINECRAFT. NO ESTÁ APROBADO NI ASOCIADO CON MOJANG O MICROSOFT.</small>
+</footer>
+<div id="status" role="status">Preparando la escena 3D…</div>
+<script type="module" src="./render.js"></script>
+</body>
+</html>

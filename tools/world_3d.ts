@@ -1,0 +1,222 @@
+import { dirname, join } from "node:path";
+import { mkdir, realpath, stat } from "node:fs/promises";
+import JSZip from "jszip";
+import { optBool, optInt, optString, parseArgv, requiredString, UsageError } from "./args";
+import { buildMaterials } from "./world_materials";
+import { readVolume } from "./world_region";
+import { meshVolume } from "./world_mesh";
+import { cameraOverride, type WorldScene, type Point, type View } from "./world_scene";
+
+const help = `bun run studio:3d --world DIR --center X,Y,Z [--radius 64] [--height 64]
+  [--config scene.json] [--textures LOCAL_RESOURCE_DIR] [--replacements OWN_PNG_DIR]
+  [--out recordings/3d/site.zip] [--port 0] [--build-only]
+See docs/web-3d.md for camera settings. Local game textures stay out of the ZIP.`;
+
+export interface Bounds { x: number; y: number; z: number; sx: number; sy: number; sz: number }
+export function bounds(center: string, radius: number, height: number): Bounds {
+  const coords = center.split(",");
+  if (coords.length !== 3 || !coords.every(n => /^-?\d+$/.test(n) && Math.abs(Number(n)) <= 30_000_000))
+    throw new UsageError("--center must be X,Y,Z with integer block coordinates");
+  if (!Number.isInteger(radius) || radius < 4 || radius > 160 || !Number.isInteger(height) || height < 8 || height > 192)
+    throw new UsageError("Use --radius 4..160 and --height 8..192");
+  const [x,y,z] = coords.map(Number);
+  return { x:x-radius, y:y-Math.floor(height/2), z:z-radius, sx:2*radius, sy:height, sz:2*radius };
+}
+
+export function sceneSettings(cfg: Record<string, unknown>, box: Bounds) {
+  function label(value: unknown, fallback: string) {
+    if (value === undefined) return fallback;
+    if (typeof value !== "string" || !value.trim() || value.length > 128)
+      throw new UsageError("Invalid text field in scene config");
+    return value.trim();
+  }
+  const size: Point = [box.sx,box.sy,box.sz];
+  const origin = [box.x,box.y,box.z];
+  const views = cfg.views ?? [{target: origin.map((v,i)=>v+Math.floor(size[i]/2))}];
+  if (!Array.isArray(views) || !views.length || views.length > 32) throw new UsageError("Expected 1..32 views");
+  return {
+    title: label(cfg.title,"LiveCam 3D"), publisher: label(cfg.publisher,""), contact: label(cfg.contact,""), size,
+    views: views.map((v,i): View => {
+      if (!Array.isArray(v?.target) || v.target.length !== 3 || !v.target.every(Number.isFinite))
+        throw new UsageError("View needs a numeric target [x,y,z]");
+      const target = origin.map((n,axis)=>v.target[axis]-n) as Point;
+      if (target.some((n,axis)=>n<0 || n>=size[axis])) throw new UsageError("Camera target outside scene");
+      const field = (key:string, fallback:number, min:number, max:number) => {
+        const value=v[key] ?? fallback;
+        if (!Number.isFinite(value) || value<min || value>max) throw new UsageError("Invalid view field " + key);
+        return value;
+      };
+      const pitch=field("pitch",18,-24,83);
+      return { target, minPitch:field("minPitch",Math.min(0,pitch),-24,pitch), name: label(v.name,"Vista "+(i+1)), distance:field("distance",Math.min(box.sx/4,28),.5,box.sx),
+        yaw:field("yaw",35,-360,360), pitch, fov:field("fov",54,6,82),
+        panX:field("panX",0,-2,2), panY:field("panY",0,-2,2) };
+    }),
+  };
+}
+
+/** Pack one instanced vertex buffer. Draw translucent water after depth-writing surfaces. */
+export function packMesh(quads: Uint16Array) {
+  if (!quads.length || quads.length%10) throw new Error("No usable surfaces in these bounds");
+  const sorted = new Uint16Array(quads.length);
+  let front = 0, back = sorted.length;
+  for (let i=0;i<quads.length;i+=10) {
+    const water = (quads[i+8] & 255) === 2;
+    if (water) back -= 10;
+    sorted.set(quads.subarray(i,i+10),water ? back : front);
+    if (!water) front += 10;
+  }
+  return {surface:Bun.gzipSync(new Uint8Array(sorted.buffer)),water:(sorted.length-back)/10};
+}
+
+export interface Site {
+  html: string;
+  script: string;
+  scene: WorldScene;
+  surface: Uint8Array<ArrayBuffer>;
+  palette: Uint8Array<ArrayBuffer>;
+}
+
+function entries(site: Site) {
+  return {
+    "index.html": site.html, "render.js": site.script, "scene.json": JSON.stringify(site.scene),
+    "surface.gz": site.surface, "palette.gz": site.palette,
+  };
+}
+
+export async function webZip(site: Site, query = new URLSearchParams()) {
+  if (site.scene.local) throw new Error("Private materials cannot be exported");
+  const override = cameraOverride(site.scene, query);
+  const scene = structuredClone(site.scene);
+  if (override) {
+    scene.initial = override.index;
+    Object.assign(scene.views[scene.initial], override.camera);
+  }
+  const archive = new JSZip();
+  for (const [name, data] of Object.entries(entries({...site,scene}))) {
+    archive.file(name, data, {compression: name.endsWith(".gz") ? "STORE" : "DEFLATE"});
+  }
+  return archive.generateAsync({type:"uint8array"});
+}
+
+/** The web palette always starts with original artwork. Only the private
+ * palette may fall back to the temporary local textures. */
+export async function materialSets(textures:string[], local?:string, replacements?:string) {
+  if (replacements) {
+    const root=await realpath(replacements);
+    if (/\/assets\/minecraft\/textures\/block$/i.test(root.replaceAll("\\","/")) ||
+        await stat(join(root,"assets","minecraft")).then(()=>true,()=>false) ||
+        (local && root===await realpath(local))) throw new UsageError("Use a separate folder of original PNGs for --replacements");
+  }
+  const [own, original] = await Promise.all([
+    buildMaterials(textures,replacements),
+    local ? buildMaterials(textures,local) : undefined,
+  ]);
+  if (original && !original.localCount) throw new Error("No matching PNG files in --textures");
+  let localCount=0;
+  if (original) {
+    own.matched.forEach((replaced,i)=>{
+      if (replaced) original.rgba.set(own.rgba.subarray(i*1024,(i+1)*1024),i*1024);
+      else if (original.matched[i]) localCount++;
+    });
+  }
+  return { own, original, localCount };
+}
+
+export async function buildSite(world: string, box: Bounds, cfg: Record<string,unknown>, local?:string, replacements?:string) {
+  const settings = sceneSettings(cfg,box);
+  const volume = await readVolume(world,box);
+  const {quads,textures} = meshVolume(volume,box);
+  if (textures.length>256) throw new Error("Scene exceeds 256 materials. Reduce the radius.");
+  const {surface,water} = packMesh(quads);
+  const [html, build, {own, original, localCount}] = await Promise.all([
+    Bun.file(join(import.meta.dir,"world.html")).text(),
+    Bun.build({entrypoints:[join(import.meta.dir,"world_viewer.ts")],target:"browser",minify:true}),
+    materialSets(textures,local,replacements),
+  ]);
+  if (!build.success) throw new Error(build.logs.join("\n"));
+  const scene: WorldScene = {...settings, initial:0, materials:textures.length, quads:quads.length/10, water, local:false};
+  const web: Site = {html,script:await build.outputs[0].text(),scene,surface,palette:Bun.gzipSync(own.rgba.slice())};
+  const preview = original ? {...web,scene:{...scene,local:true},palette:Bun.gzipSync(original.rgba.slice())} : undefined;
+  return {web,preview,localCount,replaced:own.localCount,textures};
+}
+
+const mime = {
+  "index.html":"text/html; charset=utf-8", "render.js":"text/javascript; charset=utf-8",
+  "scene.json":"application/json", "surface.gz":"application/gzip", "palette.gz":"application/gzip",
+};
+
+export function serve(web: Site, preview: Site | undefined, port = 0) {
+  const base="/"+crypto.randomUUID()+"/";
+  const dist=join(import.meta.dir,"../web/dist");
+  const sites = new Map([["web", entries(web)]]);
+  if (preview) sites.set("local", entries(preview));
+  const server=Bun.serve({
+    hostname:"127.0.0.1", port,
+    async fetch(req, server) {
+      const url=new URL(req.url);
+      if (req.method !== "GET" || req.headers.get("host") !== "127.0.0.1:"+server.port ||
+          (req.headers.has("origin") && req.headers.get("origin")!==url.origin))
+        return new Response("Forbidden",{status:403});
+      const headers = new Headers({
+        "Cache-Control":"private, no-store", "Cross-Origin-Resource-Policy":"same-origin",
+        "Referrer-Policy":"no-referrer", "X-Content-Type-Options":"nosniff",
+        "Content-Security-Policy":"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'",
+      });
+      const missing=()=>new Response("Not found",{status:404,headers});
+      if (!url.pathname.startsWith(base)) return missing();
+      const path=url.pathname.slice(base.length);
+      if (path==="web.zip") {
+        headers.set("Content-Type","application/zip");
+        headers.set("Content-Disposition",'attachment; filename="livecam-3d.zip"');
+        return new Response((await webZip(web,url.searchParams)).slice(), {headers});
+      }
+      if (path==="studio/") {
+        const page=Bun.file(join(dist,"index.html"));
+        if (!await page.exists()) return new Response("Run bun run build:web first",{status:503});
+        const meta='<meta name="livecam-world" content="'+base+'" data-local="'+(preview?"1":"0")+'">';
+        headers.set("Content-Type",mime["index.html"]);
+        return new Response((await page.text()).replace("</head>",meta+"</head>").replaceAll('"/assets/', '"'+base+'assets/'),{headers});
+      }
+      if (path==="assets/app.js" || path==="assets/app.css") {
+        return new Response(Bun.file(join(dist,path)),{headers});
+      }
+      const [mode,file,...extra]=path.split("/");
+      const site=sites.get(mode);
+      const name=(file||"index.html") as keyof typeof mime;
+      if (!site || file===undefined || extra.length || !Object.hasOwn(mime,name)) return missing();
+      headers.set("Content-Type",mime[name]);
+      return new Response(site[name],{headers});
+    },
+  });
+  return {server,base:new URL(base,server.url).href};
+}
+
+async function main() {
+  const args = parseArgv(Bun.argv.slice(2), ["build-only"]);
+  if (args.help) return console.log(help);
+  const keys = ["world","center","radius","height","config","textures","out","port","build-only","replacements"];
+  if (args.positionals.length || [...args.options.keys()].some(k=>!keys.includes(k))) throw new UsageError(help);
+  const box=bounds(requiredString(args,"center"),optInt(args,"radius")??64,optInt(args,"height")??64);
+  const config=optString(args,"config");
+  const cfg=config ? await Bun.file(config).json() : {};
+  const out=requiredString(args,"out",{defaultValue:"recordings/3d/site.zip"});
+  if (!out.toLowerCase().endsWith(".zip")) throw new UsageError("--out must be a ZIP file");
+  const {web,preview,localCount,replaced,textures}=await buildSite(
+    requiredString(args,"world"),box,cfg,optString(args,"textures"),optString(args,"replacements"));
+  const archive=await webZip(web);
+  await mkdir(dirname(out),{recursive:true});
+  await Bun.write(out,archive);
+  console.log(web.scene.quads+" quads, "+textures.length+" materials ("+localCount+" local, "+replaced+" original PNGs)");
+  console.log("Material keys: "+textures.join(", "));
+  console.log("Web ZIP: "+out+" ("+archive.length+" bytes)");
+  if (!web.scene.publisher || !web.scene.contact) console.warn("Set publisher and contact in --config before sharing.");
+  if (optBool(args,"build-only")) return;
+  const {base}=serve(web,preview,optInt(args,"port")??0);
+  console.log("Studio: "+base+"studio/");
+  if (preview) console.log("Local:  "+base+"local/");
+  console.log("Web:    "+base+"web/");
+}
+if (import.meta.main) main().catch(error=>{
+  console.error(error.message);
+  process.exitCode=error instanceof UsageError ? 2 : 1;
+});
